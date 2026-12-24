@@ -1,0 +1,69 @@
+{
+  "aggregate_blake3": "5d085b4f45b6a701f4c986a86e0e14edaaa913434c89903950169922b728964c",
+  "packs": [
+    {
+      "blake3": "d1a615347404bbb4bc89a2ad6125bb5e38d7d529c85ce515d1959e197157f56b",
+      "kind": "CHASSIS_GEM",
+      "pack_id": "gem_ecoli_iML1515",
+      "rel_path": "gems/ecoli_iML1515.json",
+      "version": "2026.1-offline-prototype"
+    },
+    {
+      "blake3": "3994f487a080e6bd8178944c1ef6ead09952b062fa22b9b659ed431b4fb6dae4",
+      "kind": "CHASSIS_GEM",
+      "pack_id": "gem_yeast_Yeast9",
+      "rel_path": "gems/yeast_Yeast9.json",
+      "version": "2026.1-offline-prototype"
+    },
+    {
+      "blake3": "a752dff07e8a4d479d36da443afce231f19848e45cb92901fbc790f6f8219e96",
+      "kind": "CHASSIS_GEM",
+      "pack_id": "gem_bsub_iYO844",
+      "rel_path": "gems/bsub_iYO844.json",
+      "version": "2026.1-offline-prototype"
+    },
+    {
+      "blake3": "b4971aea25218390106b79a354156a1e060835f64633b1726fb2a6affd790b39",
+      "kind": "CHASSIS_GEM",
+      "pack_id": "gem_cglu_iCW773",
+      "rel_path": "gems/cglu_iCW773.json",
+      "version": "2026.1-offline-prototype"
+    },
+    {
+      "blake3": "0994f686d0ec74fddf5a14c30b8b68db324a88b31e24b8ae345edf4d3b061499",
+      "kind": "CHASSIS_GEM",
+      "pack_id": "gem_pput_iJN1463",
+      "rel_path": "gems/pput_iJN1463.json",
+      "version": "2026.1-offline-prototype"
+    },
+    {
+      "blake3": "39bf2c22b7dc22ea69cf28804ff626f7c6c7bd5321aacdd8198884c27f294888",
+      "kind": "CHASSIS_GEM",
+      "pack_id": "gem_cell_free_ecoli",
+      "rel_path": "gems/cell_free_ecoli.json",
+      "version": "2026.1-offline-prototype"
+    },
+    {
+      "blake3": "e4751cd2653cf1bb145954b1f0618fc637001b0664064650f155d0a68bab24f1",
+      "kind": "SUPPLY_ENVELOPE",
+      "pack_id": "supply_envelopes",
+      "rel_path": "indices/supply_envelopes.json",
+      "version": "2026.1-offline-prototype"
+    },
+    {
+      "blake3": "9078513cac502eea3dc7d1df29d632edc048513dca3f07dca75673f9e4e6ba4f",
+      "kind": "METABOLITE_INDEX",
+      "pack_id": "metabolite_index",
+      "rel_path": "indices/metabolite_index.json",
+      "version": "2026.1-offline-prototype"
+    },
+    {
+      "blake3": "35dce1b64b5511ed5da0006b2b89821bf8c34c7a8ae58e625808546c4e058b3f",
+      "kind": "THERMO_COV",
+      "pack_id": "thermo_index",
+      "rel_path": "indices/thermo_index.json",
+      "version": "2026.1-offline-prototype"
+    }
+  ],
+  "schema_version": "biofax.data_packs_lock.v1"
+}

@@ -1,0 +1,26 @@
+{
+  "RHEA:10001": {
+    "cov_row_idx": 1,
+    "dg0_prime_kj_mol": -16.7,
+    "sigma_kj_mol": 0.9,
+    "source": "EQUILIBRATOR_CC"
+  },
+  "RHEA:15421": {
+    "cov_row_idx": 3,
+    "dg0_prime_kj_mol": -30.5,
+    "sigma_kj_mol": 0.6,
+    "source": "TECRDB_EXP"
+  },
+  "RHEA:16109": {
+    "cov_row_idx": 2,
+    "dg0_prime_kj_mol": 2.1,
+    "sigma_kj_mol": 1.5,
+    "source": "EQUILIBRATOR_CC"
+  },
+  "RHEA:25290": {
+    "cov_row_idx": 0,
+    "dg0_prime_kj_mol": -21.5,
+    "sigma_kj_mol": 1.2,
+    "source": "TECRDB_EXP"
+  }
+}

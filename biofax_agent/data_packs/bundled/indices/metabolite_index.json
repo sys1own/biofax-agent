@@ -1,0 +1,223 @@
+{
+  "by_inchikey": {
+    "BAWFJGJZGIEFAR-NNYOXOHSSA-M": {
+      "charge": -1,
+      "chebi_id": "CHEBI:57540",
+      "formula": {
+        "C": 21,
+        "H": 26,
+        "N": 7,
+        "O": 14,
+        "P": 2
+      },
+      "inchikey": "BAWFJGJZGIEFAR-NNYOXOHSSA-M",
+      "mnx_id": "MNXM8",
+      "symbol": "nad_c"
+    },
+    "BOPGDPNILDQYTO-NNYOXOHSSA-L": {
+      "charge": -2,
+      "chebi_id": "CHEBI:57945",
+      "formula": {
+        "C": 21,
+        "H": 27,
+        "N": 7,
+        "O": 14,
+        "P": 2
+      },
+      "inchikey": "BOPGDPNILDQYTO-NNYOXOHSSA-L",
+      "mnx_id": "MNXM10",
+      "symbol": "nadh_c"
+    },
+    "GPRLSGONYQIRFK-UHFFFAOYSA-N": {
+      "charge": 1,
+      "chebi_id": "CHEBI:15378",
+      "formula": {
+        "H": 1
+      },
+      "inchikey": "GPRLSGONYQIRFK-UHFFFAOYSA-N",
+      "mnx_id": "MNXM01",
+      "pmf_proton_role": "translocated_pmf",
+      "symbol": "h_pmf"
+    },
+    "IKHGUXGNUITLKF-UHFFFAOYSA-N": {
+      "charge": 0,
+      "chebi_id": "CHEBI:15343",
+      "formula": {
+        "C": 2,
+        "H": 4,
+        "O": 1
+      },
+      "inchikey": "IKHGUXGNUITLKF-UHFFFAOYSA-N",
+      "mnx_id": "MNXM75",
+      "symbol": "acald_c"
+    },
+    "LFQSCWFLJHTTHZ-UHFFFAOYSA-N": {
+      "charge": 0,
+      "chebi_id": "CHEBI:16236",
+      "formula": {
+        "C": 2,
+        "H": 6,
+        "O": 1
+      },
+      "inchikey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
+      "mnx_id": "MNXM303",
+      "symbol": "etoh_c"
+    },
+    "WQZGKKKJIJFFOK-GASJEMHNSA-N": {
+      "charge": 0,
+      "chebi_id": "CHEBI:17634",
+      "formula": {
+        "C": 6,
+        "H": 12,
+        "O": 6
+      },
+      "inchikey": "WQZGKKKJIJFFOK-GASJEMHNSA-N",
+      "mnx_id": "MNXM41",
+      "symbol": "glc__D_c"
+    },
+    "XTWYTFMLZFPYCI-KQYNXXCUSA-K": {
+      "charge": -3,
+      "chebi_id": "CHEBI:456216",
+      "formula": {
+        "C": 10,
+        "H": 12,
+        "N": 5,
+        "O": 10,
+        "P": 2
+      },
+      "inchikey": "XTWYTFMLZFPYCI-KQYNXXCUSA-K",
+      "mnx_id": "MNXM7",
+      "symbol": "adp_c"
+    },
+    "ZKHQWZAMYRWXGA-KQYNXXCUSA-J": {
+      "charge": -4,
+      "chebi_id": "CHEBI:30616",
+      "formula": {
+        "C": 10,
+        "H": 12,
+        "N": 5,
+        "O": 13,
+        "P": 3
+      },
+      "inchikey": "ZKHQWZAMYRWXGA-KQYNXXCUSA-J",
+      "mnx_id": "MNXM3",
+      "symbol": "atp_c"
+    }
+  },
+  "by_mnx": {
+    "MNXM01": {
+      "charge": 1,
+      "chebi_id": "CHEBI:15378",
+      "formula": {
+        "H": 1
+      },
+      "inchikey": "GPRLSGONYQIRFK-UHFFFAOYSA-N",
+      "mnx_id": "MNXM01",
+      "pmf_proton_role": "translocated_pmf",
+      "symbol": "h_pmf"
+    },
+    "MNXM1": {
+      "charge": 1,
+      "chebi_id": "CHEBI:15378",
+      "formula": {
+        "H": 1
+      },
+      "inchikey": "GPRLSGONYQIRFK-UHFFFAOYSA-N",
+      "mnx_id": "MNXM1",
+      "pmf_proton_role": "aqueous_buffer",
+      "symbol": "h_c"
+    },
+    "MNXM10": {
+      "charge": -2,
+      "chebi_id": "CHEBI:57945",
+      "formula": {
+        "C": 21,
+        "H": 27,
+        "N": 7,
+        "O": 14,
+        "P": 2
+      },
+      "inchikey": "BOPGDPNILDQYTO-NNYOXOHSSA-L",
+      "mnx_id": "MNXM10",
+      "symbol": "nadh_c"
+    },
+    "MNXM3": {
+      "charge": -4,
+      "chebi_id": "CHEBI:30616",
+      "formula": {
+        "C": 10,
+        "H": 12,
+        "N": 5,
+        "O": 13,
+        "P": 3
+      },
+      "inchikey": "ZKHQWZAMYRWXGA-KQYNXXCUSA-J",
+      "mnx_id": "MNXM3",
+      "symbol": "atp_c"
+    },
+    "MNXM303": {
+      "charge": 0,
+      "chebi_id": "CHEBI:16236",
+      "formula": {
+        "C": 2,
+        "H": 6,
+        "O": 1
+      },
+      "inchikey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
+      "mnx_id": "MNXM303",
+      "symbol": "etoh_c"
+    },
+    "MNXM41": {
+      "charge": 0,
+      "chebi_id": "CHEBI:17634",
+      "formula": {
+        "C": 6,
+        "H": 12,
+        "O": 6
+      },
+      "inchikey": "WQZGKKKJIJFFOK-GASJEMHNSA-N",
+      "mnx_id": "MNXM41",
+      "symbol": "glc__D_c"
+    },
+    "MNXM7": {
+      "charge": -3,
+      "chebi_id": "CHEBI:456216",
+      "formula": {
+        "C": 10,
+        "H": 12,
+        "N": 5,
+        "O": 10,
+        "P": 2
+      },
+      "inchikey": "XTWYTFMLZFPYCI-KQYNXXCUSA-K",
+      "mnx_id": "MNXM7",
+      "symbol": "adp_c"
+    },
+    "MNXM75": {
+      "charge": 0,
+      "chebi_id": "CHEBI:15343",
+      "formula": {
+        "C": 2,
+        "H": 4,
+        "O": 1
+      },
+      "inchikey": "IKHGUXGNUITLKF-UHFFFAOYSA-N",
+      "mnx_id": "MNXM75",
+      "symbol": "acald_c"
+    },
+    "MNXM8": {
+      "charge": -1,
+      "chebi_id": "CHEBI:57540",
+      "formula": {
+        "C": 21,
+        "H": 26,
+        "N": 7,
+        "O": 14,
+        "P": 2
+      },
+      "inchikey": "BAWFJGJZGIEFAR-NNYOXOHSSA-M",
+      "mnx_id": "MNXM8",
+      "symbol": "nad_c"
+    }
+  }
+}
