@@ -57,6 +57,15 @@ class TwoStageDecodeResult:
         return self.stage_a_usage.prompt_tokens + self.stage_b_usage.prompt_tokens
 
 
+def _parse_json_strict_or_salvage(raw: str) -> dict[str, Any]:
+    """Parse Stage-B JSON; strip markdown fences or raise clearly on invalid JSON."""
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
+        text = "\n".join(lines).strip()
+    return dict(json.loads(text))
+
+
 def load_deepseek_pricing(pricing_path: str | Path | None = None) -> tuple[str, dict[str, ModelPricing]]:
     path = Path(pricing_path) if pricing_path else Path(__file__).resolve().parents[2] / "pricing.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -164,9 +173,10 @@ class DeepSeekLiveProvider:
         )
 
         projection_prompt = (
-            "Project the following metabolic analysis into strict JSON with keys:\n"
+            "Project the following metabolic analysis into compact, valid JSON with keys:\n"
             '{"pathway_name": str, "chassis_profile": str, "verdict_hypothesis": str, '
             '"entities": [str], "coupling_strategy": str, "notes": str}.\n'
+            "Keep every string field concise (at most 25 words each).\n"
             f"Every item in entities MUST be chosen strictly from this allowlist: {json.dumps(allowed_entities)}.\n\n"
             f"Analysis:\n{stage_a_md[:2500]}"
         )
@@ -176,11 +186,11 @@ class DeepSeekLiveProvider:
                 {"role": "system", "content": block_a_system},
                 {"role": "user", "content": projection_prompt},
             ],
-            max_tokens=512,
+            max_tokens=1024,
             json_mode=True,
             role=role,
         )
-        parsed = json.loads(stage_b_raw)
+        parsed = _parse_json_strict_or_salvage(stage_b_raw)
         allowset = set(allowed_entities)
         raw_entities = parsed.get("entities", [])
         if isinstance(raw_entities, list):
