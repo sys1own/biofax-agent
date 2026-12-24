@@ -159,5 +159,29 @@ def audit(workspace: Path) -> None:
     sys.exit(int(BiofaxExitCode.CERTIFIED_OK))
 
 
+@main.command()
+@click.option("--projects-dir", type=click.Path(path_type=Path), default=Path("./biofax_projects"), show_default=True)
+@click.option("--provider", default="deepseek", show_default=True)
+@click.option("--pricing", type=click.Path(path_type=Path), default=None)
+@click.option("--packs", type=click.Path(path_type=Path), default=None)
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", type=int, default=8000, show_default=True)
+def serve(
+    projects_dir: Path,
+    provider: str,
+    pricing: Path | None,
+    packs: Path | None,
+    host: str,
+    port: int,
+) -> None:
+    """Launch the local Biofax-Agent FastAPI + zero-bundler web workspace."""
+    import uvicorn
+
+    from biofax_agent.web.app import create_app
+
+    app = create_app(projects_dir=projects_dir)
+    uvicorn.run(app, host=host, port=port, log_level="info")
+
+
 if __name__ == "__main__":
     main()
