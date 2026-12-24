@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -96,7 +97,7 @@ class ProjectService:
 
     def create_project(self, name: str, chassis_profile: str, directive: str) -> dict[str, Any]:
         run_preflight_scope(chassis_profile=chassis_profile, directive=directive)
-        pid = f"proj_{int(time.time() * 1000) % 10_000_000}"
+        pid = f"proj_{int(time.time() * 1000) % 10_000_000}_{uuid.uuid4().hex[:6]}"
         pdir = self._project_dir(pid)
         pdir.mkdir(parents=True, exist_ok=True)
         meta = {

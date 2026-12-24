@@ -107,7 +107,7 @@ def create_app(
         return svc.start_run(
             project_id=str(payload["project_id"]),
             budget_cap_usd=float(payload.get("budget_cap_usd", 2.5)),
-            assumptions_approved=bool(payload.get("assumptions_approved", True)),
+            assumptions_approved=bool(payload.get("assumptions_approved", False)),
         )
 
     @app.get("/api/v1/runs/{run_id}/events")

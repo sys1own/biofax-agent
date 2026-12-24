@@ -26,6 +26,9 @@ def export_sbml_l3(bioir: BioIR, out_path: str | Path) -> str:
         },
     )
     model = ET.SubElement(sbml, "model", {"id": f"biofax_{bioir.symbol_table.chassis_profile}"})
+    list_comp = ET.SubElement(model, "listOfCompartments")
+    for comp_id in sorted({sp.compartment for sp in bioir.symbol_table.species}):
+        ET.SubElement(list_comp, "compartment", {"id": comp_id, "constant": "true"})
     list_sp = ET.SubElement(model, "listOfSpecies")
     for sp in bioir.symbol_table.species:
         formula_str = "".join(f"{el}{cnt if cnt != 1 else ''}" for el, cnt in sorted(sp.formula.items()))
@@ -54,9 +57,9 @@ def export_sbml_l3(bioir: BioIR, out_path: str | Path) -> str:
         for sym, coeff in rxn.stoichiometry.items():
             f = float(coeff.to_fraction())
             if f < 0:
-                ET.SubElement(reactants, "speciesReference", {"species": sym, "stoichiometry": str(-f)})
+                ET.SubElement(reactants, "speciesReference", {"species": sym, "stoichiometry": str(-f), "constant": "true"})
             elif f > 0:
-                ET.SubElement(products, "speciesReference", {"species": sym, "stoichiometry": str(f)})
+                ET.SubElement(products, "speciesReference", {"species": sym, "stoichiometry": str(f), "constant": "true"})
 
     raw = ET.tostring(sbml, encoding="utf-8", xml_declaration=True)
     p = Path(out_path)

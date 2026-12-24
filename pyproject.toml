@@ -32,6 +32,9 @@ biofax = "biofax_agent.cli:main"
 where = ["."]
 include = ["biofax_agent*"]
 
+[tool.setuptools.package-data]
+biofax_agent = ["data_packs/**/*", "static/**/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [

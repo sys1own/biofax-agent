@@ -71,7 +71,14 @@ async function refreshProjects() {
     if (filter && !p.name.toLowerCase().includes(filter) && !p.project_id.toLowerCase().includes(filter)) continue;
     const li = document.createElement("li");
     if (p.project_id === state.activeProjectId) li.className = "selected";
-    li.innerHTML = `<span><strong>${p.name}</strong><br/><small>@project:${p.project_id} [${p.status}]</small></span>`;
+    const info = document.createElement("span");
+    const strong = document.createElement("strong");
+    strong.textContent = p.name;
+    const br = document.createElement("br");
+    const small = document.createElement("small");
+    small.textContent = `@project:${p.project_id} [${p.status}]`;
+    info.append(strong, br, small);
+    li.appendChild(info);
     const trashBtn = document.createElement("button");
     trashBtn.textContent = "Trash";
     trashBtn.onclick = async (e) => {
@@ -198,6 +205,10 @@ window.addEventListener("DOMContentLoaded", async () => {
       method: "POST",
       body: JSON.stringify({
         chassis_profile: document.getElementById("chassis-select").value,
+        aeration_regime: document.getElementById("aeration-regime").value,
+        feedstock: document.getElementById("feedstock-input").value,
+        target_product: document.getElementById("target-product").value,
+        mu_min: parseFloat(document.getElementById("mu-min").value || "0.2"),
         directive: document.getElementById("directive-input").value,
         budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "2.5"),
       }),

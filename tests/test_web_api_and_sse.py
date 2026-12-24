@@ -128,7 +128,10 @@ def test_sse_v2_replay_and_exactly_once_terminal(tmp_path: Path) -> None:
         "/api/v1/projects",
         json={"name": "SSE Proj", "chassis_profile": "yeast_Yeast9", "directive": "ethanol"},
     ).json()
-    run = client.post("/api/v1/runs", json={"project_id": proj["project_id"], "budget_cap_usd": 2.0}).json()
+    run = client.post(
+        "/api/v1/runs",
+        json={"project_id": proj["project_id"], "budget_cap_usd": 2.0, "assumptions_approved": True},
+    ).json()
     resp = client.get(f"/api/v1/runs/{run['run_id']}/events", headers={"Last-Event-ID": "1"})
     assert resp.status_code == 200
     assert resp.headers.get("x-accel-buffering") == "no"
@@ -144,7 +147,7 @@ def test_probe_parity_audit_exports_and_trash_undo(tmp_path: Path) -> None:
         json={"name": "Export Proj", "chassis_profile": "ecoli_iML1515", "directive": "ethanol"},
     ).json()
     pid = proj["project_id"]
-    client.post("/api/v1/runs", json={"project_id": pid, "budget_cap_usd": 2.0})
+    client.post("/api/v1/runs", json={"project_id": pid, "budget_cap_usd": 2.0, "assumptions_approved": True})
 
     # Zero-token probe parity with Python oracle
     probe_api = client.post(
