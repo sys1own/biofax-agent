@@ -1,0 +1,33 @@
+{
+  "chassis_profile": "pput_iJN1463",
+  "compartment_env": {
+    "c": {
+      "I_M": 0.25,
+      "T_K": 303.15,
+      "ngam_atp": 0.92,
+      "pH": 7.5,
+      "pMg": 3.0,
+      "proteome_g_gdw": 0.5
+    }
+  },
+  "native_baseline_flux": {
+    "biomass_max_h_inv": 0.85,
+    "ethanol_native_anaerobic": 0.0,
+    "glucose_uptake_max": 10.0
+  },
+  "pinned_cofactor_ratios": {
+    "atp_c/adp_c": [
+      1.0,
+      10.0
+    ],
+    "nadh_c/nad_c": [
+      0.01,
+      0.25
+    ],
+    "nadph_c/nadp_c": [
+      1.0,
+      50.0
+    ]
+  },
+  "version": "2026.1-offline-prototype"
+}

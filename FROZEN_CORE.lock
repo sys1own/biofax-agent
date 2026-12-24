@@ -1,0 +1,25 @@
+{
+  "files": {
+    "__init__.py": "3788f8aad309bd0171b6a137c7d1ef83c96d11c6c651cb460de62caa410e6abf",
+    "_native/Cargo.toml": "340e0249f7b2d57b40f51f8e18d065789a66748e8423c805d02d03eb8a258577",
+    "_native/src/bio_checker.rs": "423626a7d6cbf840a529cf9304500f33253032b6e398791d6618e66484dd270f",
+    "_native/src/expr_parser.rs": "45d0c57a53009a942397c737c9d0078692c08238ff4992b38f6c1263461fde0f",
+    "_native/src/his.rs": "8b0593af41dee30527a50a0e95fb110fa5957c706401a1f2137e3ef4bb57071f",
+    "_native/src/lib.rs": "8faa870fca0615a4e5d539da5e8566527f875bd5691563dc0883fac1b710fa53",
+    "_native/src/ode_solvers.rs": "1c12df70a0a1a3ef9dc8320f850e855de86a97f3b28acbaa08c7050259eb0ccc",
+    "_native/src/scope_check.rs": "d87e76418667e482d98da3c3d6e209911d9edf7ff99a40f6410e2bc93a2ba460",
+    "fsm/__init__.py": "5abc14b2771f88de406363891745021b64d53cd9d080d905ca6f63815f452bda",
+    "fsm/total_fsm.py": "5d6d887033edbf66f1cc1e26ebb7ce126a7ba3a0921f78a89e00c9799b5a2ea6",
+    "gates/__init__.py": "b106d455fdd676d105791b6ed56a32c46bc90002092512169413fa9a0c23e550",
+    "gates/epistemic_gates.py": "7f967b4fafede917af84a5117cc96885ce6805d3cd64a4f760e5a0453dbbbcbd",
+    "ir/__init__.py": "c01e7d7f0a0e9d763d7d758d8c3b7e40be97e7bfa147d69ff38b9efd9a0ac753",
+    "ir/bioir_compiler.py": "37a13e2b491ce2b18aa557214e6c0d56d4cb0608a0248c7d67701e2f6f078b86",
+    "ir/capabilities.py": "195fe716d5cac0dd6485e1fc9e283879a8fc7b5760c0db15428d84ee9f83fdf7",
+    "ir/unit_algebra.py": "20e862ce34a1ceb697c9d7446aafb83a964b2004bdeb98489c6729606da720c7",
+    "solvers/__init__.py": "e91dada00cec0e91b62e28b80e61488329ac6c43a1f40fa5c0baf5f095753cdf",
+    "solvers/farkas_exact.py": "c091de1ced4f7dff4bde35f11c8990b4e2ce23b50c994caf721c710693662a0a",
+    "solvers/z3_ladder.py": "539bfdc9647afb94d4651b11c3d88481f9fe2e9c7b583714927adb7fdc437f7a"
+  },
+  "merkle_blake3": "b378193ea52e030068aeef4d0c25240a113fafd88ac8b7d092d2b472103c923b",
+  "schema": "biofax.frozen_core_lock.v1"
+}

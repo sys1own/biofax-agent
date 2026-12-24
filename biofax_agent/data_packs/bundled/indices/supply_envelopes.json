@@ -1,0 +1,134 @@
+{
+  "bsub_iYO844": {
+    "accoa_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 4.0
+    },
+    "etoh_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 0.0
+    },
+    "g6p_c": {
+      "atp_net": -1.0,
+      "max_mol_per_mol_glc": 1.0,
+      "nadh_net": 0.0
+    },
+    "pyr_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 2.0
+    }
+  },
+  "cell_free_ecoli": {
+    "accoa_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 4.0
+    },
+    "etoh_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 0.0
+    },
+    "g6p_c": {
+      "atp_net": -1.0,
+      "max_mol_per_mol_glc": 1.0,
+      "nadh_net": 0.0
+    },
+    "pyr_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 2.0
+    }
+  },
+  "cglu_iCW773": {
+    "accoa_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 4.0
+    },
+    "etoh_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 0.0
+    },
+    "g6p_c": {
+      "atp_net": -1.0,
+      "max_mol_per_mol_glc": 1.0,
+      "nadh_net": 0.0
+    },
+    "pyr_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 2.0
+    }
+  },
+  "ecoli_iML1515": {
+    "accoa_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 4.0
+    },
+    "etoh_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 0.0
+    },
+    "g6p_c": {
+      "atp_net": -1.0,
+      "max_mol_per_mol_glc": 1.0,
+      "nadh_net": 0.0
+    },
+    "pyr_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 2.0
+    }
+  },
+  "pput_iJN1463": {
+    "accoa_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 4.0
+    },
+    "etoh_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 0.0
+    },
+    "g6p_c": {
+      "atp_net": -1.0,
+      "max_mol_per_mol_glc": 1.0,
+      "nadh_net": 0.0
+    },
+    "pyr_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 2.0
+    }
+  },
+  "yeast_Yeast9": {
+    "accoa_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 4.0
+    },
+    "etoh_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 0.0
+    },
+    "g6p_c": {
+      "atp_net": -1.0,
+      "max_mol_per_mol_glc": 1.0,
+      "nadh_net": 0.0
+    },
+    "pyr_c": {
+      "atp_net": 2.0,
+      "max_mol_per_mol_glc": 2.0,
+      "nadh_net": 2.0
+    }
+  }
+}

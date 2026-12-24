@@ -1,0 +1,42 @@
+"""OS resource limits and scrubbed environment for isolated worker subprocesses."""
+
+from __future__ import annotations
+
+import os
+import resource
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ResourceLimits:
+    cpu_seconds: int = 30
+    wall_seconds: float = 35.0
+    memory_mb: int = 2048
+    max_open_files: int = 256
+
+
+def apply_posix_limits(limits: ResourceLimits) -> None:
+    """Apply RLIMIT_CPU and RLIMIT_NOFILE in child process preexec_fn."""
+    try:
+        resource.setrlimit(resource.RLIMIT_CPU, (limits.cpu_seconds, limits.cpu_seconds))
+    except (ValueError, OSError):
+        pass
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = min(limits.max_open_files, hard) if hard > 0 else limits.max_open_files
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ValueError, OSError):
+        pass
+
+
+def scrubbed_env() -> dict[str, str]:
+    """Return a minimal deterministic environment with single-thread BLAS/OMP pins."""
+    env: dict[str, str] = {}
+    for key in ("PATH", "HOME", "LANG", "LC_ALL", "VIRTUAL_ENV", "PYTHONPATH"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env["OMP_NUM_THREADS"] = "1"
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["PYTHONHASHSEED"] = "0"
+    return env
