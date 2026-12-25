@@ -30,7 +30,11 @@ from biofax_agent.control.preflight_scope import (
     run_preflight_scope,
     run_species_preflight,
 )
-from biofax_agent.governance.budget_governor import BudgetGovernor, reconcile_workspace_holds
+from biofax_agent.governance.budget_governor import (
+    BudgetGovernor,
+    reconcile_workspace_holds,
+    worst_case_spend_note,
+)
 from biofax_agent.hypo_verify.ir.capabilities import CERTIFIED_PROOF_MODES, UniversalArchetype
 from biofax_agent.schemas.bioir import ALLOWLISTED_CHASSIS_PROFILES, BioIR
 from biofax_agent.schemas.errors import (
@@ -833,7 +837,7 @@ class ProjectService:
         """Full HUD snapshot of a run: the live in-memory one while it runs, else rebuilt from its persisted events."""
         keys = ("cycle", "max_cycles", "spent_usd", "reserved_usd", "cap_usd", "stage")
         if state is not None and terminal is None:
-            snap = {k: state.telemetry.get(k) for k in keys}
+            snap = {k: state.telemetry.get(k) for k in (*keys, "started_at")}
             return {**snap, "event_count": len(events)}
         snap = {"cycle": 0, "max_cycles": 0, "spent_usd": 0.0, "reserved_usd": 0.0, "cap_usd": 0.0, "stage": "Understand"}
         for e in events:  # replay in order: the latest value of each field wins; the terminal event is authoritative
@@ -1142,20 +1146,22 @@ class ProjectService:
         except FileNotFoundError:
             project_id = None
         spent = 0.0
+        disclosure: dict[str, Any] = {}
         if project_id is not None:
             dbp = self._project_dir(project_id) / "state.db"
             reconcile_workspace_holds(dbp)
             if dbp.exists():
                 with StateDB(dbp) as db:
                     spent = db.billing_total_usd()
+            disclosure = worst_case_spend_note(dbp)  # R-13: the settled total may include a conservative worst-case booking
             self._update_meta(project_id, lambda m: m.update(
                 status="RUN_FAILED", spent_usd=spent,
                 error={"code": "RUN_INTERRUPTED", "message": "The run stopped without a result (server restart or crash).",
-                       "hint": "Resume it from its last checkpoint, or start a new run."}))
+                       "hint": "Resume it from its last checkpoint, or start a new run.", **disclosure}))
         self.sse.publish(run_id, "run_failed", {
             "run_id": run_id, "code": "RUN_INTERRUPTED", "spent_usd": spent,
             "message": "The run stopped without a result (server restart or crash).",
-            "hint": "Resume it from its last checkpoint (POST /api/v1/runs/{id}/resume), or start a new run."}, terminal=True)
+            "hint": "Resume it from its last checkpoint (POST /api/v1/runs/{id}/resume), or start a new run.", **disclosure}, terminal=True)
 
     # ------------------------------------------------------------------------------ @project intents
     def run_intent(self, req: dict[str, Any]) -> dict[str, Any]:

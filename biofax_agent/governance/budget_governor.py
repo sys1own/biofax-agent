@@ -56,6 +56,38 @@ def reconcile_orphaned_holds(db: StateDB) -> float:
     return round(total, 8)
 
 
+def worst_case_reconciled_usd(db: StateDB) -> float:
+    """USD of this ledger that was booked at a hold's worst-case amount after a crash (`HOLD_RECONCILED_WORST_CASE` rows)."""
+    total = 0.0
+    for r in db._conn.execute("SELECT payload_jcs FROM billing_chain ORDER BY seq ASC").fetchall():  # noqa: SLF001
+        p = json.loads(r["payload_jcs"])
+        if p.get("kind") == KIND_RECONCILED:
+            total += float(p.get("amount_usd", 0.0))
+    return round(total, 8)
+
+
+def worst_case_spend_note(db_path: str | Path) -> dict[str, Any]:
+    """Disclosure fields for a run that failed or was interrupted: empty unless the ledger holds a crash-recovery worst-case booking."""
+    p = Path(db_path)
+    if not p.exists():
+        return {}
+    try:
+        with StateDB(p) as db:
+            usd = worst_case_reconciled_usd(db)
+    except Exception:  # noqa: BLE001 - an unreadable ledger is reported by the audit, never by this disclosure
+        return {}
+    if usd <= 0:
+        return {}
+    return {
+        "worst_case_reconciled_usd": usd,
+        "spend_note": (
+            f"The settled total includes ${usd:.4f} booked at the worst-case hold amount after a crash or restart: the interrupted "
+            "provider call could not be settled exactly, so a conservative upper bound was recorded instead of a smaller guess. "
+            "Actual provider charges are at most this amount."
+        ),
+    }
+
+
 def reconcile_workspace_holds(db_path: str | Path) -> float:
     """Reconcile orphaned holds of a workspace's ledger (used after an interrupted run). No-op if there is no ledger."""
     p = Path(db_path)

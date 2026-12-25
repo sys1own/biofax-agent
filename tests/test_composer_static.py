@@ -65,3 +65,17 @@ def test_every_units_label_is_explicit_on_numeric_controls() -> None:
         label = re.search(rf'<label[^>]*>(?:(?!</label>).)*?id="{fid}"', html, re.S)
         assert label and "micro-label" in label.group(0), fid
     assert "USD" in html and "8000" in html and 'id="directive-counter"' in html
+
+
+def test_release_audit_ui_guards_exist_in_the_shipped_assets() -> None:
+    """Cheap, browser-free locks for R-04 / R-06 / R-07 / R-08 / R-12 / R-13 (the behaviour is covered in test_release_ui_fixes.py)."""
+    js, html, css = _read("app.js"), _read("index.html"), _read("styles.css")
+    plan = js[js.index("async function planWithFlash"):js.index("async function approvePlanAndRun")]
+    assert "state.planFlight = " in plan and "composerSnapshot() !== baseline" in plan and "markPlanStale(" in plan  # R-04
+    assert "state.planFlight" in js[js.index("function onComposerEdit"):][:500]
+    assert 'persistSelected(' in js and "restoreSelectedProject" in js and "biofax.selectedProjectId" in js  # R-08
+    assert "started_at" in js[js.index("async function reattachActiveRun"):][:1500] and "--:--" in js and "--:--" in html  # R-06
+    assert 'id="hud-status"' in html and "function hudStateFor" in js and 'MODE: &mdash;' in html and ".hud-status[data-state" in css  # R-07
+    bounds = js[js.index("function applyPlanBounds"):][:2200]
+    assert "prefillFromSourceProject" in bounds and "hidePlanReview()" in bounds and "(Re-verify)" in js  # R-12
+    assert "spend_note" in js[js.index("function showRunError"):][:1500] and ".run-error-note" in css  # R-13

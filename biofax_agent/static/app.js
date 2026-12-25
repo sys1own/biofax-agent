@@ -40,6 +40,7 @@ const syncBuildIndicator = () => { if (window.SimWB) SimWB.syncIndicator(); };
 
 const SS_RUN = "biofax.activeRunId";
 const SS_PROJECT = "biofax.activeProjectId";
+const SS_SELECTED = "biofax.selectedProjectId"; // the project open on screen, kept across a reload even when no run is attached (R-08)
 
 function persistActiveRun(runId, projectId) {
   try {
@@ -53,6 +54,13 @@ function clearPersistedRun() {
     sessionStorage.removeItem(SS_RUN);
     sessionStorage.removeItem(SS_PROJECT);
   } catch { /* ignore */ }
+}
+
+function persistSelected(projectId) {
+  try {
+    if (projectId) sessionStorage.setItem(SS_SELECTED, projectId);
+    else sessionStorage.removeItem(SS_SELECTED);
+  } catch { /* storage disabled: the project is simply not restored after a reload */ }
 }
 
 function nowHms() {
@@ -93,6 +101,8 @@ function setProcessingState(active, stage = "Verify", phaseText = null) {
   strip.dataset.processing = active ? "true" : "false";
   strip.classList.toggle("is-processing", Boolean(active));
   if (statusEl) statusEl.hidden = !active;
+  const hudEl = document.getElementById("hud-status");
+  if (hudEl) hudEl.hidden = Boolean(active); // while something is processing, the PROCESSING chip replaces the project-state chip
   if (logDot) logDot.hidden = !active;
 
   if (active) {
@@ -100,9 +110,10 @@ function setProcessingState(active, stage = "Verify", phaseText = null) {
     if (phaseEl) phaseEl.textContent = phaseText || `PROCESSING · ${stage.toUpperCase()}`;
     if (!state.elapsedTimer) {
       // single authoritative start: the server's run_started.started_at (survives reloads); local clock only for non-run activity
-      state.elapsedStartMs = state.runStartMs || Date.now();
+      // R-06: a run attached before its server start time is known (reload, resume) shows "--:--", never a false 00:00
+      state.elapsedStartMs = state.runStartMs || (state.activeRunId ? 0 : Date.now());
       const tick = () => {
-        if (clockEl) clockEl.textContent = fmt.formatClock((Date.now() - state.elapsedStartMs) / 1000);
+        if (clockEl) clockEl.textContent = state.elapsedStartMs ? fmt.formatClock(Math.max(0, (Date.now() - state.elapsedStartMs) / 1000)) : "--:--";
       };
       tick();
       state.elapsedTimer = window.setInterval(tick, 1000);
@@ -254,6 +265,39 @@ function showRunError(err) {
     hint.textContent = fmt.formatText(err.hint);
     box.appendChild(hint);
   }
+  if (err.spend_note) { // R-13: the displayed spend includes a conservative worst-case booking made after a crash
+    const note = document.createElement("div");
+    note.className = "run-error-note";
+    note.textContent = fmt.formatText(err.spend_note);
+    box.appendChild(note);
+  }
+}
+
+// Project-state chip: the status of the project on screen (never "PROCESSING" or a run mode for something that is not running).
+function hudStateFor(status, tampered = false) {
+  const s = String(status || "").toUpperCase();
+  if (tampered) return { key: "tampered", label: "TAMPERED" };
+  if (!s || s === "DRAFT" || s === "PENDING") return { key: "idle", label: "IDLE" };
+  if (s === "RUNNING") return { key: "idle", label: "PROCESSING" };
+  if (s.includes("INFEASIBILITY")) return { key: "infeasible", label: "INFEASIBLE" };
+  if (s.startsWith("CERTIFIED")) return { key: "certified", label: "CERTIFIED" };
+  if (s === "RUN_PAUSED") return { key: "paused", label: "PAUSED" };
+  if (s === "AWAITING_ASSUMPTIONS") return { key: "awaiting", label: "AWAITING APPROVAL" };
+  if (s === "RUN_FAILED") return { key: "failed", label: "FAILED" };
+  if (s.includes("INCONCLUSIVE")) return { key: "inconclusive", label: "INCONCLUSIVE" };
+  return { key: "idle", label: s.replace(/_/g, " ") };
+}
+
+function setHudStatus(status, tampered = false) {
+  const el = document.getElementById("hud-status");
+  if (el) {
+    const st = hudStateFor(status, tampered);
+    el.textContent = st.label;
+    el.dataset.state = st.key;
+    el.title = `Project status: ${status || "no project"}`;
+  }
+  const mode = document.getElementById("telemetry-mode");
+  if (mode && String(status || "").toUpperCase() !== "RUNNING") mode.textContent = "MODE: \u2014"; // a run mode only exists while a run is live
 }
 
 function setTelemetry(t) {
@@ -277,12 +321,15 @@ function setTelemetry(t) {
 // Project payloads carry the live snapshot (mid-run / paused / failed) and the sealed results (finished); either way the HUD must show
 // the real numbers on selection, never the previous project's and never a stale "Cycle 0 / $0.0000".
 function hydrateTelemetry(proj) {
+  setHudStatus(proj.status, proj.integrity === "TAMPERED");
   const lt = proj.live_telemetry || null;
   const res = proj.results || null;
   const finished = res && !["RUNNING", "RUN_PAUSED", "RUN_FAILED", "AWAITING_ASSUMPTIONS"].includes(String(proj.status));
   if (finished) setTelemetry({ reset: true, cycle: res.cycles, max_cycles: lt ? lt.max_cycles : 0, spent_usd: res.spent_usd, cap_usd: res.cap_usd });
   else if (lt) setTelemetry({ reset: true, cycle: lt.cycle, max_cycles: lt.max_cycles, spent_usd: lt.spent_usd, reserved_usd: lt.reserved_usd, cap_usd: lt.cap_usd });
   else setTelemetry({ reset: true, cycle: proj.cycles || 0, spent_usd: proj.spent_usd || 0, cap_usd: proj.budget_cap_usd || 0 });
+  const note = proj.status === "RUN_FAILED" && proj.error && proj.error.spend_note;
+  if (note) document.getElementById("telemetry-spend").title = note;
 }
 
 function terminalTelemetry(d) {
@@ -470,9 +517,11 @@ function subscribeRunEvents(runId, projectId) {
     const halted = state.lastStage;
     endRun();
     terminalTelemetry(d);
+    setHudStatus("RUN_FAILED");
+    if (d.spend_note) document.getElementById("telemetry-spend").title = d.spend_note;
     setStageProgress("none", false, halted);
     if (state.hybridSub) setHybridSubstage(state.hybridSub, "halted");
-    showRunError({ code: d.code, message: d.message, hint: d.hint });
+    showRunError({ code: d.code, message: d.message, hint: d.hint, spend_note: d.spend_note });
     appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "error", message: `${d.code}: ${d.message}` });
     await refreshProjects();
     if (projectId) await refreshWorkbenchFor(projectId);
@@ -482,6 +531,7 @@ function subscribeRunEvents(runId, projectId) {
     const halted = state.lastStage;
     endRun();
     terminalTelemetry(d);
+    setHudStatus("RUN_PAUSED");
     state.pausedRunId = d.run_id;
     setStageProgress("none", false, halted);
     appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Run paused at cycle ${d.cycle} (settled ${fmt.formatUsd(d.spent_usd)}); use Resume to continue from the checkpoint` });
@@ -495,6 +545,7 @@ function subscribeRunEvents(runId, projectId) {
     const halted = state.lastStage;
     endRun();
     terminalTelemetry(d);
+    setHudStatus("AWAITING_ASSUMPTIONS");
     setStageProgress("none", false, halted);
     appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Paused: ${(d.assumptions || []).length} assumption(s) await your approval` });
     showAwaiting(d, projectId);
@@ -800,6 +851,7 @@ function hideAssumptionsCard() {
 async function selectProject(projectId, opts = {}) {
   const switched = state.activeProjectId !== projectId;
   state.activeProjectId = projectId;
+  persistSelected(projectId);
   if (switched) {
     // the previous project's stream must not leak into this one (and a reload re-attaches only the project actually on screen)
     closeEventSource();
@@ -839,6 +891,8 @@ async function selectProject(projectId, opts = {}) {
   if (incomplete) setStageProgress("none", false, proj.status === "RUN_FAILED" || proj.status === "RUN_PAUSED" ? "Verify" : "Evaluate");
   if (proj.active_run_id && state.activeRunId !== proj.active_run_id) {
     clearLiveLogs();
+    const t0 = proj.live_telemetry && Number(proj.live_telemetry.started_at);
+    if (Number.isFinite(t0) && t0 > 0) state.runStartMs = Math.min(Date.now(), Math.round(t0 * 1000)); // R-06: seed from the server before the clock starts
     subscribeRunEvents(proj.active_run_id, projectId);
   }
   if (window.SimWB) await SimWB.load(projectId, proj);
@@ -1121,6 +1175,26 @@ function plainDecimal(x) {
 // values is discarded, and nothing is started.
 const BOUNDS_LIMITS = { glucose_uptake: [0, 1000], mu_min: [0, 10] };
 
+function reverifyName(name, maxChars) {
+  const base = String(name || "Untitled Pathway").replace(/\s*\(Re-verify\)\s*$/, "").trim() || "Untitled Pathway";
+  const suffix = " (Re-verify)";
+  return `${base.slice(0, Math.max(1, maxChars - suffix.length))}${suffix}`;
+}
+
+// The project whose Workbench triggered the re-verification supplies the composer's name and directive (the bounds are written by the caller).
+function prefillFromSourceProject() {
+  const src = (state.projects || []).find((p) => p.project_id === state.activeProjectId);
+  if (!src) return;
+  const lim = composerLimits();
+  state.applying = true;
+  byId("proj-name").value = reverifyName(src.name, lim.name_max_chars || 120);
+  if (typeof src.directive === "string" && src.directive.trim()) byId("directive-input").value = src.directive;
+  state.applying = false;
+  for (const id of ["proj-name", "directive-input"]) setFieldError(id, "");
+  updateDirectiveCounter();
+  updateParentPill();
+}
+
 function applyPlanBounds(bounds, source) {
   const cur = readComposer();
   const next = { feedstock_name: cur.feedstockName, glucose_uptake: Number(bounds.glucose_uptake), mu_min: Number(bounds.mu_min) };
@@ -1135,6 +1209,8 @@ function applyPlanBounds(bounds, source) {
   muEl.dataset.touched = "1";
   for (const id of ["uptake-max", "mu-min"]) setFieldError(id, "");
   discardPlan(false); // a ledger reviewed for the old bounds no longer matches the form; the server would refuse the digest anyway
+  hidePlanReview(); // ... and its review card (with the stale digest behind its Approve button) must not stay on screen
+  if (source === "simulator") prefillFromSourceProject(); // R-12: a re-verification carries the source project's name and directive too
   state.planBounds = { ...next, source: source || "form" };
   return { ok: true, bounds: next };
 }
@@ -1406,6 +1482,23 @@ function selectSpecSubtab(which) {
 }
 
 // Reload mid-run: re-attach to the persisted run; the SSE endpoint replays from the start and appendLogEntry de-dups by event id.
+// R-08: after a reload, reopen the project that was on screen (an AWAITING_ASSUMPTIONS / paused / certified project has no live run to
+// re-attach, so without this the page came back empty and the approval card needed a manual re-selection).
+async function restoreSelectedProject() {
+  let id = null;
+  try { id = sessionStorage.getItem(SS_SELECTED); } catch { return; }
+  if (!id || state.activeProjectId) return;
+  if (!state.projects.some((p) => p.project_id === id)) {
+    persistSelected(null);
+    return;
+  }
+  try {
+    await selectProject(id);
+  } catch {
+    persistSelected(null);
+  }
+}
+
 async function reattachActiveRun() {
   let runId = null;
   let projectId = null;
@@ -1424,7 +1517,7 @@ async function reattachActiveRun() {
     }
     if (st.status !== "RUNNING") {
       if (st.status === "RUN_FAILED" && st.result) {
-        showRunError({ code: st.result.code, message: st.result.message, hint: st.result.hint });
+        showRunError({ code: st.result.code, message: st.result.message, hint: st.result.hint, spend_note: st.result.spend_note });
         setStageProgress("none", false, "Verify");
       }
       clearPersistedRun();
@@ -1432,6 +1525,8 @@ async function reattachActiveRun() {
     }
     if (state.activeRunId !== runId || !state.eventSource) { // selectProject may already have attached this very run: never a second stream
       clearLiveLogs();
+      const t0 = Number(st.started_at);
+      if (Number.isFinite(t0) && t0 > 0) state.runStartMs = Math.min(Date.now(), Math.round(t0 * 1000));
       subscribeRunEvents(runId, projectId);
     }
   } catch {
@@ -1472,13 +1567,13 @@ function setPlanActions() {
   }
 }
 
-function markPlanStale(reason) {
+function markPlanStale(reason, { inFlight = false } = {}) {
   if (!state.plan || state.plan.stale) return;
   state.plan.stale = true;
   state.planDigest = null;
   state.hybrid.plan = null;
   const banner = byId("plan-stale-banner");
-  banner.textContent = `${reason} after planning, so the earlier approval was cleared. Plan with Flash again to review a fresh ledger, or click Apply Plan to Inputs to restore the planned values.`;
+  banner.textContent = `${reason}${inFlight ? "" : " after planning"}, so the earlier approval was cleared. Plan with Flash again to review a fresh ledger, or click Apply Plan to Inputs to restore the planned values.`;
   banner.hidden = false;
   byId("plan-review-card").classList.add("stale");
   setPlanActions();
@@ -1486,20 +1581,27 @@ function markPlanStale(reason) {
 
 // Called on every real edit (input/change events only; programmatic writes never fire them). `force` skips the snapshot comparison.
 function onComposerEdit(reason = "A composer field changed", force = false) {
-  if (state.applying || !state.plan || state.plan.stale) return;
+  if (state.applying) return;
+  if (state.planFlight && !state.plan) { // R-04: an edit while /plan is in flight is remembered, so the arriving plan is born stale
+    if (force || composerSnapshot() !== state.planFlight.baseline) state.planFlight.edited = true;
+    return;
+  }
+  if (!state.plan || state.plan.stale) return;
   if (force || composerSnapshot() !== state.plan.baseline) markPlanStale(reason);
+}
+
+function hidePlanReview() {
+  byId("plan-review-card").hidden = true;
+  byId("plan-review-card").classList.remove("stale");
+  byId("plan-stale-banner").hidden = true;
+  renderClarifications(null);
 }
 
 function discardPlan(hide = true) {
   state.plan = null;
   state.planDigest = null;
   state.hybrid.plan = null;
-  if (hide) {
-    byId("plan-review-card").hidden = true;
-    byId("plan-review-card").classList.remove("stale");
-    byId("plan-stale-banner").hidden = true;
-    renderClarifications(null);
-  }
+  if (hide) hidePlanReview();
 }
 
 const PLAN_FIELD_ROWS = [
@@ -1665,7 +1767,12 @@ async function planWithFlash() {
       budget_cap_usd: c.budget,
     }, true);
     const baseline = composerSnapshot();
+    state.planFlight = { baseline, edited: false };
     const plan = await api("/api/v1/plan", { method: "POST", body: JSON.stringify(body) });
+    // R-04: anything the user changed while Flash was planning makes this plan stale on arrival (decided BEFORE the plan writes its own fields)
+    const editedInFlight = Boolean(state.planFlight && state.planFlight.edited) || composerSnapshot() !== baseline;
+    state.planFlight = null;
+    const staleNow = () => markPlanStale("A composer field changed while Flash was planning", { inFlight: true });
     // the planner call is metered: its settled cost belongs on the HUD at once (it is the project's spend so far)
     setTelemetry({ reset: true, spent_usd: Number(plan.planner_cost_usd) || 0, cap_usd: c.budget, reserved_usd: 0 });
     state.plan = { resp: plan, digest: plan.assumptions_digest || null, baseline, stale: false };
@@ -1676,16 +1783,19 @@ async function planWithFlash() {
       return;
     }
     state.planDigest = plan.assumptions_digest;
-    if (plan.hybrid) applyHybridPlan(plan);
+    if (plan.hybrid && !editedInFlight) applyHybridPlan(plan); // never overwrite what the user just typed; "Apply Plan to Inputs" does it on request
     byId("assumptions-card").hidden = true; // the in-run pause card is separate and only belongs to a paused run
     renderClarifications(null);
     renderPlanReview(plan);
+    if (editedInFlight) staleNow();
+    else state.plan.baseline = composerSnapshot(); // the hybrid plan may have filled the form: that state is what the plan covers
     appendLogEntry({ stage: "PLANNER", status: "warning", message: `Plan ready (planner cost ${fmt.formatUsd(plan.planner_cost_usd)}); ${plan.assumptions_ledger.length} assumptions awaiting your approval \u2014 no run was started` });
   } catch (e) {
     showRunError({ code: e.code || "PLAN_FAILED", message: e.message, hint: e.hint });
     appendLogEntry({ stage: "PLANNER", status: "error", message: `${e.code || "ERROR"}: ${e.message}` });
   } finally {
     state.planning = false;
+    state.planFlight = null;
     byId("plan-flash-btn").disabled = false;
     setProcessingState(false);
   }
@@ -1849,6 +1959,7 @@ async function launchRun({ digest = null } = {}) {
     if (digest) spec.assumptions_digest = digest;
     const proj = await api("/api/v1/projects", { method: "POST", body: JSON.stringify(spec) });
     state.activeProjectId = proj.project_id;
+    persistSelected(proj.project_id);
     // the server-held digest of the /plan ledger the user explicitly approved (the server enforces it; the UI never self-approves)
     const runBody = { project_id: proj.project_id, budget_cap_usd: cap, assumptions_approved: Boolean(digest) };
     if (digest) runBody.assumptions_digest = digest;
@@ -1949,6 +2060,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   updateDirectiveCounter();
   updateParentPill();
   await reattachActiveRun();
+  await restoreSelectedProject();
 
   document.getElementById("sidebar-toggle").addEventListener("click", toggleRail);
   window.addEventListener("keydown", (e) => {

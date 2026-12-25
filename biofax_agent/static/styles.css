@@ -500,6 +500,14 @@ input, select, textarea, button, table, svg text { font-variant-numeric: tabular
   border-radius: 4px;
 }
 .telemetry-metric { font-size: 11.5px; color: var(--text-ice); }
+/* Project state chip: Teal certified, Indigo proof, Amber paused / awaiting / inconclusive, Rose failed, Crimson tamper, neutral idle */
+.hud-status[hidden] { display: none; }
+.hud-status[data-state="idle"] { color: var(--text-muted); background: transparent; border-color: var(--border-subtle); }
+.hud-status[data-state="certified"] { color: var(--verdict-ok-fg); background: var(--verdict-ok-bg); border-color: var(--verdict-ok-bd); }
+.hud-status[data-state="infeasible"] { color: var(--verdict-proof-fg); background: var(--verdict-proof-bg); border-color: var(--verdict-proof-bd); }
+.hud-status[data-state="paused"], .hud-status[data-state="awaiting"], .hud-status[data-state="inconclusive"] { color: var(--verdict-warn-fg); background: var(--verdict-warn-bg); border-color: var(--verdict-warn-bd); }
+.hud-status[data-state="failed"] { color: var(--verdict-stall-fg); background: var(--verdict-stall-bg); border-color: var(--verdict-stall-bd); }
+.hud-status[data-state="tampered"] { color: var(--verdict-err-fg); background: var(--verdict-err-bg); border-color: var(--verdict-err-bd); }
 
 /* Form Grid & Inputs */
 .form-grid {
@@ -790,6 +798,7 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
 .run-error.is-refused { color: var(--verdict-refused-fg); background: var(--verdict-refused-bg); border-color: var(--verdict-refused-bd); border-style: dashed; }
 .run-error.is-refused .run-error-hint { color: var(--verdict-refused-fg); }
 .run-error-hint { margin-top: 4px; color: #fda4af; opacity: 0.9; }
+.run-error-note { margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(251, 191, 36, 0.45); color: var(--verdict-warn-fg); font-size: 12px; }
 .export-card:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .scope-tag {

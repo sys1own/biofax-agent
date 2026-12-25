@@ -44,7 +44,7 @@ from biofax_agent.docs_writer.hybrid_docs import (
 from biofax_agent.docs_writer.metabolic_spec import write_metabolic_spec
 from biofax_agent.docs_writer.pathway_dossier import inline_code, write_pathway_dossier
 from biofax_agent.docs_writer.progress_log import append_progress_log
-from biofax_agent.governance.budget_governor import BudgetGovernor
+from biofax_agent.governance.budget_governor import BudgetGovernor, worst_case_spend_note
 from biofax_agent.schemas.errors import PreflightRefusalError
 from biofax_agent.service.audit import RESULTS_FILE, seal_billing_state, seal_results_bytes
 from biofax_agent.service.sse_v2 import SSEEventBroker
@@ -344,6 +344,7 @@ class RunState:
         self.telemetry: dict[str, Any] = {
             "cycle": 0, "max_cycles": 0, "spent_usd": 0.0, "reserved_usd": 0.0, "cap_usd": 0.0, "stage": "Understand",
             "status": "RUNNING", "event_count": 0,
+            "started_at": time.time(),  # authoritative start of this run: a reloaded browser seeds its elapsed clock from it (R-06)
         }
 
 
@@ -423,7 +424,7 @@ class RunManager:
         ev = self.broker.publish(run_id, "run_started", {"run_id": run_id, "project_id": project_id, "mode": "EXPLORE",
                                                          "cap_usd": lock.budget_cap_usd, "max_cycles": lock.max_cycles,
                                                          "cycle": initial_cycle, "spent_usd": round(initial_spent, 6), "reserved_usd": 0.0,
-                                                         "resumed": resume, "started_at": time.time()})
+                                                         "resumed": resume, "started_at": state.telemetry["started_at"]})
         if ev is not None:
             state.telemetry["event_count"] = ev.event_id
 
@@ -575,7 +576,9 @@ class RunManager:
         state.status = "RUN_FAILED"
         state.result = {"code": code, "message": message, "hint": hint, "spent_usd": spent}
         term = self._terminal_fields(state, spent)
-        error = {"code": code, "message": message, "hint": hint}
+        disclosure = worst_case_spend_note(pdir / "state.db")  # R-13: say so when the spend includes a crash-recovery worst-case booking
+        term.update(disclosure)
+        error = {"code": code, "message": message, "hint": hint, **disclosure}
         # status first (a client that reacts to the terminal event must already see RUN_FAILED), then free the slot, then publish
         self._update_meta(state.project_id, lambda m: m.update(
             status="RUN_FAILED", error=error, recent_logs=list(recent), spent_usd=spent, live_telemetry={**state.telemetry, **term, "status": "RUN_FAILED"}))

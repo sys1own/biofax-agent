@@ -199,3 +199,31 @@ def test_r14_biofax_run_refuses_an_impossible_yield_before_creating_the_workspac
     ws3 = tmp_path / "ws_beam"
     res3 = CliRunner().invoke(cli_main, ["run", "--workspace", str(ws3), "--provider", "deepseek", "--directive", "Design a structural steel I-beam"])
     assert res3.exit_code == 3 and not ws3.exists()
+
+
+# --------------------------------------------------------------------------------------------------- R-13
+def test_r13_crash_recovery_worst_case_booking_is_disclosed_on_run_failed(tmp_path: Path) -> None:
+    from biofax_agent.governance.budget_governor import BudgetGovernor
+    from biofax_agent.service.sse_v2 import SSEEventBroker
+
+    h = Harness(tmp_path, [MIXED_ACID_NETWORK])
+    pid = h.project()
+    rid = "run_crash0001"
+    pdir = h.pdir(pid)
+    meta_p = pdir / "project_meta.json"
+    meta_p.write_text(json.dumps({**json.loads(meta_p.read_text(encoding="utf-8")), "status": "RUNNING", "last_run_id": rid}), encoding="utf-8")
+    db = StateDB(pdir / "state.db")
+    gov = BudgetGovernor(db, cap_usd=1.0)
+    assert gov.hold(0.20, role="SEARCH", tier="deepseek-v4-pro", cycle=1)  # kill -9 before settle: the hold stays open
+    db.close()
+    SSEEventBroker(h.projects / ".events").publish(rid, "run_started", {"run_id": rid})
+    st = h.client.get(f"/api/v1/runs/{rid}").json()
+    assert st["status"] == "RUN_FAILED" and st["result"]["code"] == "RUN_INTERRUPTED"
+    res = st["result"]
+    assert res["worst_case_reconciled_usd"] == pytest.approx(0.20) and res["spent_usd"] == pytest.approx(0.20)
+    assert "worst-case" in res["spend_note"] and "conservative" in res["spend_note"]
+    proj = h.client.get(f"/api/v1/projects/{pid}").json()
+    assert proj["status"] == "RUN_FAILED" and proj["error"]["worst_case_reconciled_usd"] == pytest.approx(0.20)  # a reload shows it too
+    # a clean run's failure carries no such field (the note appears only when the ledger really holds a worst-case booking)
+    pid2 = h.project()
+    assert "spend_note" not in (h.client.get(f"/api/v1/projects/{pid2}").json().get("error") or {})
