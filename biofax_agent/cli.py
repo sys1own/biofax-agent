@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import click
@@ -11,12 +12,10 @@ import click
 from biofax_agent.control.preflight_scope import run_preflight_scope
 from biofax_agent.data_packs.registry import get_default_loader
 from biofax_agent.docs_writer.metabolic_spec import write_metabolic_spec
-from biofax_agent.docs_writer.pathway_dossier import verify_pathway_dossier, write_pathway_dossier
-from biofax_agent.docs_writer.progress_log import append_progress_log
 from biofax_agent.schemas.errors import PreflightRefusalError
 from biofax_agent.schemas.exit_codes import BiofaxExitCode
-from biofax_agent.storage.manifest import RunManifest
-from biofax_agent.storage.sealing import SealTag, seal_jcs
+from biofax_agent.service.audit import audit_workspace
+from biofax_agent.service.run_manager import LiveConfig, archive_previous_run
 from biofax_agent.storage.state_db import StateDB
 
 
@@ -25,52 +24,95 @@ def main() -> None:
     """Biofax-Agent deterministic metabolic verification & simulation CLI."""
 
 
+def _live_config(provider: str | None, pricing: Path | None, packs: Path | None) -> LiveConfig:
+    return LiveConfig(provider=provider, pricing_path=pricing, packs_dir=packs)
+
+
 @main.command()
 @click.option("--workspace", type=click.Path(path_type=Path), required=True)
 @click.option("--chassis-profile", default="ecoli_iML1515", show_default=True)
 @click.option("--directive", default="Verify anaerobic glucose to ethanol pathway", show_default=True)
-def run(workspace: Path, chassis_profile: str, directive: str) -> None:
-    """Run offline preflight, initialize sealed SQLite WAL workspace, and write PATHWAY_DOSSIER.md."""
+@click.option("--feedstock", default="D-Glucose", show_default=True, help="Feedstock name / ChEBI / BiGG symbol from the sealed metabolite pack.")
+@click.option("--product", default="Ethanol", show_default=True, help="Target product name / ChEBI / BiGG symbol.")
+@click.option("--uptake", type=float, default=10.0, show_default=True, help="Max feedstock uptake (mmol/gDW/h).")
+@click.option("--mu-min", type=float, default=0.2, show_default=True)
+@click.option("--prod-min", type=float, default=1.0, show_default=True)
+@click.option("--aeration", default="anaerobic_batch", show_default=True)
+@click.option("--max-cycles", type=int, default=4, show_default=True)
+@click.option("--budget", type=float, default=0.75, show_default=True, help="Hard USD cap enforced by BudgetGovernor.")
+@click.option("--provider", default="deepseek", show_default=True)
+@click.option("--pricing", type=click.Path(path_type=Path), default=None)
+@click.option("--packs", type=click.Path(path_type=Path), default=None)
+def run(
+    workspace: Path,
+    chassis_profile: str,
+    directive: str,
+    feedstock: str,
+    product: str,
+    uptake: float,
+    mu_min: float,
+    prod_min: float,
+    aeration: str,
+    max_cycles: int,
+    budget: float,
+    provider: str,
+    pricing: Path | None,
+    packs: Path | None,
+) -> None:
+    """Run the real live CEGIS pipeline (LLM proposals + deterministic verification) in WORKSPACE.
+
+    Fails closed (exit 1, nothing written) when the provider key, pricing, packs or native runtime are unavailable.
+    Exit code is derived from the verdict (0 certified).
+    """
+    from biofax_agent.control.live_pipeline import LiveVerificationPipeline, PipelineError, RunLock
+    from biofax_agent.control.llm_two_stage import ProviderError
+    from biofax_agent.service.run_manager import write_artifacts
+
+    live = _live_config(provider, pricing, packs)
     try:
         run_preflight_scope(chassis_profile=chassis_profile, directive=directive)
     except PreflightRefusalError as exc:
         click.echo(f"PREFLIGHT REFUSED: {exc}", err=True)
         sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
-
-    loader = get_default_loader()
+    ready = live.readiness()
+    if not ready["ready"]:
+        for r in ready["reasons"]:
+            click.echo(f"BLOCKED {r['code']}: {r['message']}\n  hint: {r['hint']}", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    loader = live.loader()
+    feed, prod = loader.resolve_species(feedstock), loader.resolve_species(product)
+    if feed is None or prod is None:
+        click.echo(f"PREFLIGHT REFUSED: cannot resolve {'feedstock' if feed is None else 'product'} in the sealed metabolite pack", err=True)
+        sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
     workspace.mkdir(parents=True, exist_ok=True)
-    init_lock = {"chassis_profile": chassis_profile, "directive": directive}
-    init_lock_seal = seal_jcs(SealTag.INIT_LOCK, init_lock)
-    run_id = f"run_{init_lock_seal[:12]}"
-
-    with StateDB(workspace / "state.db") as db:
-        db.set_metadata("init_lock", init_lock, tag=SealTag.INIT_LOCK)
-        db.append_billing({"cycle": 0, "role": "PREFLIGHT", "tier": "OFFLINE", "amount_usd": 0.0})
-        db.save_checkpoint(0, "CERTIFY", 1.0, {"verdict": "CERTIFIED_FEASIBLE"})
-
-    append_progress_log(workspace, 0, f"Initialized {run_id} on {chassis_profile}")
-    _, dossier_seal = write_pathway_dossier(
-        workspace=workspace,
-        run_id=run_id,
-        chassis_profile=chassis_profile,
-        init_lock_seal=init_lock_seal,
-        data_packs_seal=loader.lock.aggregate_blake3,
-        verdict="CERTIFIED_FEASIBLE",
-        certified_facts=["Offline data packs verified against DATA_PACKS.lock", "Preflight scope clean"],
-        receipts={"init_lock": init_lock_seal},
+    archive_previous_run(workspace)
+    lock = RunLock(
+        project_id=workspace.name, chassis_profile=chassis_profile, directive=directive, feedstock=feed, product=prod,
+        uptake_max=uptake, mu_min=mu_min, prod_min=prod_min, aeration=aeration, max_cycles=max_cycles,
+        budget_cap_usd=budget, attempt=int(time.time()),
     )
-    manifest = RunManifest(
-        run_id=run_id,
-        chassis_profile=chassis_profile,
-        init_lock_seal=init_lock_seal,
-        data_packs_lock_seal=loader.lock.aggregate_blake3,
-        dossier_seal=dossier_seal,
-        receipt_seals={"init_lock": init_lock_seal},
-        verdict="CERTIFIED_FEASIBLE",
+    run_id = f"run_{lock.seal()[:12]}"
+
+    def emit(kind: str, data: dict) -> None:
+        if kind == "step_log":
+            click.echo(f"[{data['stage']:<10}] {data['status']:<9} {data['message']}")
+
+    try:
+        with StateDB(workspace / "state.db") as db:
+            pipe = LiveVerificationPipeline(db=db, provider_factory=live.make_factory(), loader=loader, emit=emit)
+            outcome = pipe.run(lock)
+    except PreflightRefusalError as exc:
+        click.echo(f"PREFLIGHT REFUSED: {exc}", err=True)
+        sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
+    except (PipelineError, ProviderError) as exc:
+        click.echo(f"RUN FAILED {exc.code}: {exc.message}\n  hint: {exc.hint}", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    art = write_artifacts(workspace, run_id, outcome, loader)
+    click.echo(
+        f"{outcome.verdict} run_id={run_id} cycles={outcome.cycles} spent=${outcome.spent_usd:.6f}/{outcome.cap_usd:.2f} "
+        f"dossier_seal={art['dossier_seal']}"
     )
-    manifest.write_json(workspace / "run_manifest.json")
-    click.echo(f"CERTIFIED_OK run_id={run_id} dossier_seal={dossier_seal}")
-    sys.exit(int(BiofaxExitCode.CERTIFIED_OK))
+    sys.exit(outcome.exit_code)
 
 
 @main.command()
@@ -106,14 +148,21 @@ def simulate(chassis_profile: str) -> None:
 
 @main.command()
 @click.option("--workspace", type=click.Path(path_type=Path), required=True)
-@click.option("--chassis-profile", default="ecoli_iML1515", show_default=True)
-def spec(workspace: Path, chassis_profile: str) -> None:
-    """Generate unsealed exploratory METABOLIC_SPEC.md."""
+def spec(workspace: Path) -> None:
+    """Re-render the unsealed METABOLIC_SPEC.md from the workspace's real run results."""
+    from biofax_agent.service.run_manager import spec_findings
+
+    rp = workspace / "run_results.json"
+    if not rp.exists():
+        click.echo("No completed run in this workspace; the spec is derived from real run findings only.", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    res = json.loads(rp.read_text(encoding="utf-8"))
     out = write_metabolic_spec(
         workspace=workspace,
-        run_id="exploratory",
-        chassis_profile=chassis_profile,
-        exploratory_notes=["Consider testing alternate feedstock uptake or cofactor regeneration"],
+        run_id=res["run_id"],
+        chassis_profile=res["lock"]["chassis_profile"],
+        exploratory_notes=res.get("exploratory_notes") or ["No verified candidate: refine the directive or raise the budget and retry."],
+        findings=spec_findings(res),
     )
     click.echo(f"Wrote unsealed {out}")
 
@@ -121,41 +170,35 @@ def spec(workspace: Path, chassis_profile: str) -> None:
 @main.command("export-sim")
 @click.option("--workspace", type=click.Path(path_type=Path), required=True)
 def export_sim(workspace: Path) -> None:
-    """Report exported simulation artifacts in workspace."""
-    click.echo(f"Workspace ready for SBML/standalone export: {workspace}")
+    """Write the SBML L3 model and standalone Python simulator for the workspace's certified model."""
+    from biofax_agent.schemas.bioir import BioIR
+    from biofax_agent.service.audit import BIOIR_FILE
+    from biofax_agent.sim.exporters.sbml_l3 import export_sbml_l3
+    from biofax_agent.sim.exporters.standalone import export_standalone_python
+
+    bp = workspace / BIOIR_FILE
+    if not bp.exists():
+        click.echo("No certified model in this workspace; run the pipeline to CERTIFIED_FEASIBLE first.", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    bioir = BioIR.model_validate(json.loads(bp.read_text(encoding="utf-8")))
+    export_sbml_l3(bioir, workspace / "model" / "pathway.sbml.xml")
+    export_standalone_python(bioir, workspace / "model" / "simulator.py")
+    click.echo(f"Wrote {workspace / 'model' / 'pathway.sbml.xml'} and {workspace / 'model' / 'simulator.py'}")
 
 
 @main.command()
 @click.option("--workspace", type=click.Path(path_type=Path), required=True)
-def audit(workspace: Path) -> None:
-    """Independently verify BLAKE3 hash chains, PATHWAY_DOSSIER.md (0x16), and receipts.
-    Exits 0 if clean, 6 if any tamper is detected.
+@click.option("--packs", type=click.Path(path_type=Path), default=None, help="Data-pack directory to cross-check (default: bundled).")
+def audit(workspace: Path, packs: Path | None) -> None:
+    """Independently verify billing chain, INIT_LOCK, PATHWAY_DOSSIER.md (0x16), manifest, BioIR seal and data packs.
+
+    Fully offline. Exits 0 if clean, 6 if any tamper or missing sealed artifact is detected.
     """
-    db_path = workspace / "state.db"
-    dossier_path = workspace / "PATHWAY_DOSSIER.md"
-    manifest_path = workspace / "run_manifest.json"
-
-    if not db_path.exists() or not dossier_path.exists() or not manifest_path.exists():
-        click.echo("AUDIT FAILED: missing required sealed artifacts", err=True)
+    res = audit_workspace(workspace, packs_dir=LiveConfig.resolve_packs_dir(packs))
+    if not res["ok"]:
+        click.echo(f"AUDIT TAMPER/FAILED: {res['detail']}", err=True)
         sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED))
-
-    with StateDB(db_path) as db:
-        ok_chain, chain_msg = db.verify_billing_chain()
-        if not ok_chain:
-            click.echo(f"AUDIT TAMPER (billing chain): {chain_msg}", err=True)
-            sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED))
-
-    ok_dossier, dossier_res = verify_pathway_dossier(dossier_path)
-    if not ok_dossier:
-        click.echo(f"AUDIT TAMPER (PATHWAY_DOSSIER.md): {dossier_res}", err=True)
-        sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED))
-
-    manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest_raw.get("dossier_seal") != dossier_res:
-        click.echo("AUDIT TAMPER: run_manifest.json dossier_seal mismatch", err=True)
-        sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED))
-
-    click.echo(f"AUDIT OK: billing_chain=verified dossier_seal={dossier_res}")
+    click.echo(f"AUDIT OK: verdict={res.get('verdict')} dossier_seal={res['dossier_seal']} checks=" + ",".join(k for k, v in res.items() if k.endswith("_ok") and v))
     sys.exit(int(BiofaxExitCode.CERTIFIED_OK))
 
 
@@ -164,6 +207,7 @@ def audit(workspace: Path) -> None:
 @click.option("--provider", default="deepseek", show_default=True)
 @click.option("--pricing", type=click.Path(path_type=Path), default=None)
 @click.option("--packs", type=click.Path(path_type=Path), default=None)
+@click.option("--max-run-usd", type=float, default=None, help="Server-side hard ceiling for any single run's budget.")
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", type=int, default=8000, show_default=True)
 def serve(
@@ -171,15 +215,21 @@ def serve(
     provider: str,
     pricing: Path | None,
     packs: Path | None,
+    max_run_usd: float | None,
     host: str,
     port: int,
 ) -> None:
-    """Launch the local Biofax-Agent FastAPI + zero-bundler web workspace."""
+    """Launch the local Biofax-Agent FastAPI + zero-bundler web workspace wired to the live provider."""
     import uvicorn
 
     from biofax_agent.web.app import create_app
 
-    app = create_app(projects_dir=projects_dir)
+    live = _live_config(provider, pricing, packs)
+    ready = live.readiness()
+    click.echo(f"live provider={provider} ready={ready['ready']} native_runtime={ready['native_runtime']['available']}")
+    for r in ready["reasons"]:
+        click.echo(f"WARNING {r['code']}: {r['message']} ({r['hint']}) -- Run will fail closed until fixed.", err=True)
+    app = create_app(projects_dir=projects_dir, max_run_usd=max_run_usd, live=live)
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 

@@ -11,6 +11,7 @@ const state = {
   elapsedTimer: null,
   elapsedStartMs: 0,
   eventSource: null,
+  activeRunId: null,
 };
 
 function nowHms() {
@@ -121,35 +122,94 @@ function appendLogEntry(entry) {
   if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
-function subscribeRunEvents(runId) {
+function showRunError(err) {
+  const box = document.getElementById("run-error");
+  if (!box) return;
+  if (!err) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.hidden = false;
+  box.textContent = "";
+  const code = document.createElement("strong");
+  code.textContent = err.code || "ERROR";
+  const msg = document.createElement("span");
+  msg.textContent = ` ${err.message || ""}`;
+  box.append(code, msg);
+  if (err.hint) {
+    const hint = document.createElement("div");
+    hint.className = "run-error-hint";
+    hint.textContent = err.hint;
+    box.appendChild(hint);
+  }
+}
+
+function setTelemetry(t) {
+  if (!t) return;
+  const cyc = document.getElementById("telemetry-cycles");
+  const spend = document.getElementById("telemetry-spend");
+  const mode = document.getElementById("telemetry-mode");
+  if (cyc && t.cycle != null) cyc.textContent = t.max_cycles ? `Cycle ${t.cycle}/${t.max_cycles}` : `Cycle ${t.cycle}`;
+  if (spend && t.spent_usd != null) spend.textContent = `$${Number(t.spent_usd).toFixed(4)} / $${Number(t.cap_usd ?? 0).toFixed(2)}`;
+  if (mode && t.mode) mode.textContent = `MODE: ${t.mode}`;
+}
+
+function closeEventSource() {
   if (state.eventSource) {
     state.eventSource.close();
     state.eventSource = null;
   }
+}
+
+function subscribeRunEvents(runId, projectId) {
+  closeEventSource();
+  state.activeRunId = runId;
   const es = new EventSource(`/api/v1/runs/${runId}/events`);
   state.eventSource = es;
-  es.addEventListener("step_log", (ev) => {
+  setProcessingState(true, "Understand", "PROCESSING \u00B7 LIVE RUN");
+  const parse = (ev) => {
     try {
-      const data = JSON.parse(ev.data);
-      const eid = ev.lastEventId ? Number(ev.lastEventId) : data.event_id;
-      appendLogEntry({ ...data, event_id: eid });
-      if (data.stage && STAGES.includes(data.stage)) {
-        setProcessingState(true, data.stage);
-      }
+      return JSON.parse(ev.data);
     } catch {
-      // ignore malformed event
+      return null;
     }
+  };
+  es.addEventListener("run_started", (ev) => {
+    const d = parse(ev);
+    if (d) setTelemetry({ cycle: 0, max_cycles: d.max_cycles, spent_usd: 0, cap_usd: d.cap_usd, mode: d.mode });
   });
-  es.addEventListener("run_completed", () => {
-    setStageProgress("Evaluate", true);
+  es.addEventListener("step_log", (ev) => {
+    const data = parse(ev);
+    if (!data) return;
+    const eid = ev.lastEventId ? Number(ev.lastEventId) : data.event_id;
+    appendLogEntry({ ...data, event_id: eid });
+    if (data.stage && STAGES.includes(data.stage)) setProcessingState(true, data.stage);
+  });
+  es.addEventListener("telemetry", (ev) => setTelemetry(parse(ev)));
+  es.addEventListener("run_completed", async (ev) => {
+    const d = parse(ev) || {};
+    closeEventSource();
     setProcessingState(false);
-    es.close();
-    state.eventSource = null;
+    setStageProgress("Evaluate", true);
+    setTelemetry({ cycle: d.cycles, spent_usd: d.spent_usd, cap_usd: d.cap_usd });
+    showRunError(null);
+    if (projectId && state.activeProjectId === projectId) await selectProject(projectId, { keepLogs: true });
+  });
+  es.addEventListener("run_failed", async (ev) => {
+    const d = parse(ev) || {};
+    closeEventSource();
+    setProcessingState(false);
+    setStageProgress("none", false);
+    showRunError({ code: d.code, message: d.message, hint: d.hint });
+    appendLogEntry({ event_id: ev.lastEventId ? Number(ev.lastEventId) : null, stage: "SYSTEM", status: "error", message: `${d.code}: ${d.message}` });
+    await refreshProjects();
   });
   es.onerror = () => {
-    if (es.readyState === EventSource.CLOSED) {
-      setProcessingState(false);
+    // EventSource reconnects automatically (sending Last-Event-ID); only a hard close ends the stream.
+    if (es.readyState === EventSource.CLOSED && state.eventSource === es) {
       state.eventSource = null;
+      setProcessingState(false);
     }
   };
 }
@@ -159,8 +219,19 @@ async function api(path, opts = {}) {
     headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     ...opts,
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const err = new Error((data && (data.detail || data.error)) || `HTTP ${res.status}`);
+    err.code = data && data.error;
+    err.hint = data && data.hint;
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -189,9 +260,13 @@ function renderMarkdownWithKatex(md) {
 
 function renderParetoChart(points, activeIdx = 0) {
   const svg = document.getElementById("pareto-chart");
-  const pts = points && points.length ? points : [{ mu: 0.2, v_prod: 18 }, { mu: 0.5, v_prod: 15 }, { mu: 0.8, v_prod: 12 }];
+  if (!points || !points.length) {
+    svg.innerHTML = '<text x="52" y="120" fill="#94A3B8" font-size="12" font-family="monospace">No verified Pareto points yet &#8212; run a pathway to certification.</text>';
+    return;
+  }
+  const pts = points;
   const maxMu = Math.max(...pts.map((p) => p.mu), 1.0);
-  const maxV = Math.max(...pts.map((p) => p.v_prod), 20.0);
+  const maxV = Math.max(...pts.map((p) => p.v_prod), 1e-9);
   const coords = pts.map((p, idx) => ({
     x: 52 + (p.mu / maxMu) * 375,
     y: 200 - (p.v_prod / maxV) * 165,
@@ -210,7 +285,7 @@ function renderParetoChart(points, activeIdx = 0) {
       const isAct = c.idx === activeIdx;
       const fill = isAct ? "#E2ECF5" : "#2DD4BF";
       const r = isAct ? "6" : "4.5";
-      return `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#070B12" stroke-width="1.5"><title>mu=${c.p.mu}, v_prod=${c.p.v_prod}</title></circle>`;
+      return `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#070B12" stroke-width="1.5"><title>mu=${Number(c.p.mu).toFixed(3)}, v_prod=${Number(c.p.v_prod).toFixed(3)}</title></circle>`;
     })
     .join("");
   svg.innerHTML = `
@@ -236,6 +311,15 @@ function toggleRail() {
 
 async function loadCapabilities() {
   const caps = await api("/api/v1/capabilities");
+  state.caps = caps;
+  renderLiveReadiness(caps.live);
+  for (const [id, key] of [["export-sim-rs-btn", "rust"], ["export-sim-cpp-btn", "cpp20"]]) {
+    const btn = document.getElementById(id);
+    if (btn && caps.exports && caps.exports[key] === false) {
+      btn.disabled = true;
+      btn.title = "Not implemented in this release (fail-closed): use the Python simulator or SBML export.";
+    }
+  }
   const sel = document.getElementById("chassis-select");
   sel.innerHTML = caps.chassis_profiles
     .map((p) => `<option value="${p}">${p}</option>`)
@@ -286,17 +370,25 @@ async function refreshProjects() {
   }
 }
 
-async function selectProject(projectId) {
+async function selectProject(projectId, opts = {}) {
   state.activeProjectId = projectId;
   const proj = await api(`/api/v1/projects/${projectId}`);
-  document.getElementById("dossier-render").innerHTML = renderMarkdownWithKatex(proj.dossier_md);
-  document.getElementById("spec-render").innerHTML = renderMarkdownWithKatex(proj.metabolic_spec_md || "*Click Generate / Refresh Spec*");
+  document.getElementById("dossier-render").innerHTML = renderMarkdownWithKatex(proj.dossier_md || "*No sealed dossier yet.*");
+  document.getElementById("spec-render").innerHTML = renderMarkdownWithKatex(proj.metabolic_spec_md || "*Complete a run, then click Generate / Refresh Spec*");
   document.getElementById("log-render").textContent = proj.progress_log_md || "No log entries yet.";
   renderParetoChart(proj.pareto_points);
-  clearLiveLogs();
-  if (Array.isArray(proj.recent_logs) && proj.recent_logs.length) {
-    for (const entry of proj.recent_logs) appendLogEntry(entry);
-    setStageProgress("Evaluate", true);
+  if (!opts.keepLogs) {
+    clearLiveLogs();
+    if (Array.isArray(proj.recent_logs)) for (const entry of proj.recent_logs) appendLogEntry(entry);
+  }
+  if (proj.results) {
+    setTelemetry({ cycle: proj.results.cycles, spent_usd: proj.results.spent_usd, cap_usd: proj.results.cap_usd });
+    if (proj.status === "CERTIFIED_FEASIBLE") setStageProgress("Evaluate", true);
+  }
+  showRunError(proj.status === "RUN_FAILED" ? proj.error : null);
+  if (proj.active_run_id && state.activeRunId !== proj.active_run_id) {
+    clearLiveLogs();
+    subscribeRunEvents(proj.active_run_id, projectId);
   }
   await runAudit();
   await refreshProjects();
@@ -304,10 +396,15 @@ async function selectProject(projectId) {
 
 async function runAudit() {
   if (!state.activeProjectId) return;
-  const res = await api(`/api/v1/projects/${state.activeProjectId}/audit`);
+  let res;
+  try {
+    res = await api(`/api/v1/projects/${state.activeProjectId}/audit`);
+  } catch (e) {
+    res = { ok: false, detail: String(e.message) };
+  }
   const badge = document.getElementById("audit-badge");
   const badgeText = document.getElementById("audit-badge-text");
-  badgeText.textContent = res.ok ? "AUDIT: VERIFIED · 0x16" : "AUDIT: TAMPER / MISSING";
+  badgeText.textContent = res.ok ? "AUDIT: VERIFIED \u00B7 0x16" : "AUDIT: MISSING / FAILED";
   badge.className = `audit-badge ${res.ok ? "ok" : "fail"}`;
   const chip = document.getElementById("dossier-hash-chip");
   if (chip) chip.textContent = res.dossier_seal ? `blake3:${String(res.dossier_seal).slice(0, 12)}` : "unverified";
@@ -318,14 +415,17 @@ async function runProbe() {
   if (!state.activeProjectId) return;
   const glc = parseFloat(document.getElementById("probe-glc").value || "10.0");
   const mu = parseFloat(document.getElementById("probe-mu").value || "0.2");
-  setProcessingState(true, "Simulate", "PROBING · ZERO-TOKEN");
+  setProcessingState(true, "Simulate", "PROBING \u00B7 ZERO-TOKEN");
+  const out = document.getElementById("probe-output");
   try {
     const res = await api(`/api/v1/projects/${state.activeProjectId}/probe`, {
       method: "POST",
       body: JSON.stringify({ glucose_uptake: glc, mu_min: mu }),
     });
-    document.getElementById("probe-output").textContent = JSON.stringify(res, null, 2);
-    appendLogEntry({ stage: "PROBE", status: "completed", message: `Zero-token probe: v_prod_max=${res.v_prod_max}, MDF=${res.mdf_kj_mol} kJ/mol` });
+    out.textContent = JSON.stringify(res, null, 2);
+    appendLogEntry({ stage: "PROBE", status: "completed", message: `Zero-token probe on sealed model ${String(res.model_seal).slice(0, 12)}: v_prod_max=${res.v_prod_max}, MDF=${res.mdf_kj_mol} kJ/mol, native=${res.native_status}` });
+  } catch (e) {
+    out.textContent = `PROBE FAILED: ${e.message}${e.hint ? `\n${e.hint}` : ""}`;
   } finally {
     setProcessingState(false);
   }
@@ -364,44 +464,84 @@ async function handleSlashCommand(raw) {
     out.textContent = "Zero-token probe executed.";
   } else if (cmd === "/export") {
     switchTab("audit");
-    out.textContent = "Use Export cards in Audit & Export tab.";
+    await downloadExport("export/bundle", "bundle.zip");
+    out.textContent = document.getElementById("audit-output").textContent;
   } else {
     out.textContent = `Unknown slash command: ${cmd}`;
   }
 }
 
+function specFromForm() {
+  return {
+    name: document.getElementById("proj-name").value,
+    chassis_profile: document.getElementById("chassis-select").value,
+    directive: document.getElementById("directive-input").value,
+    aeration_regime: document.getElementById("aeration-regime").value,
+    feedstock: document.getElementById("feedstock-input").value,
+    target_product: document.getElementById("target-product").value,
+    mu_min: parseFloat(document.getElementById("mu-min").value || "0.2"),
+  };
+}
+
 async function createAndRunProject() {
-  const cap = parseFloat(document.getElementById("budget-cap").value || "2.5");
+  const cap = parseFloat(document.getElementById("budget-cap").value || "0.75");
   clearLiveLogs();
-  setProcessingState(true, "Understand", "PROCESSING · UNDERSTAND");
+  showRunError(null);
+  setStageProgress("none", false);
+  setProcessingState(true, "Understand", "STARTING \u00B7 PREFLIGHT");
   try {
-    const proj = await api("/api/v1/projects", {
-      method: "POST",
-      body: JSON.stringify({
-        name: document.getElementById("proj-name").value,
-        chassis_profile: document.getElementById("chassis-select").value,
-        directive: document.getElementById("directive-input").value,
-      }),
-    });
+    const proj = await api("/api/v1/projects", { method: "POST", body: JSON.stringify(specFromForm()) });
+    state.activeProjectId = proj.project_id;
     const run = await api("/api/v1/runs", {
       method: "POST",
-      body: JSON.stringify({
-        project_id: proj.project_id,
-        budget_cap_usd: cap,
-        assumptions_approved: true,
-      }),
+      body: JSON.stringify({ project_id: proj.project_id, budget_cap_usd: cap, assumptions_approved: true }),
     });
-    if (run.run_id) subscribeRunEvents(run.run_id);
-    if (Array.isArray(run.recent_logs)) {
-      for (const entry of run.recent_logs) appendLogEntry(entry);
-    }
-    document.getElementById("telemetry-cycles").textContent = "Cycle 1";
-    document.getElementById("telemetry-spend").textContent = `$0.00 / $${cap.toFixed(2)}`;
-    setStageProgress("Evaluate", true);
-    await selectProject(proj.project_id);
-  } finally {
+    setTelemetry({ cycle: 0, spent_usd: 0, cap_usd: cap, mode: "EXPLORE" });
+    await refreshProjects();
+    subscribeRunEvents(run.run_id, proj.project_id);
+  } catch (e) {
     setProcessingState(false);
+    setStageProgress("none", false);
+    showRunError({ code: e.code || "REQUEST_FAILED", message: e.message, hint: e.hint });
+    appendLogEntry({ stage: "SYSTEM", status: "error", message: `${e.code || "ERROR"}: ${e.message}` });
   }
+}
+
+async function downloadExport(path, fallbackName) {
+  if (!state.activeProjectId) return;
+  try {
+    const res = await fetch(`/api/v1/projects/${state.activeProjectId}/${path}`);
+    if (!res.ok) {
+      let d = {};
+      try {
+        d = await res.json();
+      } catch {
+        d = {};
+      }
+      throw new Error(d.detail || d.error || `HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    const m = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = m ? m[1] : fallbackName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    document.getElementById("audit-output").textContent = `Exported ${a.download} (${blob.size} bytes)`;
+  } catch (e) {
+    document.getElementById("audit-output").textContent = `EXPORT FAILED: ${e.message}`;
+  }
+}
+
+function renderLiveReadiness(live) {
+  if (!live || live.ready) return;
+  showRunError({
+    code: live.reasons[0].code,
+    message: live.reasons[0].message,
+    hint: `${live.reasons[0].hint} Runs will fail closed until this is fixed.`,
+  });
 }
 
 window.addEventListener("DOMContentLoaded", async () => {
@@ -448,8 +588,9 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("plan-flash-btn").addEventListener("click", async () => {
-    setProcessingState(true, "Understand", "PLANNING · FLASH");
-    appendLogEntry({ stage: "PLANNER", status: "active", message: "Running Plan with Flash 6-field preflight..." });
+    setProcessingState(true, "Understand", "PLANNING \u00B7 FLASH");
+    showRunError(null);
+    appendLogEntry({ stage: "PLANNER", status: "active", message: "Calling Flash planner (live LLM, metered)..." });
     try {
       const plan = await api("/api/v1/plan", {
         method: "POST",
@@ -460,15 +601,28 @@ window.addEventListener("DOMContentLoaded", async () => {
           target_product: document.getElementById("target-product").value,
           mu_min: parseFloat(document.getElementById("mu-min").value || "0.2"),
           directive: document.getElementById("directive-input").value,
-          budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "2.5"),
+          budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "0.75"),
         }),
       });
+      const f = plan.fields;
+      document.getElementById("aeration-regime").value = f.aeration_regime;
+      document.getElementById("feedstock-input").value = f.feedstock;
+      document.getElementById("target-product").value = f.target_product;
+      document.getElementById("mu-min").value = f.physiological_constraints.mu_min;
       const ul = document.getElementById("assumptions-list");
-      ul.innerHTML = plan.assumptions_ledger
-        .map((a) => `<li><code>${a.key}</code> = ${a.value} (${a.source_tier})</li>`)
-        .join("");
+      ul.innerHTML = "";
+      for (const a of plan.assumptions_ledger) {
+        const li = document.createElement("li");
+        const code = document.createElement("code");
+        code.textContent = a.key;
+        li.append(code, document.createTextNode(` = ${a.value} (${a.source_tier})`));
+        ul.appendChild(li);
+      }
       document.getElementById("assumptions-card").hidden = false;
-      appendLogEntry({ stage: "PLANNER", status: "warning", message: `Assumptions ledger ready (${plan.assumptions_ledger.length} entries awaiting approval)` });
+      appendLogEntry({ stage: "PLANNER", status: "warning", message: `Plan ready (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}); ${plan.assumptions_ledger.length} assumptions awaiting approval` });
+    } catch (e) {
+      showRunError({ code: e.code || "PLAN_FAILED", message: e.message, hint: e.hint });
+      appendLogEntry({ stage: "PLANNER", status: "error", message: `${e.code || "ERROR"}: ${e.message}` });
     } finally {
       setProcessingState(false);
     }
@@ -482,8 +636,12 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("gen-spec-btn").addEventListener("click", async () => {
     if (!state.activeProjectId) return;
-    const res = await api(`/api/v1/projects/${state.activeProjectId}/spec`, { method: "POST" });
-    document.getElementById("spec-render").innerHTML = renderMarkdownWithKatex(res.content);
+    try {
+      const res = await api(`/api/v1/projects/${state.activeProjectId}/spec`, { method: "POST" });
+      document.getElementById("spec-render").innerHTML = renderMarkdownWithKatex(res.content);
+    } catch (e) {
+      document.getElementById("spec-render").textContent = `SPEC UNAVAILABLE: ${e.message}`;
+    }
   });
 
   document.getElementById("run-probe-btn").addEventListener("click", runProbe);
@@ -495,19 +653,9 @@ window.addEventListener("DOMContentLoaded", async () => {
     if (e.key === "Enter") handleSlashCommand(e.target.value);
   });
 
-  document.getElementById("export-sbml-btn").addEventListener("click", () => {
-    if (state.activeProjectId) window.open(`/api/v1/projects/${state.activeProjectId}/export/sbml`, "_blank");
-  });
-  document.getElementById("export-bundle-btn").addEventListener("click", () => {
-    if (state.activeProjectId) window.open(`/api/v1/projects/${state.activeProjectId}/export/bundle`, "_blank");
-  });
-  document.getElementById("export-sim-py-btn").addEventListener("click", () => {
-    if (state.activeProjectId) window.open(`/api/v1/projects/${state.activeProjectId}/export/sim?lang=python`, "_blank");
-  });
-  document.getElementById("export-sim-rs-btn").addEventListener("click", () => {
-    if (state.activeProjectId) window.open(`/api/v1/projects/${state.activeProjectId}/export/sim?lang=rust`, "_blank");
-  });
-  document.getElementById("export-sim-cpp-btn").addEventListener("click", () => {
-    if (state.activeProjectId) window.open(`/api/v1/projects/${state.activeProjectId}/export/sim?lang=cpp20`, "_blank");
-  });
+  document.getElementById("export-sbml-btn").addEventListener("click", () => downloadExport("export/sbml", "model.sbml.xml"));
+  document.getElementById("export-bundle-btn").addEventListener("click", () => downloadExport("export/bundle", "bundle.zip"));
+  document.getElementById("export-sim-py-btn").addEventListener("click", () => downloadExport("export/sim?lang=python", "simulator.py"));
+  document.getElementById("export-sim-rs-btn").addEventListener("click", () => downloadExport("export/sim?lang=rust", "simulator.rs"));
+  document.getElementById("export-sim-cpp-btn").addEventListener("click", () => downloadExport("export/sim?lang=cpp20", "simulator.cpp"));
 });

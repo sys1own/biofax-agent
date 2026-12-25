@@ -10,6 +10,7 @@ def write_metabolic_spec(
     run_id: str,
     chassis_profile: str,
     exploratory_notes: list[str],
+    findings: list[str] | None = None,
 ) -> Path:
     lines = [
         f"# METABOLIC_SPEC (UNSEALED / EXPLORATORY) — {run_id}",
@@ -18,8 +19,12 @@ def write_metabolic_spec(
         "",
         f"- **Chassis Profile**: `{chassis_profile}`",
         "",
-        "## Exploratory Next Steps",
     ]
+    if findings:
+        lines.append("## Observed Run Findings (unsealed summary; the sealed record is PATHWAY_DOSSIER.md)")
+        lines.extend(f"- {f}" for f in findings)
+        lines.append("")
+    lines.append("## Exploratory Next Steps")
     for note in exploratory_notes:
         lines.append(f"- {note}")
     out = Path(workspace) / "METABOLIC_SPEC.md"

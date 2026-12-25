@@ -68,13 +68,13 @@
       <div id="cegis-strip" class="card cegis-strip" data-processing="false" aria-label="CEGIS Verification Pipeline">
         <div class="cegis-top-row">
           <div class="cegis-nodes" id="cegis-nodes">
-            <div class="cegis-node done" data-stage="Understand"><span class="node-dot"></span><span class="node-label">Understand</span></div>
-            <div class="cegis-conn done"></div>
-            <div class="cegis-node done" data-stage="Diagnose"><span class="node-dot"></span><span class="node-label">Diagnose</span></div>
-            <div class="cegis-conn done"></div>
-            <div class="cegis-node done" data-stage="Propose"><span class="node-dot"></span><span class="node-label">Propose</span></div>
-            <div class="cegis-conn done"></div>
-            <div class="cegis-node active" data-stage="Verify"><span class="node-dot"></span><span class="node-label">Verify</span></div>
+            <div class="cegis-node" data-stage="Understand"><span class="node-dot"></span><span class="node-label">Understand</span></div>
+            <div class="cegis-conn"></div>
+            <div class="cegis-node" data-stage="Diagnose"><span class="node-dot"></span><span class="node-label">Diagnose</span></div>
+            <div class="cegis-conn"></div>
+            <div class="cegis-node" data-stage="Propose"><span class="node-dot"></span><span class="node-label">Propose</span></div>
+            <div class="cegis-conn"></div>
+            <div class="cegis-node" data-stage="Verify"><span class="node-dot"></span><span class="node-label">Verify</span></div>
             <div class="cegis-conn"></div>
             <div class="cegis-node" data-stage="Integrate"><span class="node-dot"></span><span class="node-label">Integrate</span></div>
             <div class="cegis-conn"></div>
@@ -90,9 +90,10 @@
             </span>
             <span id="telemetry-mode" class="telemetry-pill mono">MODE: EXPLORE</span>
             <span id="telemetry-cycles" class="telemetry-metric mono">Cycle 0</span>
-            <span id="telemetry-spend" class="telemetry-metric mono">$0.00 / $2.50</span>
+            <span id="telemetry-spend" class="telemetry-metric mono">$0.0000 / $0.75</span>
           </div>
         </div>
+        <div id="run-error" class="run-error" role="alert" hidden></div>
         <div id="live-log-box" class="live-log-box">
           <div class="live-log-head">
             <div class="live-log-title">
@@ -137,7 +138,7 @@
           </label>
           <label class="field">
             <span class="micro-label">Budget Cap (USD)</span>
-            <input id="budget-cap" class="mono-input" type="number" step="0.5" value="2.5" placeholder="Budget cap (USD)" />
+            <input id="budget-cap" class="mono-input" type="number" step="0.5" value="0.75" placeholder="Budget cap (USD)" />
           </label>
         </div>
         <div class="directive-wrap">
@@ -263,11 +264,11 @@
             </button>
             <button id="export-sim-rs-btn" type="button" class="export-card">
               <strong>Standalone Sim (Rust)</strong>
-              <span>Clarabel / MPRK22 runtime</span>
+              <span>Not implemented (disabled)</span>
             </button>
             <button id="export-sim-cpp-btn" type="button" class="export-card">
               <strong>Standalone Sim (C++20)</strong>
-              <span>Header-only numerical kernel</span>
+              <span>Not implemented (disabled)</span>
             </button>
           </div>
           <pre id="audit-output" class="slash-output mono"></pre>

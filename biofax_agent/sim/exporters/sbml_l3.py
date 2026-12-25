@@ -45,12 +45,31 @@ def export_sbml_l3(bioir: BioIR, out_path: str | Path) -> str:
                 "constant": "false",
             },
         )
+    # FBC flux bounds as global parameters referenced by each reaction
+    list_par = ET.SubElement(model, "listOfParameters")
+    bound_ids: dict[float, str] = {}
+
+    def _bound_param(value: float) -> str:
+        if value not in bound_ids:
+            pid = f"fluxbound_{len(bound_ids)}"
+            bound_ids[value] = pid
+            ET.SubElement(list_par, "parameter", {"id": pid, "value": repr(float(value)), "constant": "true"})
+        return bound_ids[value]
+
     list_rxn = ET.SubElement(model, "listOfReactions")
     for rxn in bioir.symbol_table.reactions:
+        lo, hi = rxn.flux_bounds_mmol_gdw_h
+        if not rxn.reversible:
+            lo = max(lo, 0.0)
         r_el = ET.SubElement(
             list_rxn,
             "reaction",
-            {"id": rxn.rxn_id, "reversible": "true" if rxn.reversible else "false"},
+            {
+                "id": rxn.rxn_id,
+                "reversible": "true" if rxn.reversible else "false",
+                "fbc:lowerFluxBound": _bound_param(lo),
+                "fbc:upperFluxBound": _bound_param(hi),
+            },
         )
         reactants = ET.SubElement(r_el, "listOfReactants")
         products = ET.SubElement(r_el, "listOfProducts")
@@ -60,6 +79,13 @@ def export_sbml_l3(bioir: BioIR, out_path: str | Path) -> str:
                 ET.SubElement(reactants, "speciesReference", {"species": sym, "stoichiometry": str(-f), "constant": "true"})
             elif f > 0:
                 ET.SubElement(products, "speciesReference", {"species": sym, "stoichiometry": str(f), "constant": "true"})
+
+    product_rxn = bioir.body.observables.get("product_flux")
+    if product_rxn:
+        objectives = ET.SubElement(model, "fbc:listOfObjectives", {"fbc:activeObjective": "obj_max_product"})
+        obj = ET.SubElement(objectives, "fbc:objective", {"fbc:id": "obj_max_product", "fbc:type": "maximize"})
+        flux_objs = ET.SubElement(obj, "fbc:listOfFluxObjectives")
+        ET.SubElement(flux_objs, "fbc:fluxObjective", {"fbc:reaction": product_rxn, "fbc:coefficient": "1"})
 
     raw = ET.tostring(sbml, encoding="utf-8", xml_declaration=True)
     p = Path(out_path)

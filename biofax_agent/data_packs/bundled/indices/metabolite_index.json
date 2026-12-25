@@ -12,6 +12,10 @@
       },
       "inchikey": "BAWFJGJZGIEFAR-NNYOXOHSSA-M",
       "mnx_id": "MNXM8",
+      "names": [
+        "NAD+",
+        "nad"
+      ],
       "symbol": "nad_c"
     },
     "BOPGDPNILDQYTO-NNYOXOHSSA-L": {
@@ -26,6 +30,9 @@
       },
       "inchikey": "BOPGDPNILDQYTO-NNYOXOHSSA-L",
       "mnx_id": "MNXM10",
+      "names": [
+        "NADH"
+      ],
       "symbol": "nadh_c"
     },
     "GPRLSGONYQIRFK-UHFFFAOYSA-N": {
@@ -36,6 +43,9 @@
       },
       "inchikey": "GPRLSGONYQIRFK-UHFFFAOYSA-N",
       "mnx_id": "MNXM01",
+      "names": [
+        "translocated proton"
+      ],
       "pmf_proton_role": "translocated_pmf",
       "symbol": "h_pmf"
     },
@@ -49,6 +59,9 @@
       },
       "inchikey": "IKHGUXGNUITLKF-UHFFFAOYSA-N",
       "mnx_id": "MNXM75",
+      "names": [
+        "acetaldehyde"
+      ],
       "symbol": "acald_c"
     },
     "LFQSCWFLJHTTHZ-UHFFFAOYSA-N": {
@@ -61,6 +74,9 @@
       },
       "inchikey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
       "mnx_id": "MNXM303",
+      "names": [
+        "ethanol"
+      ],
       "symbol": "etoh_c"
     },
     "WQZGKKKJIJFFOK-GASJEMHNSA-N": {
@@ -73,6 +89,10 @@
       },
       "inchikey": "WQZGKKKJIJFFOK-GASJEMHNSA-N",
       "mnx_id": "MNXM41",
+      "names": [
+        "D-glucose",
+        "glucose"
+      ],
       "symbol": "glc__D_c"
     },
     "XTWYTFMLZFPYCI-KQYNXXCUSA-K": {
@@ -87,6 +107,9 @@
       },
       "inchikey": "XTWYTFMLZFPYCI-KQYNXXCUSA-K",
       "mnx_id": "MNXM7",
+      "names": [
+        "ADP"
+      ],
       "symbol": "adp_c"
     },
     "ZKHQWZAMYRWXGA-KQYNXXCUSA-J": {
@@ -101,6 +124,9 @@
       },
       "inchikey": "ZKHQWZAMYRWXGA-KQYNXXCUSA-J",
       "mnx_id": "MNXM3",
+      "names": [
+        "ATP"
+      ],
       "symbol": "atp_c"
     }
   },
@@ -113,6 +139,9 @@
       },
       "inchikey": "GPRLSGONYQIRFK-UHFFFAOYSA-N",
       "mnx_id": "MNXM01",
+      "names": [
+        "translocated proton"
+      ],
       "pmf_proton_role": "translocated_pmf",
       "symbol": "h_pmf"
     },
@@ -124,6 +153,10 @@
       },
       "inchikey": "GPRLSGONYQIRFK-UHFFFAOYSA-N",
       "mnx_id": "MNXM1",
+      "names": [
+        "proton",
+        "h+"
+      ],
       "pmf_proton_role": "aqueous_buffer",
       "symbol": "h_c"
     },
@@ -139,6 +172,9 @@
       },
       "inchikey": "BOPGDPNILDQYTO-NNYOXOHSSA-L",
       "mnx_id": "MNXM10",
+      "names": [
+        "NADH"
+      ],
       "symbol": "nadh_c"
     },
     "MNXM3": {
@@ -153,6 +189,9 @@
       },
       "inchikey": "ZKHQWZAMYRWXGA-KQYNXXCUSA-J",
       "mnx_id": "MNXM3",
+      "names": [
+        "ATP"
+      ],
       "symbol": "atp_c"
     },
     "MNXM303": {
@@ -165,6 +204,9 @@
       },
       "inchikey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
       "mnx_id": "MNXM303",
+      "names": [
+        "ethanol"
+      ],
       "symbol": "etoh_c"
     },
     "MNXM41": {
@@ -177,6 +219,10 @@
       },
       "inchikey": "WQZGKKKJIJFFOK-GASJEMHNSA-N",
       "mnx_id": "MNXM41",
+      "names": [
+        "D-glucose",
+        "glucose"
+      ],
       "symbol": "glc__D_c"
     },
     "MNXM7": {
@@ -191,6 +237,9 @@
       },
       "inchikey": "XTWYTFMLZFPYCI-KQYNXXCUSA-K",
       "mnx_id": "MNXM7",
+      "names": [
+        "ADP"
+      ],
       "symbol": "adp_c"
     },
     "MNXM75": {
@@ -203,6 +252,9 @@
       },
       "inchikey": "IKHGUXGNUITLKF-UHFFFAOYSA-N",
       "mnx_id": "MNXM75",
+      "names": [
+        "acetaldehyde"
+      ],
       "symbol": "acald_c"
     },
     "MNXM8": {
@@ -217,7 +269,512 @@
       },
       "inchikey": "BAWFJGJZGIEFAR-NNYOXOHSSA-M",
       "mnx_id": "MNXM8",
+      "names": [
+        "NAD+",
+        "nad"
+      ],
       "symbol": "nad_c"
+    }
+  },
+  "by_symbol": {
+    "13dpg_c": {
+      "charge": -4,
+      "formula": {
+        "C": 3,
+        "H": 4,
+        "O": 10,
+        "P": 2
+      },
+      "names": [
+        "1,3-bisphosphoglycerate",
+        "13dpg"
+      ],
+      "symbol": "13dpg_c"
+    },
+    "2pg_c": {
+      "charge": -3,
+      "formula": {
+        "C": 3,
+        "H": 4,
+        "O": 7,
+        "P": 1
+      },
+      "names": [
+        "2-phosphoglycerate",
+        "2pg"
+      ],
+      "symbol": "2pg_c"
+    },
+    "3pg_c": {
+      "charge": -3,
+      "formula": {
+        "C": 3,
+        "H": 4,
+        "O": 7,
+        "P": 1
+      },
+      "names": [
+        "3-phosphoglycerate",
+        "3pg"
+      ],
+      "symbol": "3pg_c"
+    },
+    "ac_c": {
+      "charge": -1,
+      "chebi_id": "CHEBI:30089",
+      "formula": {
+        "C": 2,
+        "H": 3,
+        "O": 2
+      },
+      "names": [
+        "acetate"
+      ],
+      "symbol": "ac_c"
+    },
+    "acald_c": {
+      "charge": 0,
+      "chebi_id": "CHEBI:15343",
+      "formula": {
+        "C": 2,
+        "H": 4,
+        "O": 1
+      },
+      "inchikey": "IKHGUXGNUITLKF-UHFFFAOYSA-N",
+      "mnx_id": "MNXM75",
+      "names": [
+        "acetaldehyde"
+      ],
+      "symbol": "acald_c"
+    },
+    "accoa_c": {
+      "charge": -4,
+      "chebi_id": "CHEBI:57288",
+      "formula": {
+        "C": 23,
+        "H": 34,
+        "N": 7,
+        "O": 17,
+        "P": 3,
+        "S": 1
+      },
+      "names": [
+        "acetyl-CoA",
+        "acetyl coenzyme A"
+      ],
+      "symbol": "accoa_c"
+    },
+    "adp_c": {
+      "charge": -3,
+      "chebi_id": "CHEBI:456216",
+      "formula": {
+        "C": 10,
+        "H": 12,
+        "N": 5,
+        "O": 10,
+        "P": 2
+      },
+      "inchikey": "XTWYTFMLZFPYCI-KQYNXXCUSA-K",
+      "mnx_id": "MNXM7",
+      "names": [
+        "ADP"
+      ],
+      "symbol": "adp_c"
+    },
+    "amp_c": {
+      "charge": -2,
+      "chebi_id": "CHEBI:456215",
+      "formula": {
+        "C": 10,
+        "H": 12,
+        "N": 5,
+        "O": 7,
+        "P": 1
+      },
+      "names": [
+        "AMP"
+      ],
+      "symbol": "amp_c"
+    },
+    "atp_c": {
+      "charge": -4,
+      "chebi_id": "CHEBI:30616",
+      "formula": {
+        "C": 10,
+        "H": 12,
+        "N": 5,
+        "O": 13,
+        "P": 3
+      },
+      "inchikey": "ZKHQWZAMYRWXGA-KQYNXXCUSA-J",
+      "mnx_id": "MNXM3",
+      "names": [
+        "ATP"
+      ],
+      "symbol": "atp_c"
+    },
+    "co2_c": {
+      "charge": 0,
+      "chebi_id": "CHEBI:16526",
+      "formula": {
+        "C": 1,
+        "O": 2
+      },
+      "names": [
+        "carbon dioxide",
+        "co2"
+      ],
+      "symbol": "co2_c"
+    },
+    "coa_c": {
+      "charge": -4,
+      "chebi_id": "CHEBI:57287",
+      "formula": {
+        "C": 21,
+        "H": 32,
+        "N": 7,
+        "O": 16,
+        "P": 3,
+        "S": 1
+      },
+      "names": [
+        "coenzyme A",
+        "coa"
+      ],
+      "symbol": "coa_c"
+    },
+    "dhap_c": {
+      "charge": -2,
+      "formula": {
+        "C": 3,
+        "H": 5,
+        "O": 6,
+        "P": 1
+      },
+      "names": [
+        "dihydroxyacetone phosphate",
+        "dhap"
+      ],
+      "symbol": "dhap_c"
+    },
+    "etoh_c": {
+      "charge": 0,
+      "chebi_id": "CHEBI:16236",
+      "formula": {
+        "C": 2,
+        "H": 6,
+        "O": 1
+      },
+      "inchikey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
+      "mnx_id": "MNXM303",
+      "names": [
+        "ethanol"
+      ],
+      "symbol": "etoh_c"
+    },
+    "f6p_c": {
+      "charge": -2,
+      "formula": {
+        "C": 6,
+        "H": 11,
+        "O": 9,
+        "P": 1
+      },
+      "names": [
+        "fructose 6-phosphate",
+        "f6p"
+      ],
+      "symbol": "f6p_c"
+    },
+    "fdp_c": {
+      "charge": -4,
+      "formula": {
+        "C": 6,
+        "H": 10,
+        "O": 12,
+        "P": 2
+      },
+      "names": [
+        "fructose 1,6-bisphosphate",
+        "fdp"
+      ],
+      "symbol": "fdp_c"
+    },
+    "for_c": {
+      "charge": -1,
+      "formula": {
+        "C": 1,
+        "H": 1,
+        "O": 2
+      },
+      "names": [
+        "formate"
+      ],
+      "symbol": "for_c"
+    },
+    "fum_c": {
+      "charge": -2,
+      "chebi_id": "CHEBI:29806",
+      "formula": {
+        "C": 4,
+        "H": 2,
+        "O": 4
+      },
+      "names": [
+        "fumarate"
+      ],
+      "symbol": "fum_c"
+    },
+    "g3p_c": {
+      "charge": -2,
+      "formula": {
+        "C": 3,
+        "H": 5,
+        "O": 6,
+        "P": 1
+      },
+      "names": [
+        "glyceraldehyde 3-phosphate",
+        "g3p"
+      ],
+      "symbol": "g3p_c"
+    },
+    "g6p_c": {
+      "charge": -2,
+      "formula": {
+        "C": 6,
+        "H": 11,
+        "O": 9,
+        "P": 1
+      },
+      "names": [
+        "glucose 6-phosphate",
+        "g6p"
+      ],
+      "symbol": "g6p_c"
+    },
+    "glc__D_c": {
+      "charge": 0,
+      "chebi_id": "CHEBI:17634",
+      "formula": {
+        "C": 6,
+        "H": 12,
+        "O": 6
+      },
+      "inchikey": "WQZGKKKJIJFFOK-GASJEMHNSA-N",
+      "mnx_id": "MNXM41",
+      "names": [
+        "D-glucose",
+        "glucose"
+      ],
+      "symbol": "glc__D_c"
+    },
+    "h2o_c": {
+      "charge": 0,
+      "chebi_id": "CHEBI:15377",
+      "formula": {
+        "H": 2,
+        "O": 1
+      },
+      "names": [
+        "water",
+        "h2o"
+      ],
+      "symbol": "h2o_c"
+    },
+    "h_c": {
+      "charge": 1,
+      "chebi_id": "CHEBI:15378",
+      "formula": {
+        "H": 1
+      },
+      "inchikey": "GPRLSGONYQIRFK-UHFFFAOYSA-N",
+      "mnx_id": "MNXM1",
+      "names": [
+        "proton",
+        "h+"
+      ],
+      "pmf_proton_role": "aqueous_buffer",
+      "symbol": "h_c"
+    },
+    "h_pmf": {
+      "charge": 1,
+      "chebi_id": "CHEBI:15378",
+      "formula": {
+        "H": 1
+      },
+      "inchikey": "GPRLSGONYQIRFK-UHFFFAOYSA-N",
+      "mnx_id": "MNXM01",
+      "names": [
+        "translocated proton"
+      ],
+      "pmf_proton_role": "translocated_pmf",
+      "symbol": "h_pmf"
+    },
+    "lac__D_c": {
+      "charge": -1,
+      "formula": {
+        "C": 3,
+        "H": 5,
+        "O": 3
+      },
+      "names": [
+        "D-lactate",
+        "lactate"
+      ],
+      "symbol": "lac__D_c"
+    },
+    "mal__L_c": {
+      "charge": -2,
+      "chebi_id": "CHEBI:30797",
+      "formula": {
+        "C": 4,
+        "H": 4,
+        "O": 5
+      },
+      "names": [
+        "L-malate",
+        "malate"
+      ],
+      "symbol": "mal__L_c"
+    },
+    "nad_c": {
+      "charge": -1,
+      "chebi_id": "CHEBI:57540",
+      "formula": {
+        "C": 21,
+        "H": 26,
+        "N": 7,
+        "O": 14,
+        "P": 2
+      },
+      "inchikey": "BAWFJGJZGIEFAR-NNYOXOHSSA-M",
+      "mnx_id": "MNXM8",
+      "names": [
+        "NAD+",
+        "nad"
+      ],
+      "symbol": "nad_c"
+    },
+    "nadh_c": {
+      "charge": -2,
+      "chebi_id": "CHEBI:57945",
+      "formula": {
+        "C": 21,
+        "H": 27,
+        "N": 7,
+        "O": 14,
+        "P": 2
+      },
+      "inchikey": "BOPGDPNILDQYTO-NNYOXOHSSA-L",
+      "mnx_id": "MNXM10",
+      "names": [
+        "NADH"
+      ],
+      "symbol": "nadh_c"
+    },
+    "nadp_c": {
+      "charge": -3,
+      "chebi_id": "CHEBI:58349",
+      "formula": {
+        "C": 21,
+        "H": 25,
+        "N": 7,
+        "O": 17,
+        "P": 3
+      },
+      "names": [
+        "NADP+",
+        "nadp"
+      ],
+      "symbol": "nadp_c"
+    },
+    "nadph_c": {
+      "charge": -4,
+      "chebi_id": "CHEBI:57783",
+      "formula": {
+        "C": 21,
+        "H": 26,
+        "N": 7,
+        "O": 17,
+        "P": 3
+      },
+      "names": [
+        "NADPH"
+      ],
+      "symbol": "nadph_c"
+    },
+    "oaa_c": {
+      "charge": -2,
+      "chebi_id": "CHEBI:16452",
+      "formula": {
+        "C": 4,
+        "H": 2,
+        "O": 5
+      },
+      "names": [
+        "oxaloacetate",
+        "oaa"
+      ],
+      "symbol": "oaa_c"
+    },
+    "pep_c": {
+      "charge": -3,
+      "chebi_id": "CHEBI:58702",
+      "formula": {
+        "C": 3,
+        "H": 2,
+        "O": 6,
+        "P": 1
+      },
+      "names": [
+        "phosphoenolpyruvate",
+        "pep"
+      ],
+      "symbol": "pep_c"
+    },
+    "pi_c": {
+      "charge": -2,
+      "chebi_id": "CHEBI:43474",
+      "formula": {
+        "H": 1,
+        "O": 4,
+        "P": 1
+      },
+      "names": [
+        "phosphate",
+        "inorganic phosphate",
+        "pi"
+      ],
+      "symbol": "pi_c"
+    },
+    "pyr_c": {
+      "charge": -1,
+      "chebi_id": "CHEBI:15361",
+      "formula": {
+        "C": 3,
+        "H": 3,
+        "O": 3
+      },
+      "names": [
+        "pyruvate",
+        "pyruvic acid"
+      ],
+      "symbol": "pyr_c"
+    },
+    "succ_c": {
+      "charge": -2,
+      "chebi_id": "CHEBI:30031",
+      "formula": {
+        "C": 4,
+        "H": 4,
+        "O": 4
+      },
+      "names": [
+        "succinate",
+        "succinic acid"
+      ],
+      "symbol": "succ_c"
     }
   }
 }

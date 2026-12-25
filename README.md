@@ -108,7 +108,7 @@ These are the exact allow-listed values for `--chassis-profile`, defined in `bio
 
 ### Prerequisites and Installation
 
-Python 3.10 or newer is required (`pyproject.toml`). Rust is needed only if you want to build and test the native simulation crates.
+Python 3.10 or newer is required (`pyproject.toml`). Rust is required for live verification: the 32-point differential parity check and the zero-token probe run in the compiled `biofax_sim_cli` binary, and `biofax serve` / `biofax run` refuse to start a run (error `NATIVE_RUNTIME_UNAVAILABLE`) without it.
 
 ```bash
 git clone https://github.com/sys1own/biofax-agent.git
@@ -129,6 +129,12 @@ pip install -e ".[chem]"        # RDKit, for chemical graph and SMARTS reaction 
 pip install -e ".[exact-milp]"  # PySCIPOpt, for exact MILP solving and irreducible infeasible subsets
 ```
 
+**Build the native runtime** (once, from the repository root; it is found automatically in `./target/release`, or via `BIOFAX_SIM_RUNTIME_BIN`):
+
+```bash
+cargo build --release -p biofax_sim_runtime --bin biofax_sim_cli
+```
+
 **API key.** Live AI calls read the `DEEPSEEK_API_KEY` environment variable. Set it in your shell; never write it into a file in the repository.
 
 ```bash
@@ -147,14 +153,18 @@ biofax serve --projects-dir ./biofax_projects --host 127.0.0.1 --port 8000
 
 Then open `http://127.0.0.1:8000` in your browser. The interface, including its mathematics renderer and all fonts, is served from your own machine; it makes no requests to any external site, and a strict Content Security Policy enforces that.
 
-The `serve` command also accepts `--provider` (default `deepseek`), `--pricing`, and `--packs`. Note honestly that in the current implementation these three flags are accepted and parsed but not yet consumed by the server, which uses the bundled packs and the repository `pricing.json` directly.
+The `serve` command also accepts `--provider` (default `deepseek`), `--pricing`, `--packs` (a directory holding a valid `DATA_PACKS.lock`; default: the bundled prototype packs), and `--max-run-usd`. All of them are consumed: the provider, pricing and packs are wired into every run, and the server checks readiness at startup and on `GET /api/v1/capabilities` (`live` field). **Fail-closed behaviour:** if the API key, pricing file, data packs or native runtime are missing, **Run** and **Plan with Flash** return an explicit HTTP 503 with a stable error code (for example `PROVIDER_API_KEY_MISSING`) and an actionable hint, shown in a banner in the workspace. A run never degrades to canned or placeholder output; if the provider fails mid-run the run ends with a `run_failed` event and no dossier is written.
+
+**What a run actually does.** **Run** returns immediately and a background worker executes the live CEGIS pipeline while the browser follows its server-sent events (SSE v2.0, replayable with `Last-Event-ID`, persisted so reloads show no duplicates). Every cycle makes real two-stage DeepSeek calls (reasoning prose, then JSON projection) metered by the `BudgetGovernor`, parses the proposed reaction network against the sealed species vocabulary (the verifier, not the model, adds feedstock/product/maintenance boundaries), and then verifies it with the frozen core and the deterministic solvers: exact rational elemental/charge conservation, exact energy-generating-cycle and thermodynamic-cycle tests, a HiGHS flux LP with exact residual, an exact Farkas infeasibility ray when the LP is empty, MDF thermodynamics, and 32-point Python/Rust parity. A refuted candidate is fed back to the proposer together with its network and an exact quantitative diagnosis. `PATHWAY_DOSSIER.md` (sealed, BLAKE3 `0x16`) records only what was verified; `METABOLIC_SPEC.md` stays unsealed.
+
+**Scope of the verification (read this).** The bundled prototype packs contain curated metabolite, thermodynamic and energy (NGAM/GAM) data but no genome-scale reaction tables. The verified model is the LLM-proposed core network plus deterministic boundary reactions, so a certified verdict does not cross-check that those reactions exist in the host genome. ΔG°′ values proposed by the model are recorded as `LLM_INFERRED` assumptions and MDF results are labelled conditional. Growth is represented by the ATP-demand proxy `NGAM + GAM·μ`, available only for chassis whose pack carries a sealed GAM value (currently `ecoli_iML1515`).
 
 ### Step-by-Step Walkthrough of a Run
 
 1. **Choose a host chassis profile** from the Chassis Profile selector at the top right. Only the six allow-listed profiles appear.
-2. **Describe your modeling goal.** Fill the six-field interview (project name, aeration and batch regime, feedstock and uptake ceiling, target product, minimum growth `μ<sub>min</sub>`, and budget cap in dollars) plus the free-text directive. Click **Plan with Flash** to review the structured constraints the planner derived, or **Auto-fill and Run** to proceed with standard chassis defaults.
+2. **Describe your modeling goal.** Fill the six-field interview (project name, aeration and batch regime, feedstock and uptake ceiling, target product, minimum growth `μ<sub>min</sub>`, and budget cap in dollars) plus the free-text directive. Click **Plan with Flash** (a real, metered Flash call) to review the structured constraints the planner derived and fill the form, or **Auto-fill and Run** to run with exactly the values you entered.
 3. **Approve assumptions.** Whenever empirical parameters enter the model, the amber assumptions ledger appears; review each entry and click **Approve Assumptions and Run**.
-4. **Monitor live progress.** The pipeline strip across the top of the workspace tracks the seven verification stages (Understand, Diagnose, Propose, Verify, Integrate, Simulate, Evaluate) alongside the cycle counter and settled spend against your cap. If a run is interrupted, `biofax resume` picks it up from the last checkpoint.
+4. **Monitor live progress.** The pipeline strip across the top of the workspace tracks the seven verification stages (Understand, Diagnose, Propose, Verify, Integrate, Simulate, Evaluate) alongside the cycle counter and settled spend against your cap. If the server stops mid-run, the project is shown as `RUN_FAILED` (`RUN_INTERRUPTED`); start the run again.
 5. **Inspect results** across the five Inspector tabs: **Pathway Dossier**, **Metabolic Spec**, **Progress and Tree Log**, **Pareto and Probe**, and **Audit and Export**.
 6. **Use the zero-token tools** after a run. Test new operating conditions instantly in the Pareto and Probe panel or with `/probe`, re-verify all cryptographic seals with `/audit`, and reach the download options with `/export`. These cost no AI tokens at all.
 
@@ -201,9 +211,9 @@ Before every AI call, `biofax_agent/governance/budget_governor.py` reserves the 
 |---|---|
 | **SBML Level 3** | A standards-compliant SBML Level 3 Version 2 model file that opens in COBRApy, Escher, and other systems biology tools |
 | **Audit Bundle (.zip)** | A sanitized, leak-scanned archive containing the sealed `PATHWAY_DOSSIER.md`, `METABOLIC_SPEC.md`, `PROGRESS_LOG.md`, `run_manifest.json`, and the SBML model, with host paths and secrets stripped |
-| **Standalone simulator** | A self-contained script in Python, Rust, or C++20 carrying the model's cryptographic seal, for independent re-execution outside this workspace |
+| **Standalone simulator** | A self-contained Python script (NumPy/SciPy HiGHS) embedding the certified model's exact stoichiometry and bounds, which re-solves the flux LP offline and prints its result |
 
-Honest scope note: the exported standalone scripts are currently compact seal-carrying stubs that report the sealed model identity and dimensions, not yet full re-implementations of the solver stack. The SBML export and the audit bundle are complete.
+All exports are generated from the project's certified `model/bioir.json` and are refused (HTTP 404) until a run has certified a model. Standalone Rust and C++20 simulators are **not implemented**: those endpoints return HTTP 501 and the buttons are disabled; no stub code is shipped.
 
 ---
 
@@ -215,25 +225,27 @@ Every command below exists in `biofax_agent/cli.py`.
 # Launch the local web workspace (default host 127.0.0.1, default port 8000)
 biofax serve --projects-dir ./biofax_projects --host 127.0.0.1 --port 8000
 
-# Run offline preflight, initialize a sealed workspace, and write PATHWAY_DOSSIER.md
-biofax run --workspace ./my_run --chassis-profile ecoli_iML1515 --directive "Verify anaerobic glucose to ethanol pathway"
+# Run the real live pipeline (needs DEEPSEEK_API_KEY and the native runtime; hard USD cap via --budget).
+# Exit code follows the verdict: 0 certified, 1 inconclusive / runtime or provider error, 3 preflight refused.
+biofax run --workspace ./my_run --chassis-profile ecoli_iML1515 --directive "Verify anaerobic glucose to ethanol pathway" \
+  --feedstock "D-Glucose" --product "Ethanol" --uptake 10 --mu-min 0.2 --budget 0.75
 
-# Resume from the latest checkpoint
+# Show the latest checkpoint (cycle, mode, progress score)
 biofax resume --workspace ./my_run
 
 # Print the current checkpoint and billing chain status as JSON
 biofax status --workspace ./my_run
 
-# Independently verify all BLAKE3 seals; exits 0 if clean, 6 on any tamper
+# Offline audit of billing chain, INIT_LOCK, dossier (0x16), manifest, BioIR seal and data packs; exits 0 if clean, 6 on any tamper
 biofax audit --workspace ./my_run
 
 # Print the offline baseline simulation check for a chassis profile
 biofax simulate --chassis-profile ecoli_iML1515
 
-# Generate the unsealed exploratory METABOLIC_SPEC.md
-biofax spec --workspace ./my_run --chassis-profile ecoli_iML1515
+# Re-render the unsealed METABOLIC_SPEC.md from the workspace's real run results
+biofax spec --workspace ./my_run
 
-# Report exported simulation artifacts in a workspace
+# Write the SBML L3 model and standalone Python simulator of the certified model
 biofax export-sim --workspace ./my_run
 ```
 
@@ -301,7 +313,7 @@ ruff check biofax_agent tests
 pytest tests/test_live_biofax_deepseek.py -m live
 ```
 
-The live benchmark matrix in `tests/test_live_biofax_deepseek.py` covers five scenarios, L1 through L5: certified feasibility and conservation, counterexample-guided thermodynamic repair, certified global infeasibility, growth-coupled Pareto convergence, and crash-resume with offline audit integrity. Recorded results are in `docs/audit/LIVE_VERIFICATION_REPORT.md`.
+The offline suite exercises the real pipeline, verifiers, solvers, writers and web layer with a scripted proposer (`tests/support_llm.py`, test-only; it still meters priced usage through the real `BudgetGovernor`). `tests/test_live_biofax_deepseek.py` runs the same pipeline against the real DeepSeek API with no scripting. Recorded results are in `docs/audit/LIVE_VERIFICATION_REPORT.md`.
 
 ---
 

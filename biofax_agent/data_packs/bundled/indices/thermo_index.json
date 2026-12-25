@@ -1,4 +1,10 @@
 {
+  "ATP_HYDROLYSIS": {
+    "cov_row_idx": 4,
+    "dg0_prime_kj_mol": -30.5,
+    "sigma_kj_mol": 1.0,
+    "source": "TECRDB_EXP"
+  },
   "RHEA:10001": {
     "cov_row_idx": 1,
     "dg0_prime_kj_mol": -16.7,

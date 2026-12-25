@@ -10,6 +10,7 @@
       "proteome_g_gdw": 0.5
     }
   },
+  "gam_atp_mmol_gdw": 75.37,
   "native_baseline_flux": {
     "biomass_max_h_inv": 0.85,
     "ethanol_native_anaerobic": 15.0,

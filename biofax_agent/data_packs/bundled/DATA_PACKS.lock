@@ -1,43 +1,43 @@
 {
-  "aggregate_blake3": "5d085b4f45b6a701f4c986a86e0e14edaaa913434c89903950169922b728964c",
+  "aggregate_blake3": "945c328e3f08be946239c5fcb5040a84ab1dc892bf54c36bdf60e1e3f67d4230",
   "packs": [
     {
-      "blake3": "d1a615347404bbb4bc89a2ad6125bb5e38d7d529c85ce515d1959e197157f56b",
+      "blake3": "ab97ee3530a0263230ee366cfd76107e35ec82d9c0b479ee2a65e8627af16ad0",
       "kind": "CHASSIS_GEM",
       "pack_id": "gem_ecoli_iML1515",
       "rel_path": "gems/ecoli_iML1515.json",
       "version": "2026.1-offline-prototype"
     },
     {
-      "blake3": "3994f487a080e6bd8178944c1ef6ead09952b062fa22b9b659ed431b4fb6dae4",
+      "blake3": "ab96ee7a3e21189541bf0f8d2d79ebb26ad581fef9b06a89b3188c535b9faf7e",
       "kind": "CHASSIS_GEM",
       "pack_id": "gem_yeast_Yeast9",
       "rel_path": "gems/yeast_Yeast9.json",
       "version": "2026.1-offline-prototype"
     },
     {
-      "blake3": "a752dff07e8a4d479d36da443afce231f19848e45cb92901fbc790f6f8219e96",
+      "blake3": "d27e0f0958233f4c2477eb1e5d23f310cb432691ca062cf412c9bb297247fa49",
       "kind": "CHASSIS_GEM",
       "pack_id": "gem_bsub_iYO844",
       "rel_path": "gems/bsub_iYO844.json",
       "version": "2026.1-offline-prototype"
     },
     {
-      "blake3": "b4971aea25218390106b79a354156a1e060835f64633b1726fb2a6affd790b39",
+      "blake3": "3d1455513bc1aae7dbdf74b52f75617da46d4559fd2ee6dc2ecc7a93b9114d11",
       "kind": "CHASSIS_GEM",
       "pack_id": "gem_cglu_iCW773",
       "rel_path": "gems/cglu_iCW773.json",
       "version": "2026.1-offline-prototype"
     },
     {
-      "blake3": "0994f686d0ec74fddf5a14c30b8b68db324a88b31e24b8ae345edf4d3b061499",
+      "blake3": "e9d39b9bea87ea2283f9614c366b0f5d9b625862c5b3db867c56d7a54b4c1b37",
       "kind": "CHASSIS_GEM",
       "pack_id": "gem_pput_iJN1463",
       "rel_path": "gems/pput_iJN1463.json",
       "version": "2026.1-offline-prototype"
     },
     {
-      "blake3": "39bf2c22b7dc22ea69cf28804ff626f7c6c7bd5321aacdd8198884c27f294888",
+      "blake3": "6dd68bd4c907db6689a1795a347d2ba91481d4a70837ed81ff5488b23b2f15f8",
       "kind": "CHASSIS_GEM",
       "pack_id": "gem_cell_free_ecoli",
       "rel_path": "gems/cell_free_ecoli.json",
@@ -51,14 +51,14 @@
       "version": "2026.1-offline-prototype"
     },
     {
-      "blake3": "9078513cac502eea3dc7d1df29d632edc048513dca3f07dca75673f9e4e6ba4f",
+      "blake3": "8baf7394827ef1c79c3960a432fde7fa64685c68bdff106b0c2845eda3993378",
       "kind": "METABOLITE_INDEX",
       "pack_id": "metabolite_index",
       "rel_path": "indices/metabolite_index.json",
       "version": "2026.1-offline-prototype"
     },
     {
-      "blake3": "35dce1b64b5511ed5da0006b2b89821bf8c34c7a8ae58e625808546c4e058b3f",
+      "blake3": "6f088c6025ca0c32c11f41a6af28c67da16b64c1df58d47c89c03eea201bd745",
       "kind": "THERMO_COV",
       "pack_id": "thermo_index",
       "rel_path": "indices/thermo_index.json",

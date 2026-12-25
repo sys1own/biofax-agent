@@ -37,6 +37,7 @@ biofax_agent = ["data_packs/**/*", "static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = [
     "live: tests requiring live external network or LLM API calls",
 ]

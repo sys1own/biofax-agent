@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -9,10 +10,17 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from biofax_agent.schemas.errors import PreflightRefusalError
+from biofax_agent.schemas.errors import (
+    ExportUnsupportedError,
+    LiveRunBlockedError,
+    PreflightRefusalError,
+    RunConflictError,
+)
 from biofax_agent.service.project_service import ProjectService
+from biofax_agent.service.run_manager import LiveConfig
 from biofax_agent.service.sse_v2 import SSE_HEADERS
 
+log = logging.getLogger("biofax.web")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 STRICT_CSP = (
@@ -30,9 +38,10 @@ STRICT_CSP = (
 def create_app(
     projects_dir: str | Path = "./biofax_projects",
     max_run_usd: float | None = None,
+    live: LiveConfig | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Biofax-Agent Workspace", version="0.1.0")
-    svc = ProjectService(projects_dir=projects_dir, max_run_usd=max_run_usd)
+    svc = ProjectService(projects_dir=projects_dir, max_run_usd=max_run_usd, live=live)
     app.state.service = svc
 
     @app.middleware("http")
@@ -40,18 +49,22 @@ def create_app(
         try:
             response = await call_next(request)
         except PreflightRefusalError as exc:
-            response = JSONResponse(
-                status_code=422,
-                content={"error": exc.code, "detail": exc.reason},
-            )
+            response = JSONResponse(status_code=422, content={"error": exc.code, "detail": exc.reason})
+        except LiveRunBlockedError as exc:
+            response = JSONResponse(status_code=503, content={"error": exc.code, "detail": exc.message, "hint": exc.hint})
+        except RunConflictError as exc:
+            response = JSONResponse(status_code=409, content={"error": "RUN_IN_PROGRESS", "detail": str(exc)})
+        except ExportUnsupportedError as exc:
+            response = JSONResponse(status_code=501, content={"error": "EXPORT_UNSUPPORTED", "detail": str(exc)})
         except FileNotFoundError as exc:
             response = JSONResponse(status_code=404, content={"error": "NOT_FOUND", "detail": str(exc)})
         except ValueError as exc:
             response = JSONResponse(status_code=400, content={"error": "BAD_REQUEST", "detail": str(exc)})
-        except Exception as exc:  # 0% unhandled HTTP 500s
+        except Exception as exc:  # unexpected: logged with traceback and reported honestly, never masked as a client error
+            log.exception("unhandled error on %s %s", request.method, request.url.path)
             response = JSONResponse(
-                status_code=400,
-                content={"error": "CONTROLLED_ERROR", "detail": str(exc)},
+                status_code=500,
+                content={"error": "INTERNAL_ERROR", "detail": f"{type(exc).__name__}: {exc}", "hint": "See the server log for the traceback."},
             )
         response.headers["Content-Security-Policy"] = STRICT_CSP
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -75,6 +88,7 @@ def create_app(
             name=str(payload.get("name", "Untitled Pathway")),
             chassis_profile=str(payload.get("chassis_profile", "ecoli_iML1515")),
             directive=str(payload.get("directive", "Anaerobic glucose to ethanol")),
+            spec=payload,
         )
 
     @app.get("/api/v1/projects/{project_id}")
@@ -104,17 +118,32 @@ def create_app(
 
     @app.post("/api/v1/runs")
     def start_run(payload: dict[str, Any]) -> dict[str, Any]:
+        if not payload.get("project_id"):
+            raise ValueError("project_id is required")
+        try:
+            cap = float(payload.get("budget_cap_usd", 0.75))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("budget_cap_usd must be a number") from exc
         return svc.start_run(
             project_id=str(payload["project_id"]),
-            budget_cap_usd=float(payload.get("budget_cap_usd", 2.5)),
+            budget_cap_usd=cap,
             assumptions_approved=bool(payload.get("assumptions_approved", False)),
         )
+
+    @app.get("/api/v1/runs/{run_id}")
+    def get_run(run_id: str) -> dict[str, Any]:
+        run = svc.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return run
 
     @app.get("/api/v1/runs/{run_id}/events")
     async def stream_run_events(
         run_id: str,
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> StreamingResponse:
+        if not svc.sse.has_run(run_id):
+            raise HTTPException(status_code=404, detail="Run not found")
         cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
         return StreamingResponse(
             svc.sse.stream(run_id, last_event_id=cursor),

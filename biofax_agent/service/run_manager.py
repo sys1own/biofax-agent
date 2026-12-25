@@ -1,0 +1,387 @@
+"""Live run orchestration for the web workspace: readiness checks, background execution, honest artifacts.
+
+A run executes the real `LiveVerificationPipeline` on a worker thread while SSE v2.0 events stream to
+the browser. Failures end in an explicit `run_failed` terminal event; nothing is ever fabricated.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import threading
+import time
+import traceback
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from biofax_agent.control.deepseek_provider import (
+    DeepSeekLiveProvider,
+    load_deepseek_pricing,
+    load_deepseek_roles,
+)
+from biofax_agent.control.live_pipeline import (
+    LiveVerificationPipeline,
+    PipelineError,
+    RunLock,
+    RunOutcome,
+)
+from biofax_agent.control.llm_two_stage import LLMProvider, ProviderError
+from biofax_agent.data_packs.loader import DataPackLoader
+from biofax_agent.data_packs.registry import BUNDLED_PACKS_DIR
+from biofax_agent.docs_writer.metabolic_spec import write_metabolic_spec
+from biofax_agent.docs_writer.pathway_dossier import write_pathway_dossier
+from biofax_agent.docs_writer.progress_log import append_progress_log
+from biofax_agent.governance.budget_governor import BudgetGovernor
+from biofax_agent.schemas.errors import PreflightRefusalError
+from biofax_agent.service.sse_v2 import SSEEventBroker
+from biofax_agent.sim.native_runtime import native_status
+from biofax_agent.storage.manifest import RunManifest
+from biofax_agent.storage.state_db import StateDB
+
+log = logging.getLogger("biofax.run")
+SUPPORTED_PROVIDERS = ("deepseek",)
+RUN_ARTIFACTS = (
+    "state.db", "state.db-wal", "state.db-shm", "PATHWAY_DOSSIER.md", "METABOLIC_SPEC.md",
+    "PROGRESS_LOG.md", "run_manifest.json", "run_results.json", "model",
+)
+
+
+@dataclass
+class LiveConfig:
+    """Provider / pricing / pack wiring for live runs (what `biofax serve` was started with)."""
+
+    provider: str | None = None
+    pricing_path: Path | None = None
+    packs_dir: Path | None = None
+    provider_factory: Callable[[BudgetGovernor], LLMProvider] | None = None  # injection seam for offline tests
+    _loader: DataPackLoader | None = None
+
+    @staticmethod
+    def resolve_packs_dir(packs: Path | None) -> Path:
+        if packs is None:
+            return BUNDLED_PACKS_DIR
+        packs = Path(packs)
+        if (packs / "DATA_PACKS.lock").exists():
+            return packs
+        if (packs / "bundled" / "DATA_PACKS.lock").exists():
+            return packs / "bundled"
+        return packs
+
+    def loader(self) -> DataPackLoader:
+        if self._loader is None:
+            self._loader = DataPackLoader(self.resolve_packs_dir(self.packs_dir))
+        return self._loader
+
+    def make_factory(self) -> Callable[[BudgetGovernor], LLMProvider]:
+        if self.provider_factory is not None:
+            return self.provider_factory
+        if self.provider not in SUPPORTED_PROVIDERS:
+            raise ProviderError(
+                "PROVIDER_NOT_CONFIGURED" if not self.provider else "PROVIDER_UNSUPPORTED",
+                f"No supported live provider is configured (got {self.provider!r}).",
+                "Start the server with `biofax serve --provider deepseek --pricing pricing.json`.",
+            )
+        pricing = self.pricing_path
+        return lambda gov: DeepSeekLiveProvider(budget=gov, pricing_path=pricing)  # type: ignore[return-value]
+
+    def readiness(self) -> dict[str, Any]:
+        """Non-raising readiness report (every blocking reason, with an actionable hint)."""
+        reasons: list[dict[str, str]] = []
+        if self.provider_factory is None:
+            if not self.provider:
+                reasons.append({"code": "PROVIDER_NOT_CONFIGURED", "message": "No live provider configured.",
+                                "hint": "Start with `biofax serve --provider deepseek --pricing pricing.json`."})
+            elif self.provider not in SUPPORTED_PROVIDERS:
+                reasons.append({"code": "PROVIDER_UNSUPPORTED", "message": f"Provider '{self.provider}' is not supported.",
+                                "hint": f"Supported: {', '.join(SUPPORTED_PROVIDERS)}."})
+            else:
+                try:
+                    load_deepseek_pricing(self.pricing_path)
+                    load_deepseek_roles(self.pricing_path)
+                except (OSError, ValueError, KeyError, ProviderError) as exc:
+                    reasons.append({"code": "PRICING_INVALID", "message": f"pricing.json unusable: {exc}",
+                                    "hint": "Pass a valid --pricing file."})
+                if not os.environ.get("DEEPSEEK_API_KEY"):
+                    reasons.append({"code": "PROVIDER_API_KEY_MISSING", "message": "DEEPSEEK_API_KEY is not set.",
+                                    "hint": "Export DEEPSEEK_API_KEY and restart; no placeholder output is ever substituted."})
+        try:
+            self.loader()
+        except Exception as exc:  # SealingError, OSError, ValueError: explicit, never swallowed silently
+            reasons.append({"code": "DATA_PACKS_INVALID", "message": f"Data packs failed BLAKE3 verification: {exc}",
+                            "hint": "Pass --packs pointing at a directory containing a valid DATA_PACKS.lock."})
+        nat = native_status()
+        if not nat["available"]:
+            reasons.append({"code": "NATIVE_RUNTIME_UNAVAILABLE", "message": nat["detail"], "hint": nat["hint"]})
+        return {
+            "ready": not reasons,
+            "provider": self.provider or ("injected" if self.provider_factory else None),
+            "native_runtime": nat,
+            "reasons": reasons,
+        }
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def archive_previous_run(pdir: Path) -> None:
+    """Move the previous run's artifacts aside so each run has a fresh, internally consistent workspace."""
+    existing = [n for n in RUN_ARTIFACTS if (pdir / n).exists()]
+    if not existing:
+        return
+    prev = "previous"
+    try:
+        prev = json.loads((pdir / "run_manifest.json").read_text(encoding="utf-8")).get("run_id", "previous")
+    except (OSError, ValueError):
+        pass
+    dest = pdir / "archive" / f"{prev}_{int(time.time())}"
+    dest.mkdir(parents=True, exist_ok=True)
+    for n in existing:
+        shutil.move(str(pdir / n), str(dest / n))
+
+
+# --------------------------------------------------------------------------- artifact rendering
+def _ledger_lines(outcome: RunOutcome) -> list[str]:
+    return [f"`{a['key']}` = `{a['value_jcs']}` — source tier **{a['source_tier']}**" for a in outcome.assumptions]
+
+
+def _flux_table(outcome: RunOutcome) -> list[str]:
+    rows = ["| Reaction | Flux (mmol/gDW/h) |", "|---|---:|"]
+    rows += [f"| `{k}` | {v:.6g} |" for k, v in sorted(outcome.flux.items())]
+    return rows
+
+
+def render_dossier(run_id: str, outcome: RunOutcome, pdir: Path, loader: DataPackLoader) -> tuple[Path, str]:
+    lock = outcome.lock
+    facts = list(outcome.verified_facts)
+    if facts:
+        facts[0] += " $$E \\cdot S_{\\text{int}} = 0$$"
+    sections: list[tuple[str, list[str]]] = [
+        ("Directive & Locked Requirements (INIT_LOCK)", [
+            f"Directive: {lock['directive']}",
+            f"Feedstock `{lock['feedstock']}` (uptake ≤ {lock['uptake_max']} mmol/gDW/h) → product `{lock['product']}`; "
+            f"mu_min = {lock['mu_min']} h⁻¹ (ATP-demand growth proxy); minimum product flux {lock['prod_min']}.",
+        ]),
+    ]
+    if outcome.conditional_facts:
+        sections.append(("Conditional Results (assumption-dependent, NOT machine-certified)", list(outcome.conditional_facts)))
+    if outcome.verdict == "CERTIFIED_FEASIBLE":
+        sections.append(("Verified Network", [
+            f"Pathway: **{outcome.pathway_name}** — {outcome.rationale}",
+            f"{len(outcome.flux)} reactions carry flux at the optimum.",
+            *_flux_table(outcome),
+        ]))
+        sections.append(("Epistemic Gates", [f"`{g['gate']}`: {'PASS' if g['passed'] else 'FAIL'} — {g['detail']}" for g in outcome.gates]))
+        sections.append(("Assumptions Ledger", _ledger_lines(outcome)))
+    sections.append(("CEGIS History", [
+        f"Cycle {c['cycle']}: **{c['status']}** at {c['stage']}" + (f" — {c['reasons'][0]}" if c["reasons"] else "") + f" (${c['cost_usd']:.5f})"
+        for c in outcome.cycle_log
+    ] or [outcome.stop_reason or "No cycle completed."]))
+    if outcome.refutations:
+        sections.append(("Refutation Ledger (NEGATIVE_CONSTRAINT_ONLY)", [
+            f"Cycle {r['cycle']}: `{r['cert_type']}` sealed `{r['seal']}`" for r in outcome.refutations
+        ]))
+    sections.append(("Billing (BudgetGovernor, hash-chained)", [
+        f"Settled spend ${outcome.spent_usd:.6f} of hard cap ${outcome.cap_usd:.2f}; tokens prompt={outcome.tokens.get('prompt', 0)}, "
+        f"cached={outcome.tokens.get('cached', 0)}, completion={outcome.tokens.get('completion', 0)}.",
+    ]))
+    sections.append(("Scope Statement", [
+        "Verification covers the LLM-proposed core network plus deterministic boundary reactions; the bundled prototype pack carries no "
+        "genome-scale reaction table, so reaction presence in the host genome is not cross-checked. Growth is an ATP-demand proxy.",
+    ]))
+    return write_pathway_dossier(
+        workspace=pdir,
+        run_id=run_id,
+        chassis_profile=lock["chassis_profile"],
+        init_lock_seal=outcome.init_lock_seal,
+        data_packs_seal=outcome.data_packs_seal,
+        verdict=outcome.verdict,
+        certified_facts=facts,
+        receipts=outcome.receipts or None,
+        sections=sections,
+    )
+
+
+def spec_findings(results: dict[str, Any]) -> list[str]:
+    out = [
+        f"Verdict **{results['verdict']}** after {results['cycles']} CEGIS cycle(s); settled spend ${results['spent_usd']:.6f}.",
+    ]
+    if results.get("product_flux"):
+        out.append(f"Maximum verified product flux: {results['product_flux']:.6g} mmol/gDW/h.")
+    if results.get("mdf", {}).get("mdf_kj_mol") is not None:
+        out.append(f"MDF at pinned cofactor ratios: {results['mdf']['mdf_kj_mol']:.4g} kJ/mol (conditional on LLM-inferred ΔG°′).")
+    if results.get("pareto"):
+        pts = results["pareto"]
+        out.append(f"Production–growth frontier: {pts[0]['v_prod']:.4g} mmol/gDW/h at mu=0 down to {pts[-1]['v_prod']:.4g} at mu={pts[-1]['mu']:.3g} h⁻¹.")
+    for c in results.get("cycle_log", []):
+        if c["status"] == "REFUTED":
+            out.append(f"Cycle {c['cycle']} candidate refuted at {c['stage']}: {c['reasons'][0] if c['reasons'] else ''}")
+    return out
+
+
+def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPackLoader) -> dict[str, Any]:
+    (pdir / "model").mkdir(exist_ok=True)
+    bioir_seal = None
+    if outcome.bioir is not None and outcome.verdict == "CERTIFIED_FEASIBLE":
+        (pdir / "model" / "bioir.json").write_text(
+            json.dumps(outcome.bioir.model_dump(mode="json"), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        bioir_seal = outcome.bioir.bioir_seal
+    results = {
+        "run_id": run_id, "verdict": outcome.verdict, "exit_code": outcome.exit_code, "cycles": outcome.cycles,
+        "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "lock": outcome.lock, "tokens": outcome.tokens,
+        "product_flux": outcome.product_flux, "flux": outcome.flux, "mdf": outcome.mdf, "parity": outcome.parity,
+        "pareto": outcome.pareto, "gates": outcome.gates, "cycle_log": outcome.cycle_log,
+        "refutations": outcome.refutations, "stop_reason": outcome.stop_reason, "exploratory_notes": outcome.exploratory_notes,
+    }
+    _atomic_write_json(pdir / "run_results.json", results)
+    for c in outcome.cycle_log:
+        append_progress_log(
+            pdir, c["cycle"],
+            f"{c['status']} at {c['stage']}" + (f": {c['reasons'][0]}" if c["reasons"] else "") + f" (${c['cost_usd']:.5f})",
+        )
+    append_progress_log(pdir, outcome.cycles, f"Run {run_id}: {outcome.verdict}; settled ${outcome.spent_usd:.6f} of ${outcome.cap_usd:.2f}")
+    _, dossier_seal = render_dossier(run_id, outcome, pdir, loader)
+    RunManifest(
+        run_id=run_id,
+        chassis_profile=outcome.lock["chassis_profile"],
+        init_lock_seal=outcome.init_lock_seal,
+        data_packs_lock_seal=outcome.data_packs_seal,
+        bioir_seal=bioir_seal,
+        dossier_seal=dossier_seal,
+        receipt_seals=outcome.receipts,
+        verdict=outcome.verdict,
+    ).write_json(pdir / "run_manifest.json")
+    write_metabolic_spec(
+        pdir, run_id, outcome.lock["chassis_profile"],
+        exploratory_notes=outcome.exploratory_notes or ["No verified candidate: refine the directive or raise the budget and retry."],
+        findings=spec_findings(results),
+    )
+    return {"dossier_seal": dossier_seal, "results": results}
+
+
+# ---------------------------------------------------------------------------------- run manager
+class RunState:
+    def __init__(self, run_id: str, project_id: str) -> None:
+        self.run_id, self.project_id = run_id, project_id
+        self.status = "RUNNING"
+        self.done = threading.Event()
+        self.result: dict[str, Any] = {}
+
+
+class RunManager:
+    def __init__(
+        self,
+        projects_dir: Path,
+        live: LiveConfig,
+        broker: SSEEventBroker,
+        update_meta: Callable[[str, Callable[[dict[str, Any]], None]], None],
+        project_dir: Callable[[str], Path],
+    ) -> None:
+        self.live, self.broker = live, broker
+        self._update_meta, self._project_dir = update_meta, project_dir
+        self._runs: dict[str, RunState] = {}
+        self._active: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    def active_run(self, project_id: str) -> str | None:
+        with self._lock:
+            return self._active.get(project_id)
+
+    def get(self, run_id: str) -> RunState | None:
+        return self._runs.get(run_id)
+
+    def start(self, project_id: str, run_id: str, lock: RunLock) -> RunState:
+        pdir = self._project_dir(project_id)
+        with self._lock:
+            if project_id in self._active:
+                raise RuntimeError("RUN_IN_PROGRESS")
+            archive_previous_run(pdir)
+            state = RunState(run_id, project_id)
+            self._runs[run_id] = state
+            self._active[project_id] = run_id
+        self.broker.publish(run_id, "run_started", {"run_id": run_id, "project_id": project_id, "mode": "EXPLORE",
+                                                     "cap_usd": lock.budget_cap_usd, "max_cycles": lock.max_cycles})
+        self._update_meta(project_id, lambda m: m.update(status="RUNNING", last_run_id=run_id, recent_logs=[], error=None,
+                                                         run_count=lock.attempt))
+        threading.Thread(target=self._execute, args=(state, pdir, lock), name=f"biofax-{run_id}", daemon=True).start()
+        return state
+
+    def _execute(self, state: RunState, pdir: Path, lock: RunLock) -> None:
+        run_id = state.run_id
+        recent: list[dict[str, Any]] = []
+
+        def emit(event_type: str, data: dict[str, Any]) -> None:
+            ev = self.broker.publish(run_id, event_type, data)
+            if ev is not None and event_type == "step_log":
+                recent.append({"event_id": ev.event_id, **data})
+
+        try:
+            loader = self.live.loader()
+            with StateDB(pdir / "state.db") as db:
+                pipeline = LiveVerificationPipeline(db=db, provider_factory=self.live.make_factory(), loader=loader, emit=emit)
+                try:
+                    outcome = pipeline.run(lock)
+                except (PipelineError, ProviderError, PreflightRefusalError):
+                    state.result = {"spent_usd": db.billing_total_usd()}
+                    raise
+            art = write_artifacts(pdir, run_id, outcome, loader)
+            res = art["results"]
+
+            def done(meta: dict[str, Any]) -> None:
+                meta.update(
+                    status=outcome.verdict, last_run_id=run_id, dossier_seal=art["dossier_seal"], recent_logs=recent,
+                    spent_usd=outcome.spent_usd, cycles=outcome.cycles, pareto_points=outcome.pareto, error=None,
+                )
+
+            self._update_meta(state.project_id, done)
+            state.status = outcome.verdict
+            state.result = {"verdict": outcome.verdict, "spent_usd": outcome.spent_usd}
+            self._release(state)
+            self.broker.publish(
+                run_id, "run_completed",
+                {"run_id": run_id, "verdict": outcome.verdict, "exit_code": outcome.exit_code, "dossier_seal": art["dossier_seal"],
+                 "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "cycles": res["cycles"], "tokens": outcome.tokens},
+                terminal=True,
+            )
+        except (PipelineError, ProviderError) as exc:
+            self._fail(state, pdir, recent, exc.code, exc.message, getattr(exc, "hint", ""))
+        except PreflightRefusalError as exc:
+            self._fail(state, pdir, recent, exc.code, exc.reason, "Adjust the directive or constraints and retry.")
+        except Exception as exc:  # noqa: BLE001 - surfaced as an explicit INTERNAL_ERROR terminal event, with traceback in the log
+            log.error("run %s crashed:\n%s", run_id, traceback.format_exc())
+            self._fail(state, pdir, recent, "INTERNAL_ERROR", f"{type(exc).__name__}: {exc}", "See the server log for the traceback.")
+        finally:
+            self._release(state)
+            state.done.set()
+
+    def _release(self, state: RunState) -> None:
+        """Free the project's run slot *before* the terminal event so a client may start the next run at once."""
+        with self._lock:
+            if self._active.get(state.project_id) == state.run_id:
+                self._active.pop(state.project_id, None)
+
+    def _fail(self, state: RunState, pdir: Path, recent: list[dict[str, Any]], code: str, message: str, hint: str) -> None:
+        spent = float(state.result.get("spent_usd", 0.0))
+        state.status = "RUN_FAILED"
+        state.result = {"code": code, "message": message, "hint": hint, "spent_usd": spent}
+        recent.append({"event_id": None, "timestamp": time.strftime("%H:%M:%S", time.gmtime()), "cycle": 0, "stage": "SYSTEM",
+                       "status": "error", "message": f"{code}: {message}"})
+        try:
+            append_progress_log(pdir, 0, f"Run {state.run_id} FAILED ({code}): {message}")
+        except OSError:
+            pass
+        self._update_meta(state.project_id, lambda m: m.update(
+            status="RUN_FAILED", error={"code": code, "message": message, "hint": hint}, recent_logs=recent, spent_usd=spent))
+        self._release(state)
+        self.broker.publish(
+            state.run_id, "run_failed",
+            {"run_id": state.run_id, "code": code, "message": message, "hint": hint, "spent_usd": spent},
+            terminal=True,
+        )

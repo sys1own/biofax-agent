@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from biofax_agent.storage.state_db import StateDB
 
 
@@ -42,3 +44,35 @@ class BudgetGovernor:
             }
         )
         return True
+
+    def reserve(self, worst_case_usd: float, role: str = "SEARCH") -> bool:
+        """Pre-flight reservation: True only if the worst-case cost of a metered call fits under the cap."""
+        return self.can_spend(max(0.0, worst_case_usd), role=role)
+
+    def settle(
+        self,
+        actual_usd: float,
+        role: str,
+        tier: str,
+        cycle: int,
+        usage: dict[str, Any] | None = None,
+    ) -> float:
+        """Record the *actual* provider-reported cost of a completed call on the hash-chained ledger.
+
+        Real spend is never dropped: a settled call is always recorded (the preceding `reserve` is what
+        enforces the hard cap). Returns the cumulative settled USD.
+        """
+        amount = max(0.0, float(actual_usd))
+        self.spent_usd += amount
+        payload: dict[str, Any] = {
+            "cycle": cycle,
+            "role": role,
+            "tier": tier,
+            "amount_usd": round(amount, 8),
+            "spent_usd": round(self.spent_usd, 8),
+            "settled": True,
+        }
+        if usage:
+            payload["usage"] = usage
+        self.db.append_billing(payload)
+        return self.spent_usd

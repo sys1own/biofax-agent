@@ -1,53 +1,69 @@
-"""Zero-token instant physiological point probe (deterministic parity with Python oracle)."""
+"""Zero-LLM-token instant probe executed on the project's own compiled model (HiGHS oracle + Rust runtime)."""
 
 from __future__ import annotations
 
-import math
+import json
 from typing import Any
 
-from biofax_agent.sim.python_oracle import (
-    solve_ecm_with_osmotic_ceiling,
-    solve_fba_highs,
-    solve_mdf_highs,
-)
+from biofax_agent.schemas.bioir import BioIR
+from biofax_agent.sim.native_runtime import NativeRuntimeUnavailable, native_status, solve_lp_batch_native
+from biofax_agent.sim.network_lp import BIG_M, build_flux_model, mdf_analysis, solve_lp, to_native_problem
+
+EXCHANGE_PREFIX = "EX_"
 
 
-def run_zero_token_probe(
-    glucose_uptake: float = 10.0,
-    mu_min: float = 0.2,
-    dg0_prime_kj_mol: float = -16.7,
-    proteome_budget_g_gdw: float = 0.50,
-    osmotic_ceiling_M: float = 0.30,
-) -> dict[str, Any]:
-    """Evaluate growth-coupled flux, MDF, and ECM enzyme mass at zero LLM token cost."""
-    fba = solve_fba_highs(
-        c=[0.0, 1.0],
-        A_ub=[[10.0, 1.0]],
-        b_ub=[2.0 * glucose_uptake],
-        bounds=[(mu_min, 2.0), (0.0, 2.0 * glucose_uptake)],
-        maximize=True,
-    )
-    v_prod = fba["objective"] if fba["status"] == "OPTIMAL" else 0.0
+def _ledger_value(table: Any, key: str) -> Any:
+    for rec in table.assumptions_ledger:
+        if rec.key == key:
+            return json.loads(rec.value_jcs)
+    return None
 
-    ln_bounds = [(math.log(1e-4), math.log(1e-2)), (math.log(1e-4), math.log(1e-2))]
-    mdf = solve_mdf_highs([dg0_prime_kj_mol], [[-1.0, 1.0]], ln_bounds)
-    ecm = solve_ecm_with_osmotic_ceiling(
-        fluxes=[max(v_prod, 0.1)],
-        kcat_s_inv=[120.0],
-        mw_kda=[50.0],
-        dg0_prime_kj_mol=[dg0_prime_kj_mol],
-        stoich_rows=[[-1.0, 1.0]],
-        ln_c_bounds=ln_bounds,
-        proteome_budget_g_gdw=proteome_budget_g_gdw,
-        osmotic_ceiling_M=osmotic_ceiling_M,
-    )
-    return {
+
+def run_model_probe(bioir_json: dict[str, Any], lock: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    """Re-solve the project's sealed model at a new operating point; never touches the LLM.
+
+    params: glucose_uptake (mmol/gDW/h feedstock uptake ceiling), mu_min (1/h via the ATP-demand proxy).
+    """
+    bioir = BioIR.model_validate(bioir_json)
+    table = bioir.symbol_table
+    model = build_flux_model(table)
+    feed_ex = f"{EXCHANGE_PREFIX}{lock['feedstock']}"
+    prod_ex = f"{EXCHANGE_PREFIX}{lock['product']}"
+    ngam = float(_ledger_value(table, "ngam_atp_mmol_gdw_h") or 0.0)
+    gam = float(_ledger_value(table, "gam_atp_mmol_gdw") or 0.0)
+    uptake = float(params.get("glucose_uptake", lock["uptake_max"]))
+    mu_min = float(params.get("mu_min", lock["mu_min"]))
+    if not (0.0 <= uptake <= 1000.0) or not (0.0 <= mu_min <= 10.0):
+        raise ValueError("glucose_uptake must be in [0, 1000] and mu_min in [0, 10]")
+    probe_model = model.with_bounds({feed_ex: (-uptake, 0.0), "ATPM_DEMAND": (ngam + gam * mu_min, BIG_M)})
+
+    py = solve_lp(probe_model, {prod_ex: 1.0}, maximize=True)
+    out: dict[str, Any] = {
         "llm_tokens_used": 0,
-        "fba_status": fba["status"],
-        "v_prod_max": round(v_prod, 6),
+        "model_seal": bioir.bioir_seal,
+        "glucose_uptake": uptake,
         "mu_min": mu_min,
-        "mdf_kj_mol": round(mdf.get("mdf_kj_mol", 0.0), 6) if mdf["status"] == "OPTIMAL" else None,
-        "ecm_status": ecm["status"],
-        "enzyme_mass_g_gdw": round(ecm.get("total_enzyme_mass_g_gdw", 0.0), 6) if ecm["status"] == "OPTIMAL" else None,
-        "total_osm_M": round(ecm.get("total_osm_M", 0.0), 6) if ecm["status"] == "OPTIMAL" else None,
+        "fba_status": py["status"],
+        "v_prod_max": round(py["objective"], 6) if py["status"] == "OPTIMAL" else None,
     }
+    if py["status"] == "OPTIMAL":
+        mdf = mdf_analysis(
+            table,
+            py["flux"],
+            ratio_pins={(n, d): (lo, hi) for n, d, lo, hi in table.cofactor_ratio_bounds},
+        )
+        out["mdf_status"] = mdf["status"]
+        out["mdf_kj_mol"] = round(mdf["mdf_kj_mol"], 6) if mdf.get("mdf_kj_mol") is not None else None
+        out["active_reactions"] = sum(1 for r in table.reactions if not r.is_exchange and abs(py["flux"].get(r.rxn_id, 0.0)) > 1e-9)
+    st = native_status()
+    out["native_runtime"] = st
+    if st["available"]:
+        try:
+            nat = solve_lp_batch_native([to_native_problem(probe_model, {prod_ex: 1.0}, True)])["results"][0]
+            out["native_status"] = nat["status"]
+            out["native_v_prod_max"] = round(nat["objective"], 6) if nat["objective"] is not None else None
+            if py["status"] == "OPTIMAL" and nat["objective"] is not None:
+                out["parity_abs_err"] = abs(py["objective"] - nat["objective"])
+        except NativeRuntimeUnavailable as exc:
+            out["native_error"] = str(exc)
+    return out

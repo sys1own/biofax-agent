@@ -228,6 +228,15 @@ class StateDB:
         self._conn.commit()
         return HashChainEntry(seq=seq, prev_hash=prev, tag=tag, payload_jcs=jcs, entry_hash=entry_hash)
 
+    def billing_total_usd(self) -> float:
+        """Sum of every settled USD amount recorded on the hash-chained billing ledger."""
+        total = 0.0
+        for r in self._conn.execute("SELECT payload_jcs FROM billing_chain ORDER BY seq ASC").fetchall():
+            payload = json.loads(r["payload_jcs"])
+            if payload.get("settled"):
+                total += float(payload.get("amount_usd", 0.0))
+        return round(total, 8)
+
     def verify_billing_chain(self) -> tuple[bool, str]:
         rows = self._conn.execute("SELECT * FROM billing_chain ORDER BY seq ASC").fetchall()
         entries = [

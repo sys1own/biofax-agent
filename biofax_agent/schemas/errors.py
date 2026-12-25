@@ -38,3 +38,24 @@ class Pass3BioError(BiofaxError):
         self.kind = kind
         self.detail = detail
         self.witness = witness or {}
+
+
+class LiveRunBlockedError(BiofaxError):
+    """Raised when a live run cannot start (provider, key, pricing, packs or native runtime unusable).
+
+    Carries a stable machine `code` and an actionable `hint`; never degrades to placeholder output.
+    """
+
+    def __init__(self, code: str, message: str, hint: str = "") -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.hint = hint
+
+
+class RunConflictError(BiofaxError):
+    """Raised when a run is already active for the project."""
+
+
+class ExportUnsupportedError(BiofaxError):
+    """Raised when an export target has no real implementation (fail-closed, never a stub)."""

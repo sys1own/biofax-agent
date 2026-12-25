@@ -19,6 +19,7 @@ def write_pathway_dossier(
     verdict: str,
     certified_facts: list[str],
     receipts: dict[str, Any] | None = None,
+    sections: list[tuple[str, list[str]]] | None = None,
 ) -> tuple[Path, str]:
     """Write machine-verified PATHWAY_DOSSIER.md and append its BLAKE3 (0x16) seal."""
     lines = [
@@ -31,8 +32,15 @@ def write_pathway_dossier(
         "",
         "## Certified Machine-Verified Facts",
     ]
+    if not certified_facts:
+        lines.append("- _None: no candidate passed every verification gate in this run._")
     for fact in certified_facts:
         lines.append(f"- {fact}")
+    for title, items in sections or []:
+        lines.append("")
+        lines.append(f"## {title}")
+        for item in items:
+            lines.append(f"- {item}" if not item.startswith(("|", "#")) else item)
     if receipts:
         lines.append("")
         lines.append("## Sealed Proof Receipts")
