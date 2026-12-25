@@ -103,6 +103,19 @@ function setProcessingState(active, stage = "Verify", phaseText = null) {
   if (stopBtn) stopBtn.hidden = !(active && state.activeRunId);
 }
 
+function revealLiveLog() {
+  // the Processing Log is always expanded and in view the moment a run starts (never hidden behind a collapsed panel)
+  const box = document.getElementById("live-log-box");
+  const btn = document.getElementById("live-log-toggle");
+  if (!box) return;
+  box.classList.remove("collapsed");
+  if (btn) {
+    btn.textContent = "Collapse";
+    btn.setAttribute("aria-expanded", "true");
+  }
+  box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
 function clearLiveLogs() {
   state.seenLogIds.clear();
   state.logCount = 0;
@@ -124,11 +137,25 @@ function appendLogEntry(entry) {
   if (idle) idle.remove();
 
   const status = entry.status || "completed";
-  const iconMap = { completed: "\u2713", active: "\u25CF", proof: "\u25C6", warning: "\u25B2", error: "\u2715" };
+  const iconMap = { completed: "\u2713", active: "\u25CF", progress: "\u25CC", proof: "\u25C6", warning: "\u25B2", error: "\u2715" };
+
+  // throttled provider heartbeats update ONE row in place (stage + elapsed + token estimate) instead of flooding the log
+  if (status === "progress") {
+    const last = box.lastElementChild;
+    if (last && last.classList.contains("status-progress") && last.dataset.stage === String(entry.stage || "")) {
+      last.querySelector(".log-ts").textContent = entry.timestamp || nowHms();
+      last.querySelector(".log-msg").textContent = entry.message || "";
+      last.dataset.beats = String(Number(last.dataset.beats || "1") + 1);
+      if (nearBottom) box.scrollTop = box.scrollHeight;
+      return;
+    }
+  }
 
   const row = document.createElement("div");
   row.className = `log-row status-${status}`;
   if (entry.event_id != null) row.dataset.eventId = String(entry.event_id);
+  row.dataset.stage = String(entry.stage || "");
+  row.dataset.beats = "1";
 
   const ts = document.createElement("span");
   ts.className = "log-ts";
@@ -228,6 +255,7 @@ function subscribeRunEvents(runId, projectId) {
   const es = new EventSource(`/api/v1/runs/${runId}/events`);
   state.eventSource = es;
   setProcessingState(true, "Understand", "PROCESSING \u00B7 LIVE RUN");
+  revealLiveLog();
   const parse = (ev) => {
     try {
       return JSON.parse(ev.data);
@@ -907,6 +935,8 @@ async function createAndRunProject() {
   showRunError(null);
   setStageProgress("none", false);
   setProcessingState(true, "Understand", "STARTING \u00B7 PREFLIGHT");
+  revealLiveLog();
+  appendLogEntry({ stage: "Understand", status: "active", message: "Submitting project and run request\u2026" });
   try {
     const spec = specFromForm();
     if (state.planDigest) spec.assumptions_digest = state.planDigest;

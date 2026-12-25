@@ -34,6 +34,7 @@ from biofax_agent.control.llm_two_stage import (
     STAGE_B_INSTRUCTION,
     LLMProvider,
     ParsedProposal,
+    ProviderCancelled,
     ProviderError,
     build_block_a,
     build_stage_a_user,
@@ -234,8 +235,10 @@ class _CycleFailure(Exception):
         cert: RefutationCertificate | None = None,
         rung: int = 0,
         diagnosis: list[str] | None = None,
+        repairable: bool = False,
     ):
         super().__init__("; ".join(reasons))
+        self.repairable = repairable  # refuted for a missing declaration, not for its chemistry: the same network may be re-submitted
         self.stage = stage
         self.reasons = reasons
         self.diagnosis = diagnosis or []
@@ -301,12 +304,18 @@ def render_history(entries: list[dict[str, Any]], keep: int = 3) -> str:
     for e in entries[-keep:]:
         out.append(f"--- Cycle {e['cycle']} candidate (REFUTED at {e['stage']}) ---\nNetwork proposed:\n{e['network']}")
         out.append("Why it failed: " + " | ".join(e["reasons"][:3]))
+        if e.get("repairable"):
+            out.append(
+                "REPAIR: the chemistry above was NOT refuted - only a declaration was missing. Re-submit the same network "
+                "(you may keep every reaction) with a numeric dg0_prime_kj_mol for EVERY reaction, including the ones listed."
+            )
         for d in e["diagnosis"]:
             out.append("Diagnosis: " + d)
-    out.append(
-        "A network structurally identical to any refuted candidate above is rejected without evaluation: change the "
-        "chemistry (add/replace reactions), do not re-submit it."
-    )
+    if any(not e.get("repairable") for e in entries[-keep:]):
+        out.append(
+            "A network structurally identical to any chemically refuted candidate above is rejected without evaluation: "
+            "change the chemistry (add/replace reactions), do not re-submit it."
+        )
     return "\n".join(out)
 
 
@@ -433,6 +442,11 @@ class LiveVerificationPipeline:
             provider = self.provider_factory(gov)
         except ProviderError as exc:
             raise PipelineError(exc.code, exc.message, exc.hint) from exc
+        cur_cycle = [1]
+        if hasattr(provider, "bind_run_hooks"):  # live providers stream: throttled heartbeats + mid-call cooperative cancel
+            provider.bind_run_hooks(  # type: ignore[attr-defined]
+                progress=lambda msg: self._step("Propose", "progress", msg, cur_cycle[0]), cancel=control.cancel
+            )
         self._step(
             "Understand",
             "completed",
@@ -538,12 +552,16 @@ class LiveVerificationPipeline:
                     pending = None
                     self._step("Propose", "completed", "Replayed the already-settled candidate from the checkpoint (no new LLM call)", cycle + 1)
                 else:
+                    cur_cycle[0] = cycle + 1
                     res = provider.two_stage_json(
                         system=brief.block_a_immutable,
                         user=user,
                         stage_b_instruction=STAGE_B_INSTRUCTION,
                         cycle=cycle,
                     )
+            except ProviderCancelled as exc:  # stop requested mid-stream: nothing usable was produced, spend is settled
+                self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, None)})
+                raise RunInterrupted("stopped", {"cycle": cycle, "reason": f"stop requested during Propose: {exc}"}) from exc
             except ProviderError as exc:
                 if exc.code == "BUDGET_EXHAUSTED" and gov.spent_usd > 0:
                     outcome.stop_reason = f"budget exhausted after {cycle} cycle(s): {exc.message}"
@@ -607,8 +625,11 @@ class LiveVerificationPipeline:
                         "reasons": [str(r)[:600] for r in fail.reasons[:4]],
                         "diagnosis": fail.diagnosis,
                         "network": summarize_network(res.stage_b_json),
+                        **({"repairable": True} if fail.repairable else {}),
                     }
                 )
+                if fail.repairable and seen_sigs:  # a missing declaration must not ban the chemistry that was never refuted
+                    seen_sigs.pop()
                 outcome.cycle_log.append(
                     {"cycle": cycle + 1, "status": "REFUTED", "stage": fail.stage, "reasons": fail.reasons[:6], "cost_usd": round(res.total_cost_usd, 6)}
                 )
@@ -900,6 +921,7 @@ class LiveVerificationPipeline:
             raise _CycleFailure(
                 "Simulate", [f"Thermodynamics unavailable: {mdf['reason']} {miss}"],
                 _rss("MISSING_DG0", list(miss), {"n_missing": float(len(miss))}, ["supply_dg0_prime_for_every_listed_reaction"]), rung=2,
+                repairable=True,
             )
         if mdf["status"] != "OPTIMAL" or mdf["mdf_kj_mol"] is None or mdf["mdf_kj_mol"] <= 1e-6:
             cert = MdfBottleneckShadowCertificate(

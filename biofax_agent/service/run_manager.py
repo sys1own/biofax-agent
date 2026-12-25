@@ -372,7 +372,7 @@ class RunManager:
 
         def emit(event_type: str, data: dict[str, Any]) -> None:
             ev = self.broker.publish(run_id, event_type, data)
-            if ev is not None and event_type == "step_log":
+            if ev is not None and event_type == "step_log" and data.get("status") != "progress":  # heartbeats are live-only
                 recent.append({"event_id": ev.event_id, **data})
 
         try:

@@ -32,6 +32,13 @@ class ProviderError(RuntimeError):
         self.hint = hint
 
 
+class ProviderCancelled(RuntimeError):
+    """Raised by a provider when the cooperative cancel token fired while a metered call was streaming.
+
+    The partial output is discarded (never used); spend already incurred is settled on the ledger before this is raised.
+    """
+
+
 @dataclass(frozen=True)
 class CallUsage:
     model: str
@@ -114,9 +121,12 @@ def build_block_a(chassis_profile: str, species_index: dict[str, dict[str, Any]]
         "Negative coefficient = consumed, positive = produced; use integers or \"a/b\" strings.\n"
         "4. Cofactor pools (ATP/ADP/AMP, NAD/NADH, NADP/NADPH, CoA/AcCoA) are pinned: they may only be "
         "interconverted by your reactions, never created from nothing.\n"
-        "5. Give dg0_prime_kj_mol (transformed standard Gibbs energy of the reaction AS WRITTEN, pH 7.5, "
-        "I=0.25 M, 37 C) from textbook thermodynamics for each reaction, or null if unknown. These are "
-        "recorded as unverified LLM-inferred assumptions.\n"
+        "5. THERMODYNAMICS (mandatory): the sealed thermodynamic pack covers ONLY the ATP-maintenance reaction, which the "
+        "verifier adds itself. For EVERY reaction you propose you MUST give dg0_prime_kj_mol (transformed standard Gibbs "
+        "energy of the reaction AS WRITTEN, pH 7.5, I=0.25 M, 37 C) as a finite number from textbook thermodynamics. "
+        "A null or missing value for any reaction that carries flux is refuted immediately (\"Thermodynamics unavailable: "
+        "missing dG0'\"). The values are recorded as unverified LLM_INFERRED assumptions in the assumptions ledger: the "
+        "user must approve them before the run can be certified, so give your best textbook estimate rather than null.\n"
         "6. Mark heterologous=true only for reactions absent from the native host.\n"
         "7. Keep the network minimal but complete: every intermediate must be producible from the feedstock "
         "and every cofactor must be regenerated within the network.\n\n"
@@ -133,7 +143,10 @@ def build_stage_a_user(block_b: str, block_c: str, cycle: int, max_cycles: int, 
         f"[Refuted candidates so far, with exact diagnoses]\n{history or 'No earlier candidates in this run.'}\n\n"
         "Design the network. Reason step by step: list each reaction with an explicit balanced equation, "
         "check C/H/O/N/P/charge balance of every line, then check the net ATP and NADH/NAD+ balance of the "
-        "whole route. If a counterexample is given above, fix exactly what it reports."
+        "whole route. If a counterexample is given above, fix exactly what it reports.\n"
+        "Be efficient: this is a textbook pathway, so do not re-derive stoichiometry or thermodynamics from first principles - "
+        "write each reaction once, check its balance once, and give a dg0_prime_kj_mol NUMBER for every reaction "
+        "(null is refuted as missing thermodynamics). End with the complete final reaction list."
     )
 
 
@@ -142,7 +155,7 @@ STAGE_B_INSTRUCTION = (
     '{"pathway_name": str, "rationale": str (<= 40 words),\n'
     ' "reactions": [{"id": str (letters/digits/underscore, <= 24 chars, unique),\n'
     '                "stoichiometry": {species_symbol: integer or "a/b" string, ...},\n'
-    '                "reversible": bool, "heterologous": bool, "dg0_prime_kj_mol": number or null}],\n'
+    '                "reversible": bool, "heterologous": bool, "dg0_prime_kj_mol": number (REQUIRED, copy it from the analysis; null only if the analysis truly gives none)}],\n'
     ' "byproducts": [species_symbol, ...]}\n'
     "byproducts lists species the cell may secrete (export only). Use only symbols from the SPECIES list."
 )

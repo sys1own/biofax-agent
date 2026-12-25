@@ -455,6 +455,8 @@ body {
 .log-icon { text-align: center; font-weight: 700; }
 .log-row.status-completed .log-icon { color: var(--teal-bright); }
 .log-row.status-active .log-icon { color: var(--teal-bright); }
+.log-row.status-progress .log-icon { color: var(--teal-bright); animation: sim-pulse 1.2s ease-in-out infinite; }
+.log-row.status-progress .log-msg { color: var(--text-secondary); }
 .log-row.status-proof .log-icon { color: var(--verdict-proof-fg); }
 .log-row.status-warning .log-icon { color: var(--verdict-warn-fg); }
 .log-row.status-error .log-icon { color: var(--verdict-stall-fg); }

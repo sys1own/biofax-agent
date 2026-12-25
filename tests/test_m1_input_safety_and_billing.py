@@ -127,13 +127,14 @@ def _provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, responses: list[_
 
 
 def test_finish_reason_length_is_rejected_settled_and_never_uses_reasoning_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    prov, db, gov = _provider(tmp_path, monkeypatch, [_FakeResp("length", content="")])
+    # Stage A truncates, gets exactly ONE bounded retry, truncates again -> fail closed (see tests/test_provider_streaming.py)
+    prov, db, gov = _provider(tmp_path, monkeypatch, [_FakeResp("length", content=""), _FakeResp("length", content="")])
     with pytest.raises(ProviderError) as ei:
         prov.two_stage_json(system="s", user="u", stage_b_instruction="json", cycle=0)
     assert ei.value.code == "PROVIDER_TRUNCATED"
     rows = [json.loads(r["payload_jcs"]) for r in db._conn.execute("SELECT payload_jcs FROM billing_chain ORDER BY seq")]  # noqa: SLF001
     settled = [r for r in rows if r.get("settled") and r.get("finish_reason")]
-    assert settled and settled[0]["finish_reason"] == "length" and settled[0]["amount_usd"] > 0  # real spend is recorded
+    assert len(settled) == 2 and all(r["finish_reason"] == "length" and r["amount_usd"] > 0 for r in settled)  # real spend of both is recorded
     assert gov.spent_usd == pytest.approx(db.billing_total_usd())
     assert open_holds(db) == {}  # hold closed even on failure
 
@@ -157,7 +158,7 @@ def test_two_stage_holds_a_plus_b_before_dispatch_and_records_cegis_cycle(tmp_pa
 
 
 def test_hold_refused_when_stage_a_plus_b_cannot_both_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    prov, db, _ = _provider(tmp_path, monkeypatch, [_FakeResp("stop")], cap=0.05)
+    prov, db, _ = _provider(tmp_path, monkeypatch, [_FakeResp("stop")], cap=0.04)
     with pytest.raises(ProviderError) as ei:
         prov.two_stage_json(system="s", user="u", stage_b_instruction="json", cycle=0)
     assert ei.value.code == "BUDGET_EXHAUSTED"
