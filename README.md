@@ -312,10 +312,10 @@ Defined in `biofax_agent/schemas/exit_codes.py`.
 | Exit Code | Name | Plain-English Meaning |
 |---|---|---|
 | `0` | `CERTIFIED_OK` | A feasible solution was verified, the trade-off frontier was fully explored, or an independent audit came back clean |
-| `1` | `RUNTIME_OR_BUDGET_ERROR` | The run could not reach a conclusion: an unrecoverable error, an exhausted budget, or an inconclusive solve |
+| `1` | `RUNTIME_OR_BUDGET_ERROR` | The run could not reach a conclusion: an unrecoverable error, an exhausted budget, or an inconclusive solve. Also `biofax audit` and `biofax sim-archive verify` on a workspace that does not exist or holds nothing sealed yet ("nothing to audit") |
 | `2` | `VERIFIED_FALSIFICATION` | **A positive mathematical result, not a failure.** The engine proved that no route can satisfy the locked constraints, and attached the formal certificate showing why |
 | `3` | `PREFLIGHT_REFUSED` | The request was rejected before any AI call as out of scope (`REFUSED_UNSUITABLE`) or structurally impossible (`REFUSED_IMPOSSIBLE`) |
-| `6` | `AUDIT_TAMPER_DETECTED` | A sealed artifact, the billing hash chain, or the run manifest no longer matches its recorded BLAKE3 seal |
+| `6` | `AUDIT_TAMPER_DETECTED` | A sealed artifact, the billing hash chain, or the run manifest no longer matches its recorded BLAKE3 seal, or a sealed member of an existing run was removed. Never used for a workspace that is simply absent |
 
 Exit code `2` deserves emphasis. A verdict of `DEFINITIVE_INFEASIBILITY_CERTIFIED` means the system did its most valuable work: it proved a dead end is genuinely a dead end, with a machine-checkable certificate, so no laboratory time is spent discovering the same thing slowly.
 
@@ -331,7 +331,7 @@ Before every AI call, `biofax_agent/governance/budget_governor.py` reserves the 
 | **Audit Bundle (.zip)** | A sanitized, leak-scanned archive containing the sealed `PATHWAY_DOSSIER.md`, `METABOLIC_SPEC.md`, `PROGRESS_LOG.md`, `run_manifest.json`, and the SBML model, with host paths and secrets stripped (hybrid runs also include `HYBRID_TECH_SPEC.md`, `model/hybrid_contract.json` and `model/hybrid_ir.json`) |
 | **Standalone simulator** | The sealed, parity-checked `biofax.sim_archive.v1` zip for one language: `sim_python.zip` (NumPy/SciPy HiGHS), `sim_rust.zip` (cargo, `--locked`; the first build needs crates.io unless you run `cargo vendor`) or `sim_cpp20.zip` (`g++ -std=c++20`). Each embeds the certified model's exact stoichiometry and bounds and answers `info`, `probe`, `sweep_1d`, `bound_scan`, `sensitivity` over JSON on stdin; `verify_parity.py` inside the zip re-checks it offline |
 
-All exports are generated from the project's certified `model/bioir.json` and are refused (HTTP 404) until a run has certified a model; a workspace or archive that fails the offline BLAKE3 audit is refused with HTTP 409. The legacy `/export/sim?lang=python|rust|cpp20` endpoint and `biofax export-sim --lang ...` serve exactly the sealed archive zip that `/simulator/download/{lang}` serves. Python is built on demand; a Rust or C++20 zip must be compiled first (`/sim compile rust`, or `biofax sim-archive compile --target rust`), otherwise the answer is `409 SIM_TARGET_NOT_BUILT`. A model whose archetypes a language cannot reproduce (for example `MILP_THERMO_LOOPLESS`, or `CONVEX_ECM_ALLOCATION` in C++20) answers `422 SIM_ARCHETYPE_UNSUPPORTED`; no stub code is ever shipped. `biofax sim-archive verify` runs the same verifier as `biofax audit`.
+All exports are generated from the project's certified `model/bioir.json` and are refused (HTTP 404) until a run has certified a model; a workspace or archive that fails the offline BLAKE3 audit is refused with HTTP 409. The legacy `/export/sim?lang=python|rust|cpp20` endpoint and `biofax export-sim --lang ...` hand out the same sealed archive zip that `/simulator/download/{lang}` serves, but they differ on an unbuilt target. The HTTP routes never compile: Python is built on demand, while an unbuilt Rust or C++20 archive answers `409 SIM_TARGET_NOT_BUILT` until it is compiled (`/sim compile rust`, or `biofax sim-archive compile --target rust`). The CLI `biofax export-sim --lang rust` compiles the target on demand (a first Rust build needs crates.io unless vendored) and exits `0` once it is sealed and parity-checked. A model whose archetypes a language cannot reproduce (for example `MILP_THERMO_LOOPLESS`, or `CONVEX_ECM_ALLOCATION` in C++20) answers `422 SIM_ARCHETYPE_UNSUPPORTED`; no stub code is ever shipped. `biofax sim-archive verify` runs the same verifier as `biofax audit`.
 
 ---
 
@@ -382,7 +382,7 @@ biofax sim-archive compile --project ./my_run --target rust
 biofax sim-archive gc --max-cache-mb 512
 ```
 
-`biofax sim-archive run` accepts the functions `info`, `probe`, `sweep_1d`, `sweep_2d`, `sensitivity`, `bound_scan`, `trajectory` and `pareto_query`. `biofax sim-archive verify` exits `0` when verified, `6` on tamper, stale archive or audit failure, and `1` when there is nothing to verify.
+`biofax sim-archive run` accepts the functions `info`, `probe`, `sweep_1d`, `sweep_2d`, `sensitivity`, `bound_scan`, `trajectory` and `pareto_query`. `biofax sim-archive verify` exits `0` when verified, `6` on tamper, stale archive or audit failure, and `1` when there is nothing to verify. `biofax audit` follows the same table: `0` clean, `6` cryptographic mismatch or a removed sealed member, `1` for a missing workspace or one with nothing sealed yet.
 
 ---
 

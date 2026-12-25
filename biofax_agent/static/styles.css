@@ -1096,3 +1096,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
 .plan-ledger li.tier-llm code, .assumptions-card li.tier-llm code { color: var(--verdict-warn-fg); }
 .plan-actions { margin-top: 6px; gap: 10px; }
 .plan-review .clarification-chips { margin: 0 0 10px; }
+
+/* Iterate revision inherited a bound its directive contradicts: Amber, informational, never blocking */
+.iterate-warning { margin: 8px 0 0; padding: 8px 12px; border: 1px solid var(--verdict-warn-bd); border-left: 3px solid var(--verdict-warn-fg); border-radius: 6px; background: var(--verdict-warn-bg); color: var(--verdict-warn-fg); font-size: 12px; line-height: 1.45; }
+.iterate-warning[hidden] { display: none; }
+.iterate-warning ul { margin: 4px 0 0; padding-left: 18px; }

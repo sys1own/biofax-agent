@@ -94,7 +94,7 @@ def test_tampered_run_results_fails_audit_and_blocks_export(certified: tuple[Har
 def test_audit_distinguishes_missing_files_from_tamper_and_state_db_truncation(certified: tuple[Harness, str]) -> None:
     h, pid = certified
     miss = audit_workspace(h.pdir(pid) / "does_not_exist")
-    assert miss["kind"] == "missing" and "MISSING" in miss["detail"]
+    assert miss["kind"] == "missing" and miss["exit_code"] == 1 and "NOTHING TO AUDIT" in miss["detail"]  # absent is not tamper (R-10)
     import sqlite3
 
     con = sqlite3.connect(h.pdir(pid) / "state.db")
@@ -115,7 +115,7 @@ def test_cli_hygiene_unknown_chassis_missing_workspace_and_audit_alias(tmp_path:
         assert r.exit_code != 0 and "NO WORKSPACE" in r.output
         assert not ghost.exists()  # nothing was created
     r = CliRunner().invoke(cli_main, ["audit", "--project", str(ghost)])
-    assert r.exit_code == 6 and "MISSING" in r.output and not ghost.exists()
+    assert r.exit_code == 1 and "NOTHING TO AUDIT" in r.output and not ghost.exists()  # R-10: exit 6 is reserved for tamper / a removed sealed member
 
 
 # ------------------------------------------------------------------------------- chassis readiness

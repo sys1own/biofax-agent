@@ -227,3 +227,109 @@ def test_r13_crash_recovery_worst_case_booking_is_disclosed_on_run_failed(tmp_pa
     # a clean run's failure carries no such field (the note appears only when the ledger really holds a worst-case booking)
     pid2 = h.project()
     assert "spend_note" not in (h.client.get(f"/api/v1/projects/{pid2}").json().get("error") or {})
+
+
+# --------------------------------------------------------------------------------------------------- R-10
+def test_r10_in_app_simulator_args_error_matches_the_standalones_without_a_code_prefix(tmp_path: Path) -> None:
+    """In-app, Python, Rust and C++20 all answer `BAD_REQUEST` / `args must be an object`; the code is never repeated in the text."""
+    h = Harness(tmp_path, [MIXED_ACID_NETWORK])
+    pid = h.project()
+    h.run(pid)
+    for bad in ([], "x", 0):
+        r = h.client.post(f"/api/v1/projects/{pid}/simulator/run", json={"function": "probe", "args": bad})
+        assert r.status_code == 400, r.text
+        body = r.json()
+        assert body["error"] == "BAD_REQUEST" and body["detail"] == "args must be an object", body
+    # a plain (uncoded) validation message is still returned whole
+    r = h.client.post("/api/v1/projects", json={"name": "x", "directive": ""})
+    assert r.status_code == 400 and not r.json()["detail"].startswith("BAD_REQUEST")
+    root = Path(__file__).resolve().parents[1] / "biofax_agent" / "sim"
+    assert 'SimError("BAD_REQUEST", "args must be an object")' in (root / "sim_core.py").read_text(encoding="utf-8")
+    assert '"BAD_REQUEST", "args must be an object"' in (root / "templates" / "standalone_sim.cpp").read_text(encoding="utf-8")
+    assert '"BAD_REQUEST", "args must be an object"' in (root / "templates" / "standalone_main.rs").read_text(encoding="utf-8")
+
+
+def test_r10_audit_exit_codes_are_consistent_across_cli_service_and_readme(tmp_path: Path) -> None:
+    """Exit 6 is a cryptographic mismatch or a removed sealed member of an existing run; an absent workspace or a run with nothing
+    sealed yet is exit 1 ("nothing to audit"). The service verdict, the CLI and the README table must say the same."""
+    from biofax_agent.schemas.exit_codes import BiofaxExitCode
+    from biofax_agent.service.audit import audit_workspace
+
+    ghost = tmp_path / "ghost"
+    r = CliRunner().invoke(cli_main, ["audit", "--workspace", str(ghost)])
+    assert r.exit_code == int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR) and "NOTHING TO AUDIT" in r.output and not ghost.exists()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    res = audit_workspace(empty)
+    assert res["kind"] == "missing" and res["exit_code"] == 1
+    assert CliRunner().invoke(cli_main, ["audit", "--workspace", str(empty)]).exit_code == 1
+
+    h = Harness(tmp_path / "h", [MIXED_ACID_NETWORK])
+    pid = h.project()
+    h.run(pid)
+    pdir = h.pdir(pid)
+    assert CliRunner().invoke(cli_main, ["audit", "--workspace", str(pdir)]).exit_code == 0
+    # a sealed member removed from an existing run is tamper, with the same exit code from the service, the API and the CLI
+    cp = tmp_path / "removed"
+    shutil.copytree(pdir, cp)
+    (cp / "PATHWAY_DOSSIER.md").unlink()
+    res = audit_workspace(cp)
+    assert res["ok"] is False and res["kind"] == "tamper" and res["exit_code"] == 6
+    out = CliRunner().invoke(cli_main, ["audit", "--workspace", str(cp)])
+    assert out.exit_code == 6 and "TAMPER" in out.output
+
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    table = readme[readme.index("| Exit Code | Name |"):].split("\n\n", 1)[0]
+    row6 = next(ln for ln in table.splitlines() if ln.startswith("| `6`"))
+    assert "removed" in row6 and "absent" in row6
+    assert "nothing to audit" in next(ln for ln in table.splitlines() if ln.startswith("| `1`"))
+
+
+def test_r10_readme_documents_the_http_download_versus_cli_compile_difference_and_stays_clean() -> None:
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    para = next(p for p in readme.split("\n\n") if "/simulator/download/{lang}" in p and "export-sim" in p)
+    assert "409 SIM_TARGET_NOT_BUILT" in para and "compiles the target on demand" in para and "exits `0`" in para
+    import re as _re
+
+    assert not _re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", readme.replace("\u2502", "").replace("\u251c", "").replace("\u2514", ""))  # zero emojis
+    assert "\\(" not in readme and "\\[" not in readme and "$$" not in readme  # zero raw LaTeX math delimiters
+
+
+# --------------------------------------------------------------------------------------------------- R-11
+def test_r11_iterate_directive_contradicting_inherited_bounds_returns_structured_warnings(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [MIXED_ACID_NETWORK])
+    pid = h.project()
+    parent = h.client.get(f"/api/v1/projects/{pid}").json()
+    mu, prod = parent["mu_min"], parent["prod_min"]
+    r = h.client.post("/api/v1/intents", json={"mode": "iterate", "directive": f"@project:{pid} Raise the growth rate to 0.25 and set uptake 15 with min product flux 3.5"}).json()
+    assert r["mode"] == "iterate" and r["project"]["mu_min"] == mu  # nothing was silently changed or blocked
+    fields = {w["field"]: w for w in r["warnings"]}
+    assert set(fields) == {"mu_min", "uptake_max", "prod_min"}, r["warnings"]
+    assert fields["mu_min"]["inherited"] == mu and fields["mu_min"]["directive_value"] == 0.25
+    assert fields["uptake_max"]["directive_value"] == 15 and fields["prod_min"]["directive_value"] == 3.5
+    assert all(w["code"] == "ITERATE_INHERITED_BOUND_CONTRADICTION" and "inherits" in w["message"] for w in r["warnings"])
+    # a directive that restates the inherited numbers (or states none) warns about nothing
+    same = h.client.post("/api/v1/intents", json={"mode": "iterate", "directive": f"@project:{pid} keep mu_min={mu:g} and try fewer by-products"}).json()
+    assert same["warnings"] == []
+    none = h.client.post("/api/v1/intents", json={"mode": "iterate", "directive": f"@project:{pid}"}).json()
+    assert none["warnings"] == [] and none["project"]["directive"] == parent["directive"]
+    assert prod is not None
+
+
+def test_r11_contradiction_detector_is_deterministic_and_conservative() -> None:
+    from biofax_agent.service.project_service import iterate_contradictions
+
+    inh = {"mu_min": 0.2, "uptake_max": 10.0, "prod_min": 1.0}
+    assert iterate_contradictions("growth rate to 0.25", inh)[0]["field"] == "mu_min"
+    assert iterate_contradictions("mu_min=0.25", inh)[0]["directive_value"] == 0.25
+    assert iterate_contradictions("uptake 15", inh)[0]["field"] == "uptake_max"
+    assert iterate_contradictions("mu_min 0.2, uptake 10, prod_min 1", inh) == []
+    assert iterate_contradictions("try a different pathway with fewer by-products", inh) == []
+    assert iterate_contradictions("", inh) == [] and iterate_contradictions("uptake 15", {}) == []
+
+
+def test_r11_ui_renders_an_amber_iterate_warning_block() -> None:
+    root = Path(__file__).resolve().parents[1] / "biofax_agent" / "static"
+    js, html, css = ((root / n).read_text(encoding="utf-8") for n in ("app.js", "index.html", "styles.css"))
+    assert 'id="iterate-warning"' in html and ".iterate-warning" in css and "showIterateWarnings(res.warnings" in js
+    assert "textContent" in js[js.index("function showIterateWarnings"):][:700]  # server text is never injected as HTML

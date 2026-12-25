@@ -436,7 +436,7 @@ def test_probe_export_and_spec_require_a_real_run(tmp_path: Path) -> None:
     for method, path in (("post", "probe"), ("post", "spec"), ("get", "export/sbml"), ("get", "export/bundle"), ("get", "export/sim")):
         r = getattr(h.client, method)(f"/api/v1/projects/{pid}/{path}", **({"json": {}} if method == "post" else {}))
         assert r.status_code == 404, (path, r.text)
-    assert h.client.get(f"/api/v1/projects/{pid}/audit").json()["exit_code"] == 6
+    assert h.client.get(f"/api/v1/projects/{pid}/audit").json()["exit_code"] == 1  # R-10: a project that never ran has nothing sealed: "nothing to audit" (1), never a tamper finding (6)
 
 
 # ----------------------------------------------------------------------------------------------- planner

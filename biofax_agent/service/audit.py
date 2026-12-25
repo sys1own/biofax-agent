@@ -134,14 +134,18 @@ def audit_workspace(workspace: str | Path, packs_dir: str | Path | None = None, 
     `check_archive=False` is used only by archive admission itself (which verifies the archive separately).
 
     Works on a live workspace (state.db) and on an unzipped audit bundle (ledger_snapshot.json). Fully offline. `ok` is True only
-    if every check passes. `kind` separates a *missing* sealed artifact ("missing") from a cryptographic *tamper* ("tamper").
+    if every check passes. `kind` is "missing" only when there is nothing sealed to verify (exit_code 1); every cryptographic mismatch and every sealed member
+    removed from an existing run is "tamper" (exit_code 6).
     """
     pdir = Path(workspace)
     dos_p, man_p = pdir / "PATHWAY_DOSSIER.md", pdir / "run_manifest.json"
     ledger = _load_ledger(pdir)
     missing = [n for n, ok in (("state.db|ledger_snapshot.json", ledger is not None), ("PATHWAY_DOSSIER.md", dos_p.exists()), ("run_manifest.json", man_p.exists())) if not ok]
     if missing:
-        return {"ok": False, "exit_code": 6, "kind": "missing", "detail": f"MISSING sealed artifacts: {', '.join(missing)} (not a tamper finding; run the pipeline or restore the files)"}
+        if len(missing) == 3:  # nothing sealed exists at all (no workspace, or a run that never finished): there is nothing to verify, which is not a tamper finding
+            return {"ok": False, "exit_code": 1, "kind": "missing", "detail": f"NOTHING TO AUDIT: no sealed artifacts found ({', '.join(missing)}); run the pipeline to a verdict first"}
+        # some sealed artifacts exist but a member of the set is gone: a deleted seal is indistinguishable from tampering, so it is exit 6
+        return {"ok": False, "exit_code": 6, "kind": "tamper", "detail": f"MISSING sealed artifact(s) of an existing run: {', '.join(missing)} (a sealed member was removed)"}
 
     checks: dict[str, Any] = {}
     detail: list[str] = []

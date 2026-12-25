@@ -459,16 +459,17 @@ def export_sim(workspace: Path, lang: str, packs: Path | None, out_dir: Path | N
 def audit(workspace: Path, packs: Path | None) -> None:
     """Independently verify billing chain, INIT_LOCK, PATHWAY_DOSSIER.md (0x16), manifest, run_results, BioIR seal and data packs.
 
-    Fully offline; also verifies an unzipped bundle. Exits 0 if clean, 6 if any tamper or missing sealed artifact is detected.
+    Fully offline; also verifies an unzipped bundle. Exits 0 if clean and 6 on any cryptographic mismatch or any sealed member
+    removed from an existing run. A workspace that does not exist, or holds nothing sealed yet, is exit 1 ("nothing to audit").
     """
     if not workspace.is_dir():
-        click.echo(f"AUDIT MISSING ARTIFACTS: workspace directory '{workspace}' does not exist", err=True)
-        sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED))
+        click.echo(f"NOTHING TO AUDIT: workspace directory '{workspace}' does not exist", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
     res = audit_workspace(workspace, packs_dir=LiveConfig.resolve_packs_dir(packs))
     if not res["ok"]:
-        label = "AUDIT MISSING ARTIFACTS" if res.get("kind") == "missing" else "AUDIT TAMPER DETECTED"
-        click.echo(f"{label}: {res['detail']}", err=True)
-        sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED))
+        tamper = res.get("kind") != "missing"
+        click.echo(f"{'AUDIT TAMPER DETECTED' if tamper else 'NOTHING TO AUDIT'}: {res['detail']}", err=True)
+        sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED if tamper else BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
     click.echo(f"AUDIT OK: verdict={res.get('verdict')} dossier_seal={res['dossier_seal']} checks=" + ",".join(k for k, v in res.items() if k.endswith("_ok") and v))
     sys.exit(int(BiofaxExitCode.CERTIFIED_OK))
 

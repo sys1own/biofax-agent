@@ -153,6 +153,39 @@ def _same_number(a: float | None, b: float | None) -> bool:
     return a is not None and b is not None and math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-12)
 
 
+_NUM = r"(\d+(?:\.\d+)?)"
+_SEP = r"\s*(?:to|of|at|is|be|=|:|>=|<=|\u2265|\u2264|~|\u2248)?\s*"
+_ITERATE_BOUND_PATTERNS: dict[str, re.Pattern[str]] = {
+    "mu_min": re.compile(r"(?:\bmu[_\s-]?min\b|\bgrowth[\s-]*(?:rate|floor)(?:\s+floor)?\b|\bspecific growth rate\b|\u03bc[_\s-]?min\b)" + _SEP + _NUM, re.IGNORECASE),
+    "uptake_max": re.compile(r"(?:\buptake(?:[_\s-]*(?:max|rate|ceiling|limit|cap))?\b)" + _SEP + _NUM, re.IGNORECASE),
+    "prod_min": re.compile(r"(?:\bprod[_\s-]?min\b|\b(?:minimum|min)\s+(?:product\s+)?(?:flux|yield|production)\b|\bproduct(?:ion)?\s+(?:flux|floor|yield)\b)" + _SEP + _NUM, re.IGNORECASE),
+}
+_ITERATE_BOUND_LABELS = {"mu_min": "growth-rate floor (mu_min, 1/h)", "uptake_max": "feedstock uptake ceiling (mmol/gDW/h)", "prod_min": "minimum product flux (mmol/gDW/h)"}
+
+
+def iterate_contradictions(directive: str, inherited: dict[str, float]) -> list[dict[str, Any]]:
+    """Structured warnings for numbers an Iterate directive states that differ from the bounds the revision silently inherits.
+
+    Pure, deterministic text inspection (no model call): an Iterate revision copies the parent's numeric bounds, so a directive such as
+    "raise the growth rate to 0.25" would otherwise be accepted while the child keeps the parent's 0.2. Nothing is changed or blocked.
+    """
+    out: list[dict[str, Any]] = []
+    for field, pat in _ITERATE_BOUND_PATTERNS.items():
+        have = inherited.get(field)
+        if have is None:
+            continue
+        for m in pat.finditer(directive or ""):
+            want = float(m.group(1))
+            if not _same_number(want, have):
+                out.append({
+                    "code": "ITERATE_INHERITED_BOUND_CONTRADICTION", "field": field, "inherited": have, "directive_value": want,
+                    "message": f"The directive states {_ITERATE_BOUND_LABELS[field]} {want:g}, but this revision inherits the parent's {have:g}; "
+                               f"the directive text does not change it. Edit the value in the form (or use Plan with Flash) to apply {want:g}.",
+                })
+                break  # one warning per field
+    return out
+
+
 def _number_in_text(value: float, text: str) -> bool:
     """True when `value` is written literally in `text` (so a planner number can be traced to the user's own words)."""
     for form in {f"{value:g}", repr(float(value)), str(value), f"{value:.6g}"}:
@@ -955,7 +988,7 @@ class ProjectService:
         if args is None:
             args = {}
         if not isinstance(args, dict):  # `[]`, `""` and `0` are rejected, never silently coerced to the default request
-            raise ValueError("BAD_REQUEST: 'args' must be an object")
+            raise ValueError("BAD_REQUEST: args must be an object")  # same code and text as the Python / Rust / C++20 standalones
         return self.sim.run(project_id, function, args)
 
     def compile_simulator(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1194,6 +1227,7 @@ class ProjectService:
 
     def _iterate_project(self, parent: dict[str, Any], directive: str, name: str) -> dict[str, Any]:
         """Linked child revision: inherits the parent's locked requirements and its refutation knowledge."""
+        supplied_directive = bool(directive)
         directive = directive or str(parent["directive"])
         child_spec = {k: parent[k] for k in ("aeration_regime", "feedstock", "target_product", "mu_min", "prod_min", "max_cycles") if k in parent}
         if parent.get("hybrid_mode"):  # a hybrid parent's revision keeps its coupling contract
@@ -1217,8 +1251,14 @@ class ProjectService:
         self._update_meta(child["project_id"], lambda m: m.update(
             parent_project_id=parent["project_id"], parent_init_lock_seal=inherited["parent_init_lock_seal"],
             inherited_refutations=len(inherited["refutations"])))
+        warnings: list[dict[str, Any]] = []
+        if supplied_directive:  # R-11: never let a revision silently keep a number its own directive contradicts
+            warnings = iterate_contradictions(directive, {
+                "mu_min": float(parent.get("mu_min", 0.0)), "uptake_max": parse_uptake(str(parent.get("feedstock", ""))),
+                "prod_min": float(parent.get("prod_min", DEFAULT_PROD_MIN)),
+            })
         return {"mode": "iterate", "project": self._read_meta(child["project_id"]), "parent_project_id": parent["project_id"],
-                "inherited_refutations": len(inherited["refutations"]), "cost_usd": 0.0}
+                "inherited_refutations": len(inherited["refutations"]), "cost_usd": 0.0, "warnings": warnings}
 
     def ask_project(self, project_id: str, question: str) -> dict[str, Any]:
         """Strictly read-only, zero-token inspection of a project's sealed artifacts (no run, no writes, no LLM)."""

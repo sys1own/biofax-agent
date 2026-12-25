@@ -853,6 +853,7 @@ async function selectProject(projectId, opts = {}) {
   state.activeProjectId = projectId;
   persistSelected(projectId);
   if (switched) {
+    byId("iterate-warning").hidden = true;
     // the previous project's stream must not leak into this one (and a reload re-attaches only the project actually on screen)
     closeEventSource();
     state.activeRunId = null;
@@ -1887,6 +1888,22 @@ async function resumePausedRun() {
   }
 }
 
+function showIterateWarnings(warnings) {
+  const box = byId("iterate-warning");
+  box.replaceChildren();
+  box.hidden = !warnings.length;
+  if (!warnings.length) return;
+  const head = document.createElement("strong");
+  head.textContent = "This revision keeps its parent's numeric bounds:";
+  const ul = document.createElement("ul");
+  for (const w of warnings) {
+    const li = document.createElement("li");
+    li.textContent = fmt.formatText(w.message);
+    ul.appendChild(li);
+  }
+  box.append(head, ul);
+}
+
 // "@project:<id> ..." (or the Resume/Iterate/Ask switcher with an active project) is dispatched server-side.
 async function runIntent(mode) {
   const text = byId("directive-input").value;
@@ -1904,6 +1921,7 @@ async function runIntent(mode) {
     appendLogEntry({ stage: "ITERATE", status: "completed", message: `Created linked revision ${res.project.project_id} of @project:${res.parent_project_id} (${res.inherited_refutations} refutations inherited)` });
     await refreshProjects();
     await selectProject(res.project.project_id);
+    showIterateWarnings(res.warnings || []); // R-11: after the selection, which clears the previous project's notices
   } else if (res.run_id) {
     byId("resume-run-btn").hidden = true;
     subscribeRunEvents(res.run_id, state.activeProjectId);
