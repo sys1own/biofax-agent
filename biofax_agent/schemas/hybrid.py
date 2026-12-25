@@ -3,7 +3,7 @@
 A *hybrid* run couples the certified metabolic model to a small, verified process-engineering system: port bridges
 (exact rational Q^7 unit algebra) carry metabolic outputs into engineering variables, a closed-form equation set (a
 safe JSON AST, never executable code) sizes or evaluates the hardware, and a consistency gate decides whether any
-coupled operating point exists. Every artifact is BLAKE3-sealed under the disjoint tag block 0x40-0x45.
+coupled operating point exists. Every artifact is BLAKE3-sealed under the disjoint tag block 0x40-0x45 (plus 0x49 for the root-enclosure receipt).
 """
 
 from __future__ import annotations
@@ -213,4 +213,39 @@ class HybridParityReceipt(BaseModel):
         return seal_jcs(SealTag.HYBRID_PARITY_RECEIPT, self.model_dump(mode="json", exclude={"seal_hex"}))
 
     def sealed(self) -> HybridParityReceipt:
+        return self.model_copy(update={"seal_hex": self.compute_seal()})
+
+
+class HybridRootEnclosureReceipt(BaseModel):
+    """Sealed (0x49) outward-rounded interval Krawczyk root enclosure of the cyclic SCC blocks (Level 3b of the hybrid gate).
+
+    `UNIQUE_ROOT` is the only status that lets a coupled run proceed: every enclosed operating point had exactly one root in the
+    declared state box, no box was left undecided, and the Python mirror and the Rust runtime agreed. The sampled points are the
+    nominal point plus the deterministic hardware points (a point-sampled statement, not a proof over every hardware value).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    domain: HybridDomain
+    coupling_mode: CouplingMode
+    status: Literal["UNIQUE_ROOT", "MULTISTABLE", "UNRESOLVED", "MISMATCH"]
+    n_points: int
+    n_points_unsolved: int = 0
+    n_cyclic_blocks: int
+    max_roots: int
+    unresolved_boxes: int
+    stability: Literal["CertifiedStable", "CertifiedUnstable", "Unknown"]
+    max_boxes: int
+    state_box_factor: float
+    python_rust_agree: bool
+    runtime_version: str = ""
+    detail: str = ""
+    nominal: list[dict[str, Any]] = Field(default_factory=list)
+    per_point: list[dict[str, Any]] = Field(default_factory=list)
+    seal_hex: str = ""
+
+    def compute_seal(self) -> str:
+        return seal_jcs(SealTag.HYBRID_ROOT_ENCLOSURE, self.model_dump(mode="json", exclude={"seal_hex"}))
+
+    def sealed(self) -> HybridRootEnclosureReceipt:
         return self.model_copy(update={"seal_hex": self.compute_seal()})

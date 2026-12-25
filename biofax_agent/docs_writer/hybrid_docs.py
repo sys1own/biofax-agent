@@ -33,6 +33,8 @@ def hybrid_dossier_seal(hybrid: dict[str, Any]) -> str:
         "contract": hybrid.get("contract_seal"), "ir": hybrid.get("ir_seal"), "parity": hybrid.get("parity_seal"),
         "sim_result": hybrid.get("sim_result_seal"), "certificate": hybrid.get("certificate_seal"), "status": hybrid.get("status"),
         "levels": hybrid.get("levels", []), "priors": hybrid.get("priors", []),
+        # 0x49 root-enclosure receipt of a cyclic system (absent for acyclic runs and for runs sealed before it existed)
+        **({"root_enclosure": hybrid["root_enclosure_seal"]} if hybrid.get("root_enclosure_seal") else {}),
     }
     return seal_jcs(SealTag.HYBRID_DOSSIER, body)
 

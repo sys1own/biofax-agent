@@ -17,10 +17,18 @@ from biofax_agent.composition.hybrid_wiring import (
     EXACT_SI_CONSTANTS,
     FARADAY,
     R_GAS,
+    C,
+    V,
+    add,
     apply_chassis_guard,
     apply_overrides,
     build_hybrid_contract,
+    div,
     domain_template,
+    exp_,
+    mul,
+    neg,
+    sub,
     unit_dim,
     unit_scale,
     verify_contract_q7,
@@ -34,10 +42,25 @@ from biofax_agent.schemas.errors import (
     HybridScaleMismatchError,
     HybridUnitMismatchError,
 )
-from biofax_agent.schemas.hybrid import ALLOWLISTED_HYBRID_DOMAINS, HybridEquationSpec, PortBridgeSpec
+from biofax_agent.schemas.hybrid import (
+    ALLOWLISTED_HYBRID_DOMAINS,
+    CouplingMode,
+    HybridCouplingContract,
+    HybridDomain,
+    HybridEquationSpec,
+    HybridObjectiveSpec,
+    HybridVarSpec,
+    PortBridgeSpec,
+)
 from biofax_agent.service.audit import audit_workspace
 from biofax_agent.service.hybrid_service import contract_preview
-from biofax_agent.sim.hybrid_runtime import extract_joint_pareto, port_inputs, run_hybrid_32pt_parity
+from biofax_agent.sim.hybrid_runtime import (
+    extract_joint_pareto,
+    port_inputs,
+    run_hybrid_32pt_parity,
+    solve_hybrid_batch_rust,
+    solve_hybrid_point_python,
+)
 from tests.support_llm import MIXED_ACID_NETWORK
 from tests.test_hybrid_coupling import _hybrid_project, _run_certified
 from tests.test_live_run_pipeline import Harness
@@ -284,3 +307,140 @@ def test_unit_registry_carries_exact_scales() -> None:
     gate = run_hybrid_consistency_gates(bad, None, 8.0, 0.2)
     assert gate.status == "INCONCLUSIVE" and gate.levels[0].level == 1 and "E_HYBRID_SCALE_MISMATCH" in gate.levels[0].detail
     assert "faraday" not in contract_preview(build_hybrid_contract("ELECTROCHEMICAL_CELL"))["overridable"]
+
+
+# ---------------------------------------------------------------------------------------- G7: unit-invariant Newton
+def _self_shading_loop(s_p: float, s_x: float) -> Any:
+    """P2c-like optical self-shading loop (X [kg/m3], P [mol/m2/s]); `s_p`/`s_x` are pure numeric rescalings of the two unknowns."""
+    k, g, pfd0, eps, x_in = 1e-9, 50.0, 2e-9, 25.0, 0.5
+    r_x = sub(sub(V("X_ss"), C(x_in * s_x, "kg_m_inv3")),
+              mul(C(g * s_x, "kg_m_inv3"), div(V("P_abs"), add(C(k * s_p, "mol_m_inv2_s_inv"), V("P_abs")))))
+    tau = mul(C(eps / s_x, "m2_kg_inv"), V("X_ss"), V("L_depth_m"))
+    r_p = sub(V("P_abs"), mul(C(pfd0 * s_p, "mol_m_inv2_s_inv"), sub(C(1.0), exp_(neg(tau)))))
+    return HybridCouplingContract(
+        domain=HybridDomain.PHOTOREACTOR_OPTICS, coupling_mode=CouplingMode.BIDIRECTIONAL_FEEDBACK, port_bridges=(),
+        hardware_vars=(HybridVarSpec(name="L_depth_m", unit="m", lo=0.01, hi=0.3, default_value=0.02),),
+        empirical_priors=(),
+        equations=(
+            HybridEquationSpec(eq_id="eq_X", target_var="X_ss", target_unit="kg_m_inv3", expr_ast=r_x, form="RESIDUAL"),
+            HybridEquationSpec(eq_id="eq_P", target_var="P_abs", target_unit="mol_m_inv2_s_inv", expr_ast=r_p, form="RESIDUAL"),
+        ),
+        objectives=(HybridObjectiveSpec(objective_id="o", metric_var="X_ss", direction="MAXIMIZE", unit="kg_m_inv3"),),
+        constraints=(),
+    )
+
+
+def test_newton_ruiz_unit_invariance() -> None:
+    """G7: the same physical loop in SI units vs. x1e4 / x1e-4 rescaled units reaches the same root in Python AND Rust, with parity."""
+    base_x, base_p = 33.83333283336485, 1.999999910005676e-9  # reference root of the loop (SI)
+    for s_p, s_x in [(1.0, 1.0), (1e4, 1.0), (1e4, 1e-4), (1e9, 1e-4), (1e-4, 1.0)]:
+        ir = wire_hybrid_system(_self_shading_loop(s_p, s_x))
+        typical = {"X_ss": base_x * s_x, "P_abs": base_p * s_p}  # nominal magnitudes expressed in *this* unit system
+        pt = {"L_depth_m": 0.02}
+        py = solve_hybrid_point_python(ir, pt, 1e-12, typical)
+        rs = solve_hybrid_batch_rust(ir, [pt], typical)[0]
+        assert py.status == "OK" and rs.status == "OK", (s_p, s_x, py.failure, rs.failure)
+        for res in (py, rs):
+            assert abs(res.values["X_ss"] / s_x - base_x) <= 1e-9 * base_x, (s_p, s_x, res.values)
+            assert abs(res.values["P_abs"] / s_p - base_p) <= 1e-9 * base_p, (s_p, s_x, res.values)
+        assert abs(py.values["X_ss"] - rs.values["X_ss"]) <= 1e-9 * abs(py.values["X_ss"])
+        receipt = run_hybrid_32pt_parity(ir, {}, typical_scales=typical)
+        assert receipt.passed and receipt.status_match, (s_p, s_x, receipt)
+
+
+# ------------------------------------------------------------------- G5 / G12: interval Krawczyk root enclosure (Level 3b)
+def _cubic_contract(c_lo: float, c_hi: float, c_default: float) -> HybridCouplingContract:
+    """The fold normal form `u^3 - 3 u + c = 0`, `u = z - 3` (RESIDUAL): 3 roots for |c| < 2, 1 root for |c| > 2, a hardware-box parameter `c`."""
+    u = sub(V("z"), C(3.0))  # shifted so the solver's initial guess z = 1 is not the stationary point of the cubic
+    expr = add(sub(mul(u, u, u), mul(C(3.0), u)), V("c_fold"))
+    return HybridCouplingContract(
+        domain=HybridDomain.PHOTOREACTOR_OPTICS, coupling_mode=CouplingMode.BIDIRECTIONAL_FEEDBACK, port_bridges=(),
+        hardware_vars=(HybridVarSpec(name="c_fold", unit="dimensionless", lo=c_lo, hi=c_hi, default_value=c_default),),
+        empirical_priors=(),
+        equations=(HybridEquationSpec(eq_id="eq_z", target_var="z", target_unit="dimensionless", expr_ast=expr, form="RESIDUAL"),),
+        objectives=(HybridObjectiveSpec(objective_id="o", metric_var="z", direction="MAXIMIZE", unit="dimensionless"),),
+        constraints=(),
+    )
+
+
+def test_seal_tag_0x49_is_allocated_without_collision() -> None:
+    from biofax_agent.storage.sealing import SealTag
+
+    values = [t.value for t in SealTag]
+    assert len(values) == len(set(values)) and SealTag.HYBRID_ROOT_ENCLOSURE.value == 0x49
+    assert 0x46 <= 0x49 <= 0x4F  # inside the unused tail of the hybrid block, clear of 0x40-0x45
+
+
+def test_multiroot_fold_never_passes() -> None:
+    """G5 + G12: the cubic fold reports 3 roots for |c| < 2 and 1 root for |c| > 2 in BOTH runtimes; the gate never PASSes a fold."""
+    from biofax_agent.composition.hybrid_wiring import runtime_blocks, runtime_equations
+    from biofax_agent.sim.hybrid_runtime import typical_scales_from  # noqa: F401  (documents the box source)
+    from biofax_agent.sim.interval_enclosure import enclose_block_python, state_box
+    from biofax_agent.sim.native_runtime import solve_hybrid_enclosure_native
+
+    ir = wire_hybrid_system(_cubic_contract(-3.0, 3.0, 0.5))
+    eqs_list = runtime_equations(ir)
+    eqs = {e["target"]: e for e in eqs_list}
+    blk = next(b for b in runtime_blocks(ir) if b["cyclic"])
+    for c, n_expected in [(0.0, 3), (1.0, 3), (-1.5, 3), (1.99, 3), (2.01, 1), (3.0, 1), (-2.5, 1), (-3.0, 1)]:
+        box = state_box(["z"], {"z": 1.0}, {})
+        py = enclose_block_python(eqs, blk, {"c_fold": c}, box, 256)
+        rs = solve_hybrid_enclosure_native({
+            "equations": eqs_list, "block": blk, "max_boxes": 256, "points": [{"env": {"c_fold": c}, "state_box": box}],
+        })["results"][0]
+        assert len(py["roots"]) == len(rs["roots"]) == n_expected, (c, py, rs)
+        assert py["unresolved_boxes"] == rs["unresolved_boxes"] == 0, (c, py["incomplete_reason"], rs["incomplete_reason"])
+        assert py["stability"] == rs["stability"]
+        if n_expected == 3:  # the middle branch of a fold is unstable, so the family is never certified stable as a whole
+            assert py["stability"] != "CertifiedStable"
+        else:
+            assert py["stability"] == "CertifiedStable"
+    # the exact fold point c = 2 (double root) is never certified as a unique root
+    box = state_box(["z"], {"z": 1.0}, {})
+    edge = enclose_block_python(eqs, blk, {"c_fold": 2.0}, box, 256)
+    assert len(edge["roots"]) <= 1 and (edge["unresolved_boxes"] > 0 or len(edge["roots"]) == 1)
+
+    # gate: a fold inside the declared hardware box is INCONCLUSIVE_MULTISTABLE, never PASS
+    fold = run_hybrid_consistency_gates(_cubic_contract(-1.5, 1.5, 0.5), None, 8.0, 0.2)
+    assert fold.status == "INCONCLUSIVE" and fold.reason_code == "INCONCLUSIVE_MULTISTABLE", (fold.status, fold.reason)
+    assert fold.reason.startswith("INCONCLUSIVE_MULTISTABLE") and fold.enclosure is not None
+    assert fold.enclosure.status == "MULTISTABLE" and fold.enclosure.max_roots == 3 and fold.enclosure.python_rust_agree
+    assert fold.enclosure.seal_hex == fold.enclosure.compute_seal()
+    assert fold.design_hardware == {} and fold.certificate is None  # nothing was designed or "proved" on a multistable loop
+
+    # a hardware box that straddles the fold from the single-root side only is certified, with a sealed 0x49 receipt
+    ok = run_hybrid_consistency_gates(_cubic_contract(2.5, 4.0, 3.0), None, 8.0, 0.2)
+    assert ok.status == "PASS" and ok.enclosure is not None, (ok.status, ok.reason)
+    assert ok.enclosure.status == "UNIQUE_ROOT" and ok.enclosure.max_roots == 1 and ok.enclosure.stability == "CertifiedStable"
+    assert ok.enclosure.n_points >= 16 and ok.enclosure.unresolved_boxes == 0
+    lvl = next(lv for lv in ok.levels if lv.name == "root enclosure")
+    assert lvl.passed and "UNIQUE_ROOT" in lvl.detail
+
+
+def test_monotone_electrochemical_template_certifies_uniquely_with_a_sealed_enclosure(tmp_path: Path) -> None:
+    gate = run_hybrid_consistency_gates(domain_template("ELECTROCHEMICAL_CELL"), None, 8.0, 0.2)
+    assert gate.status == "PASS" and gate.enclosure is not None, gate.reason
+    enc = gate.enclosure
+    assert enc.status == "UNIQUE_ROOT" and enc.max_roots == 1 and enc.stability == "CertifiedStable" and enc.python_rust_agree
+    assert enc.n_cyclic_blocks == 1 and enc.nominal[0]["tear"] == ["j_cell_A_m2"] and len(enc.nominal[0]["roots"]) == 1
+    # acyclic templates have nothing to enclose: no Level 3b, no receipt
+    for dom in ("BIOREACTOR_TRANSPORT", "PHOTOREACTOR_OPTICS", "MICROFLUIDIC_SENSOR", "CONTINUOUS_FLOW_REACTOR"):
+        g = run_hybrid_consistency_gates(domain_template(dom), None, 8.0, 0.2)
+        assert g.enclosure is None and all(lv.name != "root enclosure" for lv in g.levels), dom
+    # end to end: the receipt is sealed into run_results.json / the manifest and `biofax audit` re-verifies it offline
+    h = Harness(tmp_path, [MIXED_ACID_NETWORK])
+    pid = _hybrid_project(h, "ELECTROCHEMICAL_CELL")
+    proj = _run_certified(h, pid)
+    assert proj["status"] == "CERTIFIED_FEASIBLE", proj["results"].get("hybrid", {}).get("reason")
+    hy = proj["results"]["hybrid"]
+    assert hy["root_enclosure"]["status"] == "UNIQUE_ROOT" and hy["root_enclosure_seal"] == hy["root_enclosure"]["seal_hex"]
+    manifest = json.loads((h.pdir(pid) / "run_manifest.json").read_text())
+    assert manifest["receipt_seals"]["hybrid_root_enclosure (0x49)"] == hy["root_enclosure_seal"]
+    audit = h.client.get(f"/api/v1/projects/{pid}/audit").json()
+    assert audit["ok"] and audit["hybrid_ok"] is True
+    # tampering with the receipt is caught by the offline audit
+    rp = h.pdir(pid) / "run_results.json"
+    res = json.loads(rp.read_text(encoding="utf-8"))
+    res["hybrid"]["root_enclosure"]["max_roots"] = 7
+    rp.write_text(json.dumps(res), encoding="utf-8")
+    assert audit_workspace(h.pdir(pid))["ok"] is False

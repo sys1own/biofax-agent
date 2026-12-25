@@ -31,6 +31,7 @@ from biofax_agent.schemas.hybrid import (
     HybridCouplingContract,
     HybridInfeasibilityCertificate,
     HybridParityReceipt,
+    HybridRootEnclosureReceipt,
     HybridSystemIR,
     InfeasibilityOrigin,
 )
@@ -44,7 +45,9 @@ from biofax_agent.sim.hybrid_runtime import (
     run_hybrid_32pt_parity,
     sample_hardware_box,
     solve_hybrid_point_python,
+    typical_scales_from,
 )
+from biofax_agent.sim.interval_enclosure import run_root_enclosure
 
 FLUX_TOL = 1e-6  # relative width of the certified metabolic flux interval handed to the prover
 
@@ -75,6 +78,7 @@ class HybridGateOutcome:
     pareto: dict[str, Any] = field(default_factory=dict)
     reason: str = ""
     reason_code: str = ""  # typed fail-closed reason: NO_OBJECTIVE | INCONCLUSIVE_MULTISTABLE | ... ("" = none)
+    enclosure: HybridRootEnclosureReceipt | None = None  # Level 3b receipt (sealed 0x49); None for an acyclic system
     chassis_guard: dict[str, Any] | None = None  # G15: what was marked NOT_APPLICABLE for a chassis without a growth model
 
 
@@ -363,6 +367,7 @@ def run_hybrid_consistency_gates(
         out.levels.append(GateLevel(2, "topology", False, f"nominal operating point did not converge ({nominal.failure})"))
         out.reason = f"INCONCLUSIVE_UNVERIFIED: nominal operating point failed closed ({nominal.failure})"
         return out
+    typical = typical_scales_from(ir, nominal.values)  # G7: declared typical magnitudes of the tear unknowns (scale-aware FD step + start)
     out.nominal_constraints = evaluate_constraints(ir, nominal.values)
     out.levels.append(GateLevel(
         2, "topology", True,
@@ -371,7 +376,7 @@ def run_hybrid_consistency_gates(
         + f"; nominal point converged (max residual {nominal.max_residual:.1e})",
     ))
     try:
-        parity = run_hybrid_32pt_parity(ir, ports)
+        parity = run_hybrid_32pt_parity(ir, ports, typical_scales=typical)
     except Exception as exc:  # noqa: BLE001 - NativeRuntimeUnavailable and any runtime failure end closed
         out.levels.append(GateLevel(3, "differential parity", False, f"runtime unavailable: {exc}"))
         out.reason = f"INCONCLUSIVE_UNVERIFIED: Rust differential parity could not run ({exc})"
@@ -385,10 +390,36 @@ def run_hybrid_consistency_gates(
         out.reason = "INCONCLUSIVE_UNVERIFIED: Rust and Python disagree on the coupled solve"
         return out
 
+    # Level 3b (G5 / G12): the Newton solve found *a* root; certify how many the declared state box holds and whether each is stable
+    if ir.n_cyclic_sccs > 0:
+        try:
+            enclosure = run_root_enclosure(ir, ports, typical)
+        except Exception as exc:  # noqa: BLE001 - NativeRuntimeUnavailable and any runtime failure end closed
+            out.levels.append(GateLevel(3, "root enclosure", False, f"interval enclosure could not run: {exc}"))
+            out.reason_code = "ENCLOSURE_UNAVAILABLE"
+            out.reason = f"INCONCLUSIVE_UNVERIFIED: interval root enclosure could not run ({exc})"
+            return out
+        out.enclosure = enclosure
+        if enclosure is not None:
+            unique = enclosure.status == "UNIQUE_ROOT"
+            out.levels.append(GateLevel(
+                3, "root enclosure", unique,
+                f"{enclosure.status}: {enclosure.detail}; {enclosure.n_points} point(s), {enclosure.n_cyclic_blocks} cyclic block(s), "
+                f"stability {enclosure.stability}, Krawczyk budget {enclosure.max_boxes} boxes, Rust==Python {enclosure.python_rust_agree}",
+            ))
+            if not unique:
+                if enclosure.status == "MISMATCH":
+                    out.reason_code = "ENCLOSURE_PARITY"
+                    out.reason = "INCONCLUSIVE_UNVERIFIED: the Python mirror and the Rust runtime disagree on the root enclosure"
+                else:
+                    out.reason_code = "INCONCLUSIVE_MULTISTABLE"
+                    out.reason = f"INCONCLUSIVE_MULTISTABLE: {enclosure.detail}; a coupled loop that is not certified to have exactly one root is never passed"
+                return out
+
     # Level 4: feasibility sweep at the certified operating point
     feasible: list[tuple[dict[str, float], PointResult, list[dict[str, Any]]]] = []
     for hw in sample_hardware_box(ir, n_sweep, 42):
-        r = solve_hybrid_point_python(ir, build_inputs(ir, ports, hw))
+        r = solve_hybrid_point_python(ir, build_inputs(ir, ports, hw), typical_scales=typical)
         if r.status != "OK":
             continue
         cons = evaluate_constraints(ir, r.values)
@@ -418,7 +449,7 @@ def run_hybrid_consistency_gates(
         return out
     if witness is not None:
         hw = {h.name: witness[h.name] for h in ir.hardware_vars if h.name in witness}
-        r = solve_hybrid_point_python(ir, build_inputs(ir, ports, hw))
+        r = solve_hybrid_point_python(ir, build_inputs(ir, ports, hw), typical_scales=typical)
         cons = evaluate_constraints(ir, r.values) if r.status == "OK" else []
         if r.status == "OK" and all(c["satisfied"] for c in cons):
             out.design_hardware, out.design_values, out.design_constraints = hw, r.values, cons

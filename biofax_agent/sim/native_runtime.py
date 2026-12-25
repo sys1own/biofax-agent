@@ -162,3 +162,31 @@ def solve_hybrid_batch_native(request: dict[str, Any], timeout_s: float = 120.0)
         return dict(data)
     except (ValueError, KeyError, UnicodeDecodeError) as exc:
         raise NativeRuntimeUnavailable(f"Rust runtime returned malformed hybrid output: {exc}") from exc
+
+
+def solve_hybrid_enclosure_native(request: dict[str, Any], timeout_s: float = 120.0) -> dict[str, Any]:
+    """Interval Krawczyk root enclosure + interval Hurwitz stability of one cyclic hybrid block (`hybrid_enclosure` protocol).
+
+    Fails closed (raises `NativeRuntimeUnavailable`) on any runtime problem, exactly like `solve_hybrid_batch_native`."""
+    binary = locate_runtime_binary()
+    try:
+        proc = subprocess.run(
+            [str(binary)],
+            input=json.dumps({"hybrid_enclosure": request}, allow_nan=False).encode("utf-8"),
+            capture_output=True,
+            timeout=timeout_s,
+            env=scrubbed_env(),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise NativeRuntimeUnavailable(f"Rust runtime invocation failed: {exc}") from exc
+    if proc.returncode != 0:
+        tail = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["no stderr"]
+        raise NativeRuntimeUnavailable(f"Rust runtime exited {proc.returncode}: {tail[0]}")
+    try:
+        data = json.loads(proc.stdout.decode("utf-8"))
+        if len(data["results"]) != len(request["points"]):
+            raise ValueError("result count mismatch")
+        return dict(data)
+    except (ValueError, KeyError, UnicodeDecodeError) as exc:
+        raise NativeRuntimeUnavailable(f"Rust runtime returned malformed enclosure output: {exc}") from exc

@@ -697,10 +697,21 @@ def runtime_blocks(ir: HybridSystemIR) -> list[dict[str, Any]]:
     return out
 
 
-def runtime_equations(ir: HybridSystemIR) -> list[dict[str, Any]]:
-    """Every equation (bridges first) in the JSON shape consumed by both runtimes."""
+def runtime_equations(ir: HybridSystemIR, typical_scales: dict[str, float] | None = None) -> list[dict[str, Any]]:
+    """Every equation (bridges first) in the JSON shape consumed by both runtimes.
+
+    `typical_scales` (target -> declared typical magnitude) is emitted as `typical_scale` only for the targets that have one: it sets
+    the scale-aware finite-difference step *and the initial guess* of the SCC Newton solve in both runtimes (G7); absent means the legacy 1."""
     eqs = [bridge_equation(b) for b in ir.port_bridges] + list(ir.equations)
-    return [{"target": e.target_var, "form": e.form, "expr": e.expr_ast, "guess": 1.0} for e in eqs]
+    out: list[dict[str, Any]] = []
+    for e in eqs:
+        rec: dict[str, Any] = {"target": e.target_var, "form": e.form, "expr": e.expr_ast, "guess": 1.0}
+        ts = (typical_scales or {}).get(e.target_var)
+        if ts is not None and math.isfinite(ts) and ts > 0.0:
+            rec["typical_scale"] = float(ts)
+            rec["guess"] = float(ts)  # unit-invariant start: the nominal magnitude in *this* unit system, not a literal 1.0
+        out.append(rec)
+    return out
 
 
 # ------------------------------------------------------------------------------------------ domain templates

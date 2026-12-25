@@ -15,6 +15,7 @@ from biofax_agent.schemas.hybrid import (
     HybridCouplingContract,
     HybridInfeasibilityCertificate,
     HybridParityReceipt,
+    HybridRootEnclosureReceipt,
     HybridSystemIR,
 )
 from biofax_agent.service.archive_integrity import archive_dir, archive_has_content, verify_archive_dir
@@ -82,7 +83,7 @@ def _load_ledger(pdir: Path) -> tuple[list[dict[str, Any]], tuple[Any, str] | No
 
 
 def audit_hybrid(pdir: Path, man_raw: dict[str, Any]) -> list[str]:
-    """Hybrid-only seal checks (0x40 contract, 0x41 IR, 0x42 parity, 0x44 certificate, 0x43 dossier receipt). Empty list = all good."""
+    """Hybrid-only seal checks (0x40 contract, 0x41 IR, 0x42 parity, 0x49 root enclosure, 0x44 certificate, 0x43 dossier receipt). Empty list = all good."""
     bad: list[str] = []
     try:
         contract = HybridCouplingContract.model_validate(json.loads((pdir / "model" / "hybrid_contract.json").read_text(encoding="utf-8")))
@@ -110,6 +111,12 @@ def audit_hybrid(pdir: Path, man_raw: dict[str, Any]) -> list[str]:
             par = HybridParityReceipt.model_validate(hy.get("parity") or {})
             if not (par.compute_seal() == par.seal_hex == man_raw["hybrid_parity_seal"] == hy.get("parity_seal")):
                 bad.append("hybrid parity receipt (0x42) does not match run_manifest.json")
+        if hy.get("root_enclosure_seal"):
+            enc = HybridRootEnclosureReceipt.model_validate(hy.get("root_enclosure") or {})
+            if not (enc.compute_seal() == enc.seal_hex == hy["root_enclosure_seal"]):
+                bad.append("hybrid root-enclosure receipt (0x49) does not match its recomputed seal")
+            if (man_raw.get("receipt_seals") or {}).get("hybrid_root_enclosure (0x49)") not in (None, enc.seal_hex):
+                bad.append("hybrid root-enclosure receipt (0x49) does not match run_manifest.json")
         if hy.get("certificate_seal"):
             cert = HybridInfeasibilityCertificate.model_validate(hy.get("certificate") or {})
             if cert.seal() != hy["certificate_seal"]:

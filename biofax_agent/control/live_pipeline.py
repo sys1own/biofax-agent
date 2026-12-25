@@ -1257,6 +1257,10 @@ class LiveVerificationPipeline:
             payload["parity"] = gate.parity.model_dump(mode="json")
             payload["parity_seal"] = gate.parity.seal_hex
             payload["receipts"]["hybrid_parity (0x42)"] = gate.parity.seal_hex
+        if gate.enclosure is not None:
+            payload["root_enclosure"] = gate.enclosure.model_dump(mode="json")
+            payload["root_enclosure_seal"] = gate.enclosure.seal_hex
+            payload["receipts"]["hybrid_root_enclosure (0x49)"] = gate.enclosure.seal_hex
         if gate.nominal is not None:
             payload["nominal"] = {
                 "values": {k: float(f"{v:.9g}") for k, v in gate.nominal.values.items()},

@@ -135,12 +135,22 @@ class _Lu:
         return anorm * inorm
 
 
-def _fd_jacobian(f: Any, x: list[float], fx: list[float]) -> list[float]:
+RUIZ_SWEEPS = 5  # deterministic Ruiz equilibration sweeps (mirrored exactly by `scc_solver::ruiz_equilibrate`)
+FD_STEP = 6.055454452393343e-6  # eps^(1/3): central-difference step relative to max(|x_j|, typical_scale_j)
+
+
+def _typical(typical: list[float] | None, j: int) -> float:
+    t = typical[j] if typical is not None and j < len(typical) else 1.0
+    return t if math.isfinite(t) and t > 0.0 else 1.0
+
+
+def _fd_jacobian(f: Any, x: list[float], fx: list[float], typical: list[float] | None = None) -> list[float]:
+    """Central-difference Jacobian with h_j = eps^(1/3) * max(|x_j|, typical_scale_j); the default typical scale 1 is the legacy stencil."""
     n, m = len(x), len(fx)
     jac = [0.0] * (m * n)
     xp = list(x)
     for j in range(n):
-        h = 6.055454452393343e-6 * max(abs(x[j]), 1.0)
+        h = FD_STEP * max(abs(x[j]), _typical(typical, j))
         xp[j] = x[j] + h
         fp = f(xp)
         xp[j] = x[j] - h
@@ -151,48 +161,109 @@ def _fd_jacobian(f: Any, x: list[float], fx: list[float]) -> list[float]:
     return jac
 
 
-def _deuflhard_newton(f: Any, x0: list[float], p: NewtonParams) -> SolveReport:
+def ruiz_equilibrate(jac: list[float], m: int, n: int) -> tuple[list[float], list[float], list[float]]:
+    """Diagonal Ruiz equilibration: returns (dr, dc, Js) with Js = diag(1/dr) J diag(1/dc), rows and columns of unit infinity norm.
+
+    Simultaneous row/column infinity-norm scaling by their square roots, `RUIZ_SWEEPS` times (G7). Deterministic and operation-for-
+    operation identical to the Rust implementation. A zero row/column keeps scale 1 (the LU then reports the singular Jacobian).
+    """
+    dr, dc = [1.0] * m, [1.0] * n
+    js = list(jac)
+    for _ in range(RUIZ_SWEEPS):
+        rs, cs = [1.0] * m, [1.0] * n
+        for i in range(m):
+            mx = 0.0
+            for j in range(n):
+                mx = max(mx, abs(js[i * n + j]))
+            if mx > 0.0:
+                rs[i] = math.sqrt(mx)
+        for j in range(n):
+            mx = 0.0
+            for i in range(m):
+                mx = max(mx, abs(js[i * n + j]))
+            if mx > 0.0:
+                cs[j] = math.sqrt(mx)
+        for i in range(m):
+            for j in range(n):
+                js[i * n + j] = js[i * n + j] / (rs[i] * cs[j])
+        for i in range(m):
+            dr[i] *= rs[i]
+        for j in range(n):
+            dc[j] *= cs[j]
+    return dr, dc, js
+
+
+def _scaled_residual_max(fx: list[float], dr: list[float]) -> float:
+    """max_i |f_i| / dr_i, +inf if any entry is NaN."""
+    m = 0.0
+    for v, d in zip(fx, dr):
+        if v != v:
+            return math.inf
+        m = max(m, abs(v) / d)
+    return m
+
+
+def _scaled_residual_ok(fx: list[float], dr: list[float], tol: float) -> bool:
+    """Equilibrated convergence test: max_i |f_i| / dr_i <= tol (dr_i is the natural magnitude of equation i, so this is unit-free)."""
+    return _scaled_residual_max(fx, dr) <= tol
+
+
+def _deuflhard_newton(f: Any, x0: list[float], p: NewtonParams, typical: list[float] | None = None) -> SolveReport:
+    """Deuflhard damped Newton on the Ruiz-equilibrated system (G7): the Jacobian is scaled to Js = Dr^-1 J Dc^-1 *before* the
+    conditioning check and the LU, the step is y = Js^-1 (-Dr^-1 f), dx = Dc^-1 y, and the monotonicity test uses the scaled norms."""
     n = len(x0)
     x = list(x0)
     fx = f(x)
     lam = 1.0
+    last_dr: list[float] | None = None
     for k in range(p.max_newton_iters):
         r = _norm_inf(fx)
         if not math.isfinite(r):
             raise SolveFailure("NON_FINITE")
-        if r <= p.residual_tol:
+        if r == 0.0:
             return SolveReport(x, r, newton_iters=k)
-        jac = _fd_jacobian(f, x, fx)
+        jac = _fd_jacobian(f, x, fx, typical)
         if any(not math.isfinite(v) for v in jac):
             raise SolveFailure("NON_FINITE")
-        lu = _Lu.factor(jac, n)
+        dr, dc, js = ruiz_equilibrate(jac, n, n)
+        last_dr = dr
+        lu = _Lu.factor(js, n)
         if lu is None:
             raise SolveFailure("SINGULAR_JACOBIAN")
-        cond = lu.cond1(jac)
+        cond = lu.cond1(js)
         if not math.isfinite(cond) or cond > p.cond_max:
             raise SolveFailure("ILL_CONDITIONED")
-        dx = lu.solve([-v for v in fx])
-        dxn = _norm2(dx)
-        if not math.isfinite(dxn):
+        if _scaled_residual_ok(fx, dr, p.residual_tol):
+            # One polishing Newton step (G7), mirrored op for op in scc_solver.rs; kept only if it does not increase the residual.
+            yp = lu.solve([-v / d for v, d in zip(fx, dr)])
+            xp = [a + yy / c for a, yy, c in zip(x, yp, dc)]
+            fp = f(xp)
+            if all(math.isfinite(v) for v in fp) and _scaled_residual_max(fp, dr) <= _scaled_residual_max(fx, dr):
+                return SolveReport(xp, _norm_inf(fp), newton_iters=k + 1)
+            return SolveReport(x, r, newton_iters=k)
+        y = lu.solve([-v / d for v, d in zip(fx, dr)])
+        yn = _norm2(y)
+        if not math.isfinite(yn):
             raise SolveFailure("NON_FINITE")
-        if dxn == 0.0:
+        if yn == 0.0:
             raise SolveFailure("LINE_SEARCH_FAILED")
+        dx = [yy / c for yy, c in zip(y, dc)]
         lam = min(lam * 4.0, 1.0)
         while True:
             xt = [a + lam * d for a, d in zip(x, dx)]
             ft = f(xt)
             rt = _norm_inf(ft)
             if math.isfinite(rt):
-                dbar = lu.solve([-v for v in ft])
-                theta = _norm2(dbar) / dxn
-                if theta < 1.0 - lam / 4.0 or rt <= p.residual_tol:
+                dbar = lu.solve([-v / d for v, d in zip(ft, dr)])
+                theta = _norm2(dbar) / yn
+                if theta < 1.0 - lam / 4.0 or _scaled_residual_ok(ft, dr, p.residual_tol):
                     x, fx = xt, ft
                     break
             lam *= 0.5
             if lam < p.lambda_min:
                 raise SolveFailure("LINE_SEARCH_FAILED")
     r = _norm_inf(fx)
-    if r <= p.residual_tol:
+    if last_dr is not None and _scaled_residual_ok(fx, last_dr, p.residual_tol):
         return SolveReport(x, r, newton_iters=p.max_newton_iters)
     raise SolveFailure("MAX_ITERS")
 
@@ -249,11 +320,11 @@ def _anderson(f: Any, x0: list[float], p: NewtonParams) -> SolveReport:
     raise SolveFailure("MAX_ITERS")
 
 
-def solve_scc(f: Any, x0: list[float], p: NewtonParams | None = None) -> SolveReport:
+def solve_scc(f: Any, x0: list[float], p: NewtonParams | None = None, typical: list[float] | None = None) -> SolveReport:
     """Newton first; any failure falls back to Anderson; if both fail the Newton failure is reported."""
     p = p or NewtonParams()
     try:
-        return _deuflhard_newton(f, x0, p)
+        return _deuflhard_newton(f, x0, p, typical)
     except SolveFailure as newton_failure:
         try:
             return _anderson(f, x0, p)
@@ -281,9 +352,13 @@ def _eq_residual(eq: dict[str, Any], env: dict[str, float]) -> float:
     return v if eq["form"] == "RESIDUAL" else env.get(eq["target"], math.nan) - v
 
 
-def solve_hybrid_point_python(ir: HybridSystemIR, inputs: dict[str, float], residual_tol: float = RESIDUAL_TOL) -> PointResult:
-    """Reference solve of one operating point (never raises for numerical failure: returns status FAILED with a code)."""
-    eqs = {e["target"]: e for e in runtime_equations(ir)}
+def solve_hybrid_point_python(
+    ir: HybridSystemIR, inputs: dict[str, float], residual_tol: float = RESIDUAL_TOL, typical_scales: dict[str, float] | None = None
+) -> PointResult:
+    """Reference solve of one operating point (never raises for numerical failure: returns status FAILED with a code).
+
+    `typical_scales` (tear variable -> declared typical magnitude) sets the scale-aware finite-difference step (G7)."""
+    eqs = {e["target"]: e for e in runtime_equations(ir, typical_scales)}
     env = dict(inputs)
     max_res, newton, anderson, used = 0.0, 0, 0, False
     try:
@@ -310,7 +385,8 @@ def solve_hybrid_point_python(ir: HybridSystemIR, inputs: dict[str, float], resi
                         return [math.nan] * len(tear)
                 return [_eq_residual(eqs[n], e) for n in tear]
 
-            rep = solve_scc(f, guess, NewtonParams(residual_tol=residual_tol))
+            typical = [float(eqs[n].get("typical_scale") or 1.0) for n in tear]
+            rep = solve_scc(f, guess, NewtonParams(residual_tol=residual_tol), typical)
             for k, n in enumerate(tear):
                 env[n] = rep.x[k]
             for n in order:
@@ -328,15 +404,27 @@ def solve_hybrid_point_python(ir: HybridSystemIR, inputs: dict[str, float], resi
     return PointResult("OK", env, None, max_res, newton, anderson, used)
 
 
-def native_request(ir: HybridSystemIR, points: list[dict[str, float]], residual_tol: float = RESIDUAL_TOL) -> dict[str, Any]:
+def native_request(
+    ir: HybridSystemIR, points: list[dict[str, float]], residual_tol: float = RESIDUAL_TOL, typical_scales: dict[str, float] | None = None
+) -> dict[str, Any]:
     return {
-        "equations": runtime_equations(ir), "blocks": runtime_blocks(ir), "points": [{"inputs": p} for p in points],
+        "equations": runtime_equations(ir, typical_scales), "blocks": runtime_blocks(ir), "points": [{"inputs": p} for p in points],
         "residual_tol": residual_tol,
     }
 
 
-def solve_hybrid_batch_rust(ir: HybridSystemIR, points: list[dict[str, float]]) -> list[PointResult]:
-    out = solve_hybrid_batch_native(native_request(ir, points))
+def typical_scales_from(ir: HybridSystemIR, values: dict[str, float]) -> dict[str, float]:
+    """Declared typical magnitudes of the tear variables = |value| at the nominal (hardware / prior default) operating point."""
+    out: dict[str, float] = {}
+    for t in ir.tear_variables:
+        v = values.get(t)
+        if v is not None and math.isfinite(v) and v != 0.0:
+            out[t] = abs(float(v))
+    return out
+
+
+def solve_hybrid_batch_rust(ir: HybridSystemIR, points: list[dict[str, float]], typical_scales: dict[str, float] | None = None) -> list[PointResult]:
+    out = solve_hybrid_batch_native(native_request(ir, points, RESIDUAL_TOL, typical_scales))
     res: list[PointResult] = []
     for r in out["results"]:
         mr = r.get("max_residual")
@@ -416,7 +504,9 @@ def _compare(a: PointResult, b: PointResult) -> tuple[bool, float, float]:
     return True, max_rel, max_abs
 
 
-def run_hybrid_32pt_parity(ir: HybridSystemIR, ports: dict[str, float], seed: int = 42) -> HybridParityReceipt:
+def run_hybrid_32pt_parity(
+    ir: HybridSystemIR, ports: dict[str, float], seed: int = 42, typical_scales: dict[str, float] | None = None
+) -> HybridParityReceipt:
     """32 deterministic hardware points solved by the Python oracle AND the compiled Rust runtime; sealed under 0x42."""
     st = native_status()
     if not st["available"]:
@@ -425,8 +515,8 @@ def run_hybrid_32pt_parity(ir: HybridSystemIR, ports: dict[str, float], seed: in
         raise NativeRuntimeUnavailable(str(st.get("detail", "Rust runtime unavailable")))
     hws = sample_hardware_box(ir, N_PARITY_POINTS, seed)
     inputs = [build_inputs(ir, ports, hw) for hw in hws]
-    rust = solve_hybrid_batch_rust(ir, inputs)
-    py = [solve_hybrid_point_python(ir, i) for i in inputs]
+    rust = solve_hybrid_batch_rust(ir, inputs, typical_scales)
+    py = [solve_hybrid_point_python(ir, i, RESIDUAL_TOL, typical_scales) for i in inputs]
     status_match, max_rel, max_abs = True, 0.0, 0.0
     for a, b in zip(py, rust):
         ok, rel, ab = _compare(a, b)

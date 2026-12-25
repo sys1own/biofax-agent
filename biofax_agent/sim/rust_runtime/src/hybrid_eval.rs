@@ -7,7 +7,7 @@
 //! blocks (a strongly connected component found by the Python control plane) are closed by `scc_solver::solve` on the
 //! residual `r_k(x) = x_k - eval(eq_k, x)` (or `eval(eq_k, x)` for RESIDUAL equations). Every failure is typed.
 
-use crate::scc_solver::{solve, NewtonParams};
+use crate::scc_solver::{solve_scaled, NewtonParams};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -20,6 +20,9 @@ pub struct EqIn {
     pub expr: Value,
     #[serde(default)]
     pub guess: Option<f64>,
+    /// Declared typical magnitude of the target (scale-aware finite-difference step of the SCC Newton solve; absent = 1).
+    #[serde(default)]
+    pub typical_scale: Option<f64>,
 }
 
 fn explicit() -> String {
@@ -570,6 +573,7 @@ pub fn solve_hybrid_point(
             }
         }
         let params = NewtonParams { residual_tol, ..NewtonParams::default() };
+        let typical: Vec<f64> = tear.iter().map(|n| eqs[n].typical_scale.unwrap_or(1.0)).collect();
         let mut f = |x: &[f64]| -> Vec<f64> {
             let mut e = env.clone();
             for (k, n) in tear.iter().enumerate() {
@@ -586,7 +590,7 @@ pub fn solve_hybrid_point(
             }
             tear.iter().map(|n| eq_residual(&eqs[n], &e)).collect()
         };
-        let rep = solve(&mut f, &guess, &params).map_err(|fl| fl.code().to_string())?;
+        let rep = solve_scaled(&mut f, &guess, &params, &typical).map_err(|fl| fl.code().to_string())?;
         for (k, n) in tear.iter().enumerate() {
             env.insert(n.clone(), rep.x[k]);
         }
@@ -668,9 +672,9 @@ mod tests {
     fn cyclic_block_is_closed_by_newton() {
         // y = cos(x*0) style loop: x = 0.5 * y + 1, y = 0.25 * x  => x = 1/(1-0.125)
         let eqs = vec![
-            EqIn { target: "x".into(), form: "EXPLICIT".into(), guess: Some(0.0),
+            EqIn { target: "x".into(), form: "EXPLICIT".into(), guess: Some(0.0), typical_scale: None,
                    expr: json!({"op":"add","args":[{"op":"mul","args":[{"op":"const","value":0.5},{"op":"var","name":"y"}]},{"op":"const","value":1.0}]}) },
-            EqIn { target: "y".into(), form: "EXPLICIT".into(), guess: Some(0.0),
+            EqIn { target: "y".into(), form: "EXPLICIT".into(), guess: Some(0.0), typical_scale: None,
                    expr: json!({"op":"mul","args":[{"op":"const","value":0.25},{"op":"var","name":"x"}]}) },
         ];
         let req = HybridBatchIn {
@@ -687,7 +691,7 @@ mod tests {
 
     #[test]
     fn unsolvable_cycle_fails_closed() {
-        let eqs = vec![EqIn { target: "x".into(), form: "RESIDUAL".into(), guess: Some(0.5),
+        let eqs = vec![EqIn { target: "x".into(), form: "RESIDUAL".into(), guess: Some(0.5), typical_scale: None,
                               expr: json!({"op":"add","args":[{"op":"mul","args":[{"op":"var","name":"x"},{"op":"var","name":"x"}]},{"op":"const","value":1.0}]}) }];
         let req = HybridBatchIn {
             equations: eqs,
@@ -701,7 +705,7 @@ mod tests {
 
     #[test]
     fn duplicate_targets_are_rejected() {
-        let e = EqIn { target: "x".into(), form: "EXPLICIT".into(), guess: None, expr: json!({"op":"const","value":1.0}) };
+        let e = EqIn { target: "x".into(), form: "EXPLICIT".into(), guess: None, typical_scale: None, expr: json!({"op":"const","value":1.0}) };
         let req = HybridBatchIn { equations: vec![e.clone(), e], blocks: vec![], points: vec![], residual_tol: None };
         assert!(solve_hybrid_batch(&req).is_err());
     }

@@ -50,13 +50,14 @@ class SealTag(IntEnum):
     SIM_BUILD_JOB = 0x33
     SIM_EXPORT_BUNDLE = 0x34
 
-    # Optional hybrid coupled-modeling tags (0x40-0x45; disjoint from every tag above)
+    # Optional hybrid coupled-modeling tags (0x40-0x45, 0x49; disjoint from every tag above)
     HYBRID_CONTRACT = 0x40
     HYBRID_SYSTEM_IR = 0x41
     HYBRID_PARITY_RECEIPT = 0x42
     HYBRID_DOSSIER = 0x43
     HYBRID_CERT_INTERFACE = 0x44
     HYBRID_SIM_RESULT = 0x45
+    HYBRID_ROOT_ENCLOSURE = 0x49  # interval Krawczyk root-enclosure receipt of the cyclic SCCs (G5/G12)
 
 
 def _normalize_jcs(obj: Any) -> Any:

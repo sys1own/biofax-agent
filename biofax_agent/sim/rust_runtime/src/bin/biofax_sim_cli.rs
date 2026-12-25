@@ -3,10 +3,12 @@
 //!
 //! Modes (all JSON in / JSON out; the default LP batch protocol is unchanged):
 //! * *(no flag)*       LP batch (`BatchRequest`), or `{"hybrid_batch": ...}` for the hybrid block solver
+//! * `{"hybrid_enclosure": ...}`  interval Krawczyk root enclosure + interval Hurwitz stability of a cyclic hybrid block (G5/G12)
 //! * `--math-batch`    `{"requests": [{"ast": ..., "env": {...}}, ...]}` -> total-function math results (typed errors, never NaN/Inf)
 //! * `--version`       prints the runtime version without reading stdin
 
 use biofax_sim_runtime::batch::{solve_batch, BatchRequest};
+use biofax_sim_runtime::fixed_point_krawczyk::enclosure_batch;
 use biofax_sim_runtime::hybrid_eval::{math_batch, solve_hybrid_batch, HybridBatchIn};
 use std::io::{Read, Write};
 
@@ -36,6 +38,18 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("biofax_sim_cli: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    if let Some(h) = value.get("hybrid_enclosure") {
+        match enclosure_batch(h) {
+            Ok(resp) => {
+                std::io::stdout().write_all(resp.to_string().as_bytes()).expect("stdout write");
+            }
+            Err(e) => {
+                eprintln!("biofax_sim_cli: invalid hybrid_enclosure request: {e}");
                 std::process::exit(2);
             }
         }

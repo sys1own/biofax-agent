@@ -3,6 +3,11 @@
 //! Ported (pure `std` `f64`, no new dependencies) from the reference `artifax_sim_runtime::scc_solver`. Both solvers
 //! are deterministic (central-difference Jacobians with a fixed relative step, fixed iteration order) and *fail
 //! closed*: any solve that does not reach `residual_tol` returns a typed `SolveFailure`, never a best guess.
+//!
+//! Newton runs on the **Ruiz-equilibrated** Jacobian `Js = diag(1/dr) J diag(1/dc)` (five deterministic sweeps): the conditioning
+//! check, the LU, the damped step and Deuflhard's monotonicity test all use the scaled system, so the same physical loop expressed
+//! in different units gives the same verdict and the same solution (audit G7). Finite-difference steps are
+//! `h_j = eps^(1/3) * max(|x_j|, typical_scale_j)`. `hybrid_runtime.py` mirrors this operation for operation.
 
 #[derive(Clone, Copy, Debug)]
 pub struct NewtonParams {
@@ -165,14 +170,27 @@ impl Lu {
     }
 }
 
-/// Central-difference Jacobian with step h_j = eps^(1/3) * max(|x_j|, 1) (deterministic, O(h^2) accurate).
-pub fn fd_jacobian<F: FnMut(&[f64]) -> Vec<f64>>(f: &mut F, x: &[f64], fx: &[f64]) -> Vec<f64> {
+/// Relative central-difference step (eps^(1/3)).
+pub const FD_STEP: f64 = 6.055454452393343e-6;
+/// Number of Ruiz equilibration sweeps (fixed: the scaling is part of the deterministic specification).
+pub const RUIZ_SWEEPS: usize = 5;
+
+fn typical_at(typical: &[f64], j: usize) -> f64 {
+    match typical.get(j) {
+        Some(t) if t.is_finite() && *t > 0.0 => *t,
+        _ => 1.0,
+    }
+}
+
+/// Central-difference Jacobian with step h_j = eps^(1/3) * max(|x_j|, typical_scale_j) (deterministic, O(h^2) accurate).
+/// A missing / invalid typical scale is 1, the legacy stencil.
+pub fn fd_jacobian_scaled<F: FnMut(&[f64]) -> Vec<f64>>(f: &mut F, x: &[f64], fx: &[f64], typical: &[f64]) -> Vec<f64> {
     let n = x.len();
     let m = fx.len();
     let mut jac = vec![0.0; m * n];
     let mut xp = x.to_vec();
     for j in 0..n {
-        let h = 6.055454452393343e-6 * x[j].abs().max(1.0);
+        let h = FD_STEP * x[j].abs().max(typical_at(typical, j));
         xp[j] = x[j] + h;
         let fp = f(&xp);
         xp[j] = x[j] - h;
@@ -185,55 +203,142 @@ pub fn fd_jacobian<F: FnMut(&[f64]) -> Vec<f64>>(f: &mut F, x: &[f64], fx: &[f64
     jac
 }
 
-/// Deuflhard affine-invariant damped Newton (natural-monotonicity test on the simplified correction).
-pub fn deuflhard_newton<F: FnMut(&[f64]) -> Vec<f64>>(
+/// Legacy stencil (typical scale 1).
+pub fn fd_jacobian<F: FnMut(&[f64]) -> Vec<f64>>(f: &mut F, x: &[f64], fx: &[f64]) -> Vec<f64> {
+    fd_jacobian_scaled(f, x, fx, &[])
+}
+
+/// Diagonal Ruiz equilibration: `(dr, dc, Js)` with `Js = diag(1/dr) J diag(1/dc)`.
+///
+/// Each sweep divides every row and column by the square root of its current infinity norm; `RUIZ_SWEEPS` sweeps, fixed order.
+/// A zero row / column keeps scale 1 (the LU then reports the singular Jacobian).
+pub fn ruiz_equilibrate(jac: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut dr = vec![1.0f64; m];
+    let mut dc = vec![1.0f64; n];
+    let mut js = jac.to_vec();
+    for _ in 0..RUIZ_SWEEPS {
+        let mut rs = vec![1.0f64; m];
+        let mut cs = vec![1.0f64; n];
+        for i in 0..m {
+            let mut mx = 0.0f64;
+            for j in 0..n {
+                mx = mx.max(js[i * n + j].abs());
+            }
+            if mx > 0.0 {
+                rs[i] = mx.sqrt();
+            }
+        }
+        for j in 0..n {
+            let mut mx = 0.0f64;
+            for i in 0..m {
+                mx = mx.max(js[i * n + j].abs());
+            }
+            if mx > 0.0 {
+                cs[j] = mx.sqrt();
+            }
+        }
+        for i in 0..m {
+            for j in 0..n {
+                js[i * n + j] /= rs[i] * cs[j];
+            }
+        }
+        for i in 0..m {
+            dr[i] *= rs[i];
+        }
+        for j in 0..n {
+            dc[j] *= cs[j];
+        }
+    }
+    (dr, dc, js)
+}
+
+/// Equilibrated convergence test: `max_i |f_i| / dr_i <= tol` (`dr_i` is the natural magnitude of equation i: unit-free).
+/// This *replaces* the legacy absolute test `max |f_i| <= tol`, which converged a 1e-9-sized unknown at 1e-3 relative error and
+/// refused to converge a loop whose equations are measured in large units (the same physics, a different verdict).
+fn scaled_residual_ok(fx: &[f64], dr: &[f64], tol: f64) -> bool {
+    scaled_residual_max(fx, dr) <= tol
+}
+
+/// `max_i |f_i| / dr_i`, `+inf` if any entry is NaN (so a NaN residual is never "ok" and never "smaller").
+fn scaled_residual_max(fx: &[f64], dr: &[f64]) -> f64 {
+    let mut m = 0.0f64;
+    for (v, d) in fx.iter().zip(dr) {
+        if v.is_nan() {
+            return f64::INFINITY;
+        }
+        m = m.max(v.abs() / d);
+    }
+    m
+}
+
+/// Deuflhard affine-invariant damped Newton on the Ruiz-equilibrated system (natural-monotonicity test on the simplified correction).
+pub fn deuflhard_newton_scaled<F: FnMut(&[f64]) -> Vec<f64>>(
     f: &mut F,
     x0: &[f64],
     p: &NewtonParams,
+    typical: &[f64],
 ) -> Result<SolveReport, SolveFailure> {
     let n = x0.len();
     let mut x = x0.to_vec();
     let mut fx = f(&x);
     let mut lambda: f64 = 1.0;
+    let mut last_dr: Option<Vec<f64>> = None;
     for k in 0..p.max_newton_iters {
         let r = norm_inf(&fx);
         if !r.is_finite() {
             return Err(SolveFailure::NonFinite);
         }
-        if r <= p.residual_tol {
+        if r == 0.0 {
             return Ok(SolveReport { x, residual_inf: r, newton_iters: k, anderson_iters: 0, used_anderson: false });
         }
-        let jac = fd_jacobian(f, &x, &fx);
+        let jac = fd_jacobian_scaled(f, &x, &fx, typical);
         if jac.iter().any(|v| !v.is_finite()) {
             return Err(SolveFailure::NonFinite);
         }
-        let lu = match Lu::factor(jac.clone(), n) {
+        let (dr, dc, js) = ruiz_equilibrate(&jac, n, n);
+        last_dr = Some(dr.clone());
+        let lu = match Lu::factor(js.clone(), n) {
             Some(lu) => lu,
             None => return Err(SolveFailure::SingularJacobian),
         };
-        let cond = lu.cond1(&jac);
+        let cond = lu.cond1(&js);
         if !cond.is_finite() || cond > p.cond_max {
             return Err(SolveFailure::IllConditioned);
         }
-        let neg: Vec<f64> = fx.iter().map(|v| -v).collect();
-        let dx = lu.solve(&neg);
-        let dxn = norm2(&dx);
-        if !dxn.is_finite() {
+        if scaled_residual_ok(&fx, &dr, p.residual_tol) {
+            // One polishing Newton step (G7): the equilibrated residual bounds the *equation* error, not the unknown's relative error,
+            // so a unit system whose equations carry large scale factors would otherwise stop ~1e-8 short. Quadratic convergence makes
+            // the extra step reach the root to rounding; it is kept only if it does not increase the equilibrated residual.
+            let negp: Vec<f64> = fx.iter().zip(&dr).map(|(v, d)| -v / d).collect();
+            let yp = lu.solve(&negp);
+            let xp: Vec<f64> = x.iter().zip(yp.iter().zip(&dc)).map(|(a, (yy, c))| a + yy / c).collect();
+            let fp = f(&xp);
+            if fp.iter().all(|v| v.is_finite()) && scaled_residual_max(&fp, &dr) <= scaled_residual_max(&fx, &dr) {
+                let rp = norm_inf(&fp);
+                return Ok(SolveReport { x: xp, residual_inf: rp, newton_iters: k + 1, anderson_iters: 0, used_anderson: false });
+            }
+            return Ok(SolveReport { x, residual_inf: r, newton_iters: k, anderson_iters: 0, used_anderson: false });
+        }
+        let neg: Vec<f64> = fx.iter().zip(&dr).map(|(v, d)| -v / d).collect();
+        let y = lu.solve(&neg);
+        let yn = norm2(&y);
+        if !yn.is_finite() {
             return Err(SolveFailure::NonFinite);
         }
-        if dxn == 0.0 {
+        if yn == 0.0 {
             return Err(SolveFailure::LineSearchFailed);
         }
+        let dx: Vec<f64> = y.iter().zip(&dc).map(|(yy, c)| yy / c).collect();
         lambda = (lambda * 4.0).min(1.0);
         loop {
             let xt: Vec<f64> = x.iter().zip(&dx).map(|(a, d)| a + lambda * d).collect();
             let ft = f(&xt);
             let rt = norm_inf(&ft);
             if rt.is_finite() {
-                let negt: Vec<f64> = ft.iter().map(|v| -v).collect();
+                let negt: Vec<f64> = ft.iter().zip(&dr).map(|(v, d)| -v / d).collect();
                 let dbar = lu.solve(&negt);
-                let theta = norm2(&dbar) / dxn;
-                if theta < 1.0 - lambda / 4.0 || rt <= p.residual_tol {
+                let theta = norm2(&dbar) / yn;
+                if theta < 1.0 - lambda / 4.0 || scaled_residual_ok(&ft, &dr, p.residual_tol) {
                     x = xt;
                     fx = ft;
                     break;
@@ -246,11 +351,17 @@ pub fn deuflhard_newton<F: FnMut(&[f64]) -> Vec<f64>>(
         }
     }
     let r = norm_inf(&fx);
-    if r <= p.residual_tol {
+    let scaled = last_dr.as_ref().map(|dr| scaled_residual_ok(&fx, dr, p.residual_tol)).unwrap_or(false);
+    if scaled {
         Ok(SolveReport { x, residual_inf: r, newton_iters: p.max_newton_iters, anderson_iters: 0, used_anderson: false })
     } else {
         Err(SolveFailure::MaxIters)
     }
+}
+
+/// Legacy entry point: Newton with typical scale 1 (still equilibrated).
+pub fn deuflhard_newton<F: FnMut(&[f64]) -> Vec<f64>>(f: &mut F, x0: &[f64], p: &NewtonParams) -> Result<SolveReport, SolveFailure> {
+    deuflhard_newton_scaled(f, x0, p, &[])
 }
 
 /// Type-II Anderson acceleration (depth m, mixing beta) on the fixed-point map g(x) = x + R(x).
@@ -313,14 +424,19 @@ pub fn anderson<F: FnMut(&[f64]) -> Vec<f64>>(r: &mut F, x0: &[f64], p: &NewtonP
 }
 
 /// Newton first; on any failure fall back to Anderson. If both fail, the *Newton* failure is reported (it names the cause).
-pub fn solve<F: FnMut(&[f64]) -> Vec<f64>>(f: &mut F, x0: &[f64], p: &NewtonParams) -> Result<SolveReport, SolveFailure> {
-    match deuflhard_newton(f, x0, p) {
+pub fn solve_scaled<F: FnMut(&[f64]) -> Vec<f64>>(f: &mut F, x0: &[f64], p: &NewtonParams, typical: &[f64]) -> Result<SolveReport, SolveFailure> {
+    match deuflhard_newton_scaled(f, x0, p, typical) {
         Ok(r) => Ok(r),
         Err(newton_failure) => match anderson(f, x0, p) {
             Ok(r) => Ok(r),
             Err(_) => Err(newton_failure),
         },
     }
+}
+
+/// Newton first; on any failure fall back to Anderson (typical scale 1).
+pub fn solve<F: FnMut(&[f64]) -> Vec<f64>>(f: &mut F, x0: &[f64], p: &NewtonParams) -> Result<SolveReport, SolveFailure> {
+    solve_scaled(f, x0, p, &[])
 }
 
 #[cfg(test)]
@@ -356,5 +472,44 @@ mod tests {
     fn no_real_root_fails_closed() {
         let mut f = |v: &[f64]| vec![v[0] * v[0] + 1.0];
         assert!(solve(&mut f, &[0.5], &NewtonParams::default()).is_err());
+    }
+
+    #[test]
+    fn ruiz_makes_rows_and_columns_unit_norm_and_is_deterministic() {
+        let jac = vec![1.0, -2.5e12, -1e-9, 1.0];
+        let (dr, dc, js) = ruiz_equilibrate(&jac, 2, 2);
+        let (dr2, dc2, js2) = ruiz_equilibrate(&jac, 2, 2);
+        assert_eq!((&dr, &dc, &js), (&dr2, &dc2, &js2));
+        for i in 0..2 {
+            let row = js[i * 2].abs().max(js[i * 2 + 1].abs());
+            let col = js[i].abs().max(js[2 + i].abs());
+            assert!((row - 1.0).abs() < 1e-2 && (col - 1.0).abs() < 1e-2, "{js:?}");
+        }
+        // Js = diag(1/dr) J diag(1/dc)
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!((js[i * 2 + j] - jac[i * 2 + j] / (dr[i] * dc[j])).abs() <= 1e-12 * js[i * 2 + j].abs().max(1e-300) + 1e-15);
+            }
+        }
+        let lu = Lu::factor(js.clone(), 2).unwrap();
+        assert!(lu.cond1(&js) < 1e3, "equilibrated cond {}", lu.cond1(&js));
+    }
+
+    #[test]
+    fn newton_is_unit_invariant_on_a_badly_scaled_pair() {
+        // x in [1e-9], y in [1]: f1 = x - 1.5e-9 (1 - exp(-y)), f2 = y - 3 + 1e9 x ; the same loop rescaled by (sx, sy, r1, r2)
+        let solve_scaled_loop = |sx: f64, sy: f64, r1: f64, r2: f64| {
+            let mut f = move |v: &[f64]| {
+                let (x, y) = (v[0] / sx, v[1] / sy);
+                vec![r1 * (x - 1.5e-9 * (1.0 - (-y).exp())), r2 * (y - 3.0 + 1e9 * x)]
+            };
+            let rep = solve(&mut f, &[sx * 1e-9, sy], &NewtonParams::default()).expect("converges in every unit system");
+            (rep.x[0] / sx, rep.x[1] / sy)
+        };
+        let base = solve_scaled_loop(1.0, 1.0, 1.0, 1.0);
+        for (sx, sy, r1, r2) in [(1e4, 1.0, 1.0, 1.0), (1e9, 1e-3, 1e6, 1e-6), (1e-3, 1e3, 1e9, 1.0)] {
+            let o = solve_scaled_loop(sx, sy, r1, r2);
+            assert!((o.0 - base.0).abs() <= 1e-9 * base.0.abs() && (o.1 - base.1).abs() <= 1e-9 * base.1.abs(), "{o:?} vs {base:?}");
+        }
     }
 }
