@@ -3,6 +3,7 @@
 //! JSON request on stdin -> JSON response on stdout. LPs are solved by the vendored `biofax_sim_runtime` (Clarabel.rs).
 //! The sealed model is compiled into the binary from `model_spec.json`.
 
+use biofax_sim_runtime::hybrid_eval::math_eval_request;
 use biofax_sim_runtime::lp_highs::solve_lp_highs;
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
@@ -928,6 +929,13 @@ fn handle(m: &Model, req: &Value) -> Result<Value, SimErr> {
             }
         }
         return Ok(json!({"ok": true, "function": "batch", "responses": resps, "model_seal": m.seal}));
+    }
+    if fname == "math_eval" {
+        // total-function math (25-operator registry): a mathematical failure is a typed *result*, a malformed request a BAD_ARGUMENT
+        return match math_eval_request(args) {
+            Ok(result) => Ok(json!({"ok": true, "function": "math_eval", "result": result, "model_seal": m.seal})),
+            Err(msg) => bad("BAD_ARGUMENT", msg),
+        };
     }
     let (result, dom) = match fname.as_str() {
         "probe" => fn_probe(m, args)?,

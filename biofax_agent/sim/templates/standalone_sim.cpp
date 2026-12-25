@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "biofax_math.hpp"
 #include "model_data.hpp"
 
 static const double INF = std::numeric_limits<double>::infinity();
@@ -69,6 +70,7 @@ struct J {
 struct Parser {
     const std::string& src;
     size_t i = 0;
+    int depth = 0;  // container nesting guard: a pathologically deep document is a typed parse error, never a stack overflow
     explicit Parser(const std::string& s) : src(s) {}
     void ws() { while (i < src.size() && (src[i] == ' ' || src[i] == '\n' || src[i] == '\t' || src[i] == '\r')) ++i; }
     [[noreturn]] void fail(const char* m) { throw std::runtime_error(std::string("JSON parse error: ") + m); }
@@ -77,8 +79,12 @@ struct Parser {
         ws();
         if (i >= src.size()) fail("unexpected end");
         char c = src[i];
-        if (c == '{') return object();
-        if (c == '[') return array();
+        if (c == '{' || c == '[') {
+            if (++depth > 256) fail("document nested too deeply");
+            J v = (c == '{') ? object() : array();
+            --depth;
+            return v;
+        }
         if (c == '"') return J(string());
         if (src.compare(i, 4, "true") == 0) { i += 4; return J(true); }
         if (src.compare(i, 5, "false") == 0) { i += 5; return J(false); }
@@ -1023,6 +1029,66 @@ static J info(const Model& m) {
     return o;
 }
 
+// ------------------------------------------------------------------------------------- math_eval (total functions)
+// The 25-operator math registry as a total function over a JSON AST (mirrors portable_math.py / hybrid_eval.rs op for op).
+// A mathematical failure is a typed *result*; only a malformed request is a BAD_ARGUMENT.
+static double eval_math_node(const J& node, const std::map<std::string, double>& env, int depth) {
+    using biofax_math::MathError;
+    using biofax_math::MathErrorCode;
+    if (depth > biofax_math::MAX_DEPTH) throw MathError(MathErrorCode::UnsupportedOperator, "<deep>", "AST nested deeper than 64");
+    const J* opj = node.t == J::Obj ? node.get("op") : nullptr;
+    if (!opj || opj->t != J::Str) throw MathError(MathErrorCode::UnsupportedOperator, "<node>", "AST node must be an object with a string `op`");
+    const std::string& op = opj->s;
+    size_t lo = 0, hi = 0;
+    if (!biofax_math::arity(op, lo, hi)) {
+        const std::string shown = op.substr(0, 64);
+        throw MathError(MathErrorCode::UnsupportedOperator, shown, "unsupported operator '" + shown + "'");
+    }
+    if (op == "const") {
+        const J* v = node.get("value");
+        if (!v || v->t != J::Num) throw MathError(MathErrorCode::UnsupportedOperator, op, "const needs a numeric `value`");
+        if (!std::isfinite(v->n)) throw SimErr{"BAD_ARGUMENT", "numeric literal in the AST overflows a finite double"};
+        return v->n;
+    }
+    if (op == "var") {
+        const J* nm = node.get("name");
+        if (!nm || nm->t != J::Str || nm->s.empty()) throw MathError(MathErrorCode::UnsupportedOperator, op, "var needs a non-empty `name`");
+        auto it = env.find(nm->s);
+        if (it == env.end()) throw MathError(MathErrorCode::DomainViolation, op, "unbound variable '" + nm->s + "'");
+        return it->second;
+    }
+    const J* aj = node.get("args");
+    if (!aj || aj->t != J::Arr || aj->a.size() < lo || aj->a.size() > hi)
+        throw MathError(MathErrorCode::UnsupportedOperator, op, "op '" + op + "' needs " + std::to_string(lo) + ".." + std::to_string(hi) + " args, got " + (aj && aj->t == J::Arr ? std::to_string(aj->a.size()) : std::string("none")));
+    std::vector<double> vals;
+    vals.reserve(aj->a.size());
+    for (const J& k : aj->a) vals.push_back(eval_math_node(k, env, depth + 1));
+    return biofax_math::combine(op, vals);
+}
+
+static J math_eval(const J& args) {
+    const J* ast = args.get("ast");
+    if (!ast) throw SimErr{"BAD_ARGUMENT", "math_eval needs args.ast (a JSON AST object)"};
+    std::map<std::string, double> env;
+    if (const J* e = args.get("env")) {
+        if (e->t != J::Obj) throw SimErr{"BAD_ARGUMENT", "math_eval args.env must be an object {name: number}"};
+        for (const auto& kv : e->o) {
+            if (kv.second.t != J::Num || !std::isfinite(kv.second.n)) throw SimErr{"BAD_ARGUMENT", "math_eval env['" + kv.first + "'] must be a finite number"};
+            env[kv.first] = kv.second.n;
+        }
+    }
+    J res = J::object();
+    try {
+        const double v = eval_math_node(*ast, env, 0);
+        res.set("status", "OK").set("value", v);
+    } catch (const biofax_math::MathError& e) {
+        J err = J::object();
+        err.set("code", biofax_math::code_name(e.code)).set("op", e.op).set("detail", e.detail).set("escalatable", e.escalatable);
+        res.set("status", "ERROR").set("error", err);
+    }
+    return res;
+}
+
 static J handle(const Model& m, const J& req) {
     if (req.t != J::Obj) throw SimErr{"BAD_REQUEST", "request must be a JSON object"};
     const J* fj = req.get("function");
@@ -1053,6 +1119,10 @@ static J handle(const Model& m, const J& req) {
             }
         }
         out.set("ok", true).set("function", "batch").set("responses", resps).set("model_seal", m.seal);
+        return out;
+    }
+    if (fname == "math_eval") {
+        out.set("ok", true).set("function", "math_eval").set("result", math_eval(args)).set("model_seal", m.seal);
         return out;
     }
     FnOut r;

@@ -10,7 +10,7 @@ import blake3
 
 
 class SealTag(IntEnum):
-    """Canonical BLAKE3 domain-separation tags (0x01-0x07, 0x10-0x18, 0x20-0x24, 0x30-0x34, 0x40-0x45)."""
+    """Canonical BLAKE3 domain-separation tags (0x01-0x07, 0x10-0x18, 0x20-0x26, 0x30-0x34, 0x40-0x45)."""
 
     # Core IR & verification tags (0x01-0x07)
     BIOIR = 0x01
@@ -38,6 +38,10 @@ class SealTag(IntEnum):
     CERT_MDF_CONIC = 0x22
     CERT_CHEMO_STOICH = 0x23
     DATA_PACK_LOCK = 0x24
+
+    # Stratified math-resilience tags (0x25-0x26; disjoint from every other tag)
+    ARB_BALL_RECEIPT = 0x25  # sealed arbitrary-precision ball-oracle outcome (CERTIFIED | INCONCLUSIVE_UNVERIFIED)
+    UNSUPPORTED_MATH_WITNESS = 0x26  # formulation witness for an operator outside the math registry (never a refutation)
 
     # Verified simulator archive tags (0x30-0x34; disjoint from every tag above)
     SIM_ARCHIVE_MANIFEST = 0x30

@@ -423,6 +423,9 @@ def compile_rust_bundle(files: dict[str, bytes], *, timeout_s: float | None = No
     return out, time.monotonic() - t0, str(tc["toolchain"])
 
 
+CPP20_STAGED_FILES = ("simulator.cpp", "model_data.hpp", "biofax_math.hpp")  # explicit allow-list of what the C++20 build may see
+
+
 def compile_cpp20_bundle(files: dict[str, bytes], *, timeout_s: float | None = None) -> tuple[Path, float, str]:
     tc = probe_toolchains()["cpp20"]
     if not tc["available"]:
@@ -430,7 +433,7 @@ def compile_cpp20_bundle(files: dict[str, bytes], *, timeout_s: float | None = N
     root = cache_root()
     stage = Path(tempfile.mkdtemp(prefix="cpp_sim_", dir=str(root)))
     try:  # a failed / timed-out / interrupted build must never leak its staging directory
-        _write_tree(stage, {k: v for k, v in files.items() if k in ("simulator.cpp", "model_data.hpp")})
+        _write_tree(stage, {k: v for k, v in files.items() if k in CPP20_STAGED_FILES})
         exe = stage / "biofax_sim_standalone"
         t0 = time.monotonic()
         argv = [tc["exe"], *CPP20_FLAGS, f"-ffile-prefix-map={stage}=.", "simulator.cpp", "-o", str(exe)]

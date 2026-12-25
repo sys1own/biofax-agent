@@ -14,7 +14,7 @@ from typing import Any
 import blake3
 
 from biofax_agent.schemas.errors import SimArchetypeUnsupportedError
-from biofax_agent.sim import parity_compare, sim_core
+from biofax_agent.sim import parity_compare, portable_math, sim_core
 from biofax_agent.sim.archive_runtime import model_spec_bytes
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
@@ -177,6 +177,7 @@ def emit_python_bundle(spec: dict[str, Any], requests: list[dict[str, Any]], exp
     check_archetype_support(spec.get("archetypes", []), "python", len(spec["rxn_ids"]))
     files = _common_files(spec, requests, expected, "python")
     files["biofax_sim_core.py"] = Path(sim_core.__file__).read_bytes()
+    files["biofax_portable_math.py"] = Path(portable_math.__file__).read_bytes()
     files["simulator.py"] = (
         '"""Standalone Biofax verified simulator (python target): JSON request on stdin -> JSON response on stdout."""\n'
         "import json\nimport os\nimport sys\n\n"
@@ -201,7 +202,7 @@ def emitter_version() -> str:
     if _emitter_version_memo:
         return _emitter_version_memo[0]
     h = blake3.blake3()
-    paths = [Path(sim_core.__file__), Path(parity_compare.__file__), Path(__file__), *sorted(TEMPLATES.glob("*"))]
+    paths = [Path(sim_core.__file__), Path(portable_math.__file__), Path(parity_compare.__file__), Path(__file__), *sorted(TEMPLATES.glob("*"))]
     try:
         root = runtime_crate_dir()
         paths += [root / "Cargo.toml", *sorted((root / "src").glob("*.rs"))]
@@ -248,7 +249,7 @@ path = "src/main.rs"
 
 [dependencies]
 biofax_sim_runtime = { path = "vendor/biofax_sim_runtime" }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
 [profile.release]
 opt-level = 3
@@ -286,6 +287,7 @@ def emit_cpp20_bundle(spec: dict[str, Any], requests: list[dict[str, Any]], expe
     check_archetype_support(spec.get("archetypes", []), "cpp20", len(spec["rxn_ids"]))
     files = _common_files(spec, requests, expected, "cpp20")
     files["simulator.cpp"] = (TEMPLATES / "standalone_sim.cpp").read_bytes()
+    files["biofax_math.hpp"] = (TEMPLATES / "biofax_math.hpp").read_bytes()
     files["model_data.hpp"] = model_data_hpp(spec)
     return _finish(files, spec, "cpp20")
 

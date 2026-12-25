@@ -6,7 +6,8 @@ exact same file is (a) the in-app oracle behind `/simulator/run` and (b) emitted
 
 Wire contract (stdin/stdout JSON):  request  {"function": <name>, "args": {...}}
                                     response {"ok": true, "function", "domain_status", "domain_check", "result", "model_seal"}
-Functions: info, probe, sweep_1d, sweep_2d, sensitivity, bound_scan, trajectory, pareto_query, batch.
+Functions: info, probe, sweep_1d, sweep_2d, sensitivity, bound_scan, trajectory, pareto_query, batch
+(+ the auxiliary total-function `math_eval`: {"ast": ..., "env": {...}} over the 25-operator math registry).
 """
 
 from __future__ import annotations
@@ -19,6 +20,11 @@ from typing import Any
 
 import numpy as np
 from scipy.optimize import linprog
+
+try:  # a standalone bundle: the verbatim copy emitted next to this file always wins (never an installed package)
+    import biofax_portable_math as portable_math
+except ImportError:  # in-app: the sibling module
+    from biofax_agent.sim import portable_math  # type: ignore[no-redef]
 
 BIG_M = 1000.0
 ACTIVE_EPS = 1e-9
@@ -706,6 +712,12 @@ def handle(m: Model, request: dict[str, Any], rec: list | None = None) -> dict[s
                 resps.append({"ok": False, "function": (r or {}).get("function") if isinstance(r, dict) else None,
                               "error": {"code": exc.code, "message": exc.message}})
         return {"ok": True, "function": "batch", "responses": resps, "model_seal": m.seal}
+    if fname == "math_eval":  # auxiliary total-function math (not part of the 9-function LP ABI listed by `info`)
+        try:
+            math_result = portable_math.math_eval_request(args)
+        except ValueError as exc:
+            raise SimError("BAD_ARGUMENT", str(exc)) from exc
+        return {"ok": True, "function": "math_eval", "result": math_result, "model_seal": m.seal}
     fn = _FUNCS.get(str(fname))
     if fn is None:
         raise SimError("UNKNOWN_FUNCTION", f"unknown function '{fname}'; allowed: {', '.join(FUNCTIONS)}")

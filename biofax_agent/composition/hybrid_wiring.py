@@ -2,7 +2,10 @@
 
 * Dimensional closure is checked in the frozen exact-rational Q^7 algebra (`BioUnit`, imported read-only): a bridge or an
   equation whose dimensions do not close fails with `HybridUnitMismatchError` (`E_HYBRID_UNIT_MISMATCH`).
-* Equations are *data*: a JSON AST over a closed op set. There is no `eval`/`exec`/`sympify` anywhere.
+* Equations are *data*: a JSON AST over the closed 25-operator `MATH_OP_REGISTRY` (single source, `schemas/math_ops.py`). There is
+  no `eval`/`exec`/`sympify` anywhere. Evaluation is a total function (typed `MathDomainError`, never NaN/Inf, never a panic);
+  with `escalate_to_arb=True` an *escalatable* failure (overflow, catastrophic cancellation, branch-point proximity, failed
+  verify-by-inversion) is retried once in the isolated arbitrary-precision ball oracle and fails closed when it cannot certify.
 * The dependency graph over equation targets is condensed with Tarjan SCC + Kahn layering; every cyclic block is torn at
   a greedy feedback vertex set so a Newton/Anderson solve iterates only on the tear variables.
 * Five canonical templates (one per allow-listed `HybridDomain`) carry the engineering equations, the hardware box, the
@@ -31,6 +34,16 @@ from biofax_agent.schemas.hybrid import (
     HybridVarSpec,
     PortBridgeSpec,
 )
+from biofax_agent.schemas.math_ops import (
+    MATH_OP_REGISTRY,
+    MAX_AST_DEPTH,
+    ArbEvalRequest,
+    AstEvalError,
+    MathDomainError,
+    MathEscalationInconclusive,
+    UnitRule,
+)
+from biofax_agent.sim import portable_math
 
 # --------------------------------------------------------------------------------------------- Q^7 unit registry
 _DIM_ORDER = ("M", "L", "T", "I", "Th", "N", "J")
@@ -95,14 +108,7 @@ def _fmt_dim(u: BioUnit) -> str:
 
 
 # ------------------------------------------------------------------------------------------------- AST helpers
-class AstEvalError(ValueError):
-    """An AST node is malformed, unbound, outside the closed op set, or produced a non-finite value."""
-
-
-_UNARY = ("neg", "exp", "ln", "sqrt", "asinh", "abs")
-_NARY = ("add", "mul", "min", "max")
-_BINARY = ("sub", "div", "pow")
-AST_OPS = ("const", "var", *_UNARY, *_NARY, *_BINARY)
+AST_OPS = tuple(MATH_OP_REGISTRY)  # the closed op set is the registry: one source of truth for arity, units and domains
 
 
 def C(value: float, unit: str = "dimensionless") -> dict[str, Any]:
@@ -149,6 +155,11 @@ def asinh_(a: dict[str, Any]) -> dict[str, Any]:
     return _op("asinh", a)
 
 
+def unary_op(name: str, a: dict[str, Any]) -> dict[str, Any]:
+    """Any one-argument registry operator (`erf`, `thiele_eta`, `lambert_w0`, ...) as an AST node."""
+    return _op(name, a)
+
+
 def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
     args = node.get("args")
     if not isinstance(args, list) or not all(isinstance(a, dict) for a in args):
@@ -158,7 +169,7 @@ def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
 
 def ast_validate(node: Any, depth: int = 0) -> None:
     """Structural validation of an AST (closed op set, arity, bounded depth). Raises AstEvalError."""
-    if depth > 64 or not isinstance(node, dict):
+    if depth > MAX_AST_DEPTH or not isinstance(node, dict):
         raise AstEvalError("AST is not an object or is nested too deeply")
     op = node.get("op")
     if op == "const":
@@ -170,12 +181,12 @@ def ast_validate(node: Any, depth: int = 0) -> None:
         if not isinstance(node.get("name"), str) or not node["name"]:
             raise AstEvalError("var node needs a non-empty `name`")
         return
-    if op not in AST_OPS:
+    spec = MATH_OP_REGISTRY.get(op) if isinstance(op, str) else None
+    if spec is None:
         raise AstEvalError(f"unsupported AST op {op!r}; allowed: {', '.join(AST_OPS)}")
     kids = _children(node)
-    lo, hi = (1, 1) if op in _UNARY else (2, 2) if op in _BINARY else (2, 64)
-    if not (lo <= len(kids) <= hi):
-        raise AstEvalError(f"op '{op}' needs {lo}..{hi} args, got {len(kids)}")
+    if not (spec.arity_min <= len(kids) <= spec.arity_max):
+        raise AstEvalError(f"op '{op}' needs {spec.arity_min}..{spec.arity_max} args, got {len(kids)}")
     for k in kids:
         ast_validate(k, depth + 1)
 
@@ -190,47 +201,32 @@ def ast_free_vars(node: dict[str, Any]) -> set[str]:
     return out
 
 
-def eval_ast_safe(node: dict[str, Any], env: dict[str, float]) -> float:
-    """Total, closed-form evaluation of a JSON AST. Mirrors `hybrid_eval::eval_ast` in the Rust runtime op for op."""
-    op = node.get("op")
-    if op == "const":
-        return float(node["value"])
-    if op == "var":
-        name = str(node["name"])
-        if name not in env:
-            raise AstEvalError(f"unbound variable '{name}'")
-        return float(env[name])
-    kids = _children(node)
+def _escalate_to_arb(node: dict[str, Any], env: dict[str, float], err: MathDomainError) -> float:
+    """A3: re-evaluate the *whole* AST with certified ball arithmetic after an escalatable f64 failure. Fails closed."""
     try:
-        if op in _NARY:
-            vals = [eval_ast_safe(k, env) for k in kids]
-            acc = vals[0]
-            for y in vals[1:]:
-                acc = acc + y if op == "add" else acc * y if op == "mul" else min(acc, y) if op == "min" else max(acc, y)
-            out = acc
-        elif op in _BINARY:
-            x, y = eval_ast_safe(kids[0], env), eval_ast_safe(kids[1], env)
-            if op == "sub":
-                out = x - y
-            elif op == "div":
-                if y == 0.0:
-                    raise AstEvalError("division by zero")
-                out = x / y
-            else:
-                out = math.pow(x, y)
-        elif op in _UNARY:
-            x = eval_ast_safe(kids[0], env)
-            out = {"neg": lambda: -x, "exp": lambda: math.exp(x), "ln": lambda: math.log(x), "sqrt": lambda: math.sqrt(x),
-                   "asinh": lambda: math.asinh(x), "abs": lambda: abs(x)}[op]()
-        else:
-            raise AstEvalError(f"unsupported AST op {op!r}")
-    except (ValueError, OverflowError, ZeroDivisionError) as exc:
-        if isinstance(exc, AstEvalError):
-            raise
-        raise AstEvalError(f"op '{op}' is undefined for its arguments: {exc}") from exc
-    if not math.isfinite(out):
-        raise AstEvalError(f"non-finite result in op '{op}'")
-    return out
+        from biofax_agent.sandbox.arb_worker import arb_certify
+    except ImportError as exc:  # the optional oracle is not packaged: INCONCLUSIVE_UNVERIFIED, never a guess
+        raise MathEscalationInconclusive(err.op, "the Arb oracle module is unavailable", "ARB_WORKER_UNAVAILABLE") from exc
+    res = arb_certify(ArbEvalRequest(ast=node, env={k: float(v) for k, v in env.items()}, mode="value"))
+    if res.status == "CERTIFIED" and res.mid_f64 is not None and math.isfinite(res.mid_f64):
+        return float(res.mid_f64)
+    raise MathEscalationInconclusive(err.op, f"f64 failed ({err.code.value}: {err.detail}); ball oracle {res.status}", res.reason_code or "ARB_PRECISION_EXHAUSTED")
+
+
+def eval_ast_safe(node: dict[str, Any], env: dict[str, float], escalate_to_arb: bool = False) -> float:
+    """Total, closed-form evaluation of a JSON AST (A1/A2). Mirrors `hybrid_eval::eval_math_ast` in Rust op for op.
+
+    Default: plain f64 semantics (typed `MathDomainError` on any failure). With `escalate_to_arb=True` catastrophic cancellation
+    (condition number > 1e10) is also detected, and an *escalatable* failure is certified once in the isolated Arb ball oracle
+    (A3); an untriggered evaluation never spawns a subprocess (0 ms Arb overhead).
+    """
+    try:
+        return portable_math.eval_math_ast(node, env, check_cancellation=escalate_to_arb)
+    except portable_math.MathEvalError as exc:
+        err = MathDomainError(exc.code, exc.op, exc.detail, escalatable=exc.escalatable)
+        if escalate_to_arb and err.escalatable:
+            return _escalate_to_arb(node, env, err)
+        raise err from exc
 
 
 def ast_to_str(node: dict[str, Any]) -> str:
@@ -257,8 +253,14 @@ def _exact_exponent(value: float) -> Fraction:
 
 
 def ast_dim(node: dict[str, Any], dims: dict[str, BioUnit]) -> BioUnit:
-    """Exact Q^7 dimension of an AST under `dims` (variable -> dimension). Raises HybridUnitMismatchError on any mismatch."""
+    """Exact Q^7 dimension of an AST under `dims` (variable -> dimension), driven by the registry's unit rules.
+
+    Raises HybridUnitMismatchError on any mismatch (`E_HYBRID_UNIT_MISMATCH`)."""
     op = node.get("op")
+    spec = MATH_OP_REGISTRY.get(op) if isinstance(op, str) else None
+    if spec is None:
+        raise HybridUnitMismatchError(f"unsupported AST op {op!r}")
+    rule = spec.unit_rule
     if op == "const":
         return unit_dim(str(node.get("unit", "dimensionless")))
     if op == "var":
@@ -268,35 +270,41 @@ def ast_dim(node: dict[str, Any], dims: dict[str, BioUnit]) -> BioUnit:
         return dims[name]
     kids = _children(node)
     one = unit_dim("dimensionless")
-    if op in ("add", "sub", "min", "max"):
+    if rule == UnitRule.HOMOGENEOUS_INPUTS:  # add / sub / min / max / hypot
         ds = [ast_dim(k, dims) for k in kids]
         for d in ds[1:]:
             if d != ds[0]:
                 raise HybridUnitMismatchError(f"'{op}' mixes incompatible dimensions {_fmt_dim(ds[0])} and {_fmt_dim(d)}")
         return ds[0]
-    if op == "mul":
+    if rule == UnitRule.MULTIPLICATIVE:
         d = one
         for k in kids:
             d = d * ast_dim(k, dims)
         return d
-    if op == "div":
+    if rule == UnitRule.DIVISIVE:
         return ast_dim(kids[0], dims) / ast_dim(kids[1], dims)
-    if op in ("neg", "abs"):
+    if rule == UnitRule.UNARY_PRESERVE:  # neg / abs
         return ast_dim(kids[0], dims)
-    if op == "pow":
-        if kids[1].get("op") != "const":
-            raise HybridUnitMismatchError("pow needs a constant exponent so the result dimension is exact")
-        e = _exact_exponent(float(kids[1]["value"]))
+    if rule == UnitRule.POWER_RULE:
         base = ast_dim(kids[0], dims)
+        exp_dim = ast_dim(kids[1], dims)
+        if exp_dim != one:
+            raise HybridUnitMismatchError(f"'pow' needs a dimensionless exponent, got {_fmt_dim(exp_dim)}")
+        if base == one:
+            return one  # a dimensionless base keeps the result dimensionless for any (dimensionless) exponent expression
+        if kids[1].get("op") != "const":
+            raise HybridUnitMismatchError("pow of a dimensional base needs a constant exponent so the result dimension is exact")
+        e = _exact_exponent(float(kids[1]["value"]))
         return BioUnit(tuple(x * e for x in base.exps))  # type: ignore[arg-type]
-    if op in ("exp", "ln", "asinh"):
-        d = ast_dim(kids[0], dims)
-        if d != one:
-            raise HybridUnitMismatchError(f"'{op}' needs a dimensionless argument, got {_fmt_dim(d)}")
-        return one
-    if op == "sqrt":
+    if rule == UnitRule.SQRT_RULE:
         base = ast_dim(kids[0], dims)
         return BioUnit(tuple(x / 2 for x in base.exps))  # type: ignore[arg-type]
+    if rule == UnitRule.DIMENSIONLESS_INPUTS:  # exp / ln / asinh / expm1 / log1p / logsumexp / acosh / atanh / erf / erfc / thiele_eta / lambert_w0
+        for k in kids:
+            d = ast_dim(k, dims)
+            if d != one:
+                raise HybridUnitMismatchError(f"'{op}' needs a dimensionless argument, got {_fmt_dim(d)}")
+        return one
     raise HybridUnitMismatchError(f"unsupported AST op {op!r}")
 
 
