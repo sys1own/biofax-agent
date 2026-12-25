@@ -24,7 +24,12 @@ from typing import Any
 from biofax_agent.composition.hybrid_wiring import DOMAIN_BLURBS, domain_template
 from biofax_agent.control.live_pipeline import RunLock, inferred_assumptions_digest  # noqa: F401
 from biofax_agent.control.llm_two_stage import PLAN_SYSTEM, ProviderError
-from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope
+from biofax_agent.control.preflight_scope import (
+    check_growth_model,
+    pack_species_terms,
+    run_preflight_scope,
+    run_species_preflight,
+)
 from biofax_agent.governance.budget_governor import BudgetGovernor, reconcile_workspace_holds
 from biofax_agent.hypo_verify.ir.capabilities import CERTIFIED_PROOF_MODES, UniversalArchetype
 from biofax_agent.schemas.bioir import ALLOWLISTED_CHASSIS_PROFILES, BioIR
@@ -219,13 +224,19 @@ class ProjectService:
         """mu_min > 0 needs a sealed growth-associated ATP demand; refuse synchronously (HTTP 422) instead of 200-then-fail."""
         if mu_min <= 0:
             return
-        cap = self.chassis_capabilities().get(chassis, {})
-        if cap.get("has_growth_model") is False:
-            raise PreflightRefusalError(
-                "GROWTH_MODEL_UNAVAILABLE",
-                f"Sealed pack for {chassis} carries no growth-associated ATP demand, so mu_min={mu_min:g} cannot be enforced. "
-                f"Set mu_min to 0 (default for this chassis) or choose ecoli_iML1515.",
-            )
+        check_growth_model(chassis, mu_min, self.chassis_capabilities().get(chassis, {}).get("has_growth_model"))
+
+    def _species_preflight(self, chassis: str, feedstock: str, product: str, uptake: float | None, mu_min: float | None,
+                           prod_min: float | None, *, require_resolved: bool = False) -> tuple[str | None, str | None]:
+        """Shared zero-spend pack preflight (R-05); packs that cannot load are left to `live.readiness()` instead of masking it."""
+        try:
+            loader = self.live.loader()
+            loader.species_index()
+        except Exception:  # noqa: BLE001
+            if require_resolved:
+                raise
+            return None, None
+        return run_species_preflight(loader, chassis, feedstock, product, uptake, mu_min, prod_min, require_resolved=require_resolved)
 
     @staticmethod
     def sim_target_exportable(lang: str) -> bool:
@@ -407,6 +418,7 @@ class ProjectService:
             raise ValueError(f"aeration_regime must be one of: {', '.join(AERATION_REGIMES)}")
         uptake = parse_uptake(feedstock)  # refuses a stated ceiling that is zero, negative or above the physical range
         prod_min = _num(spec, "prod_min", DEFAULT_PROD_MIN, 0.0, 1000.0)
+        self._species_preflight(chassis_profile, feedstock, product, uptake, mu_min, prod_min)  # REFUSED_IMPOSSIBLE (422) before any dir exists
         plan_digest = spec.get("assumptions_digest")
         if plan_digest:
             plan_file = self.projects_dir / ".plans" / f"{plan_digest[:32]}.json" if isinstance(plan_digest, str) else None
@@ -527,6 +539,8 @@ class ProjectService:
         req_aeration = str(req.get("aeration_regime") or "")
         if req_aeration and req_aeration not in AERATION_REGIMES:
             raise ValueError(f"aeration_regime must be one of: {', '.join(AERATION_REGIMES)}")
+        # R-05: pack-only refusals on what the user already typed run BEFORE the metered planner call ($0.00, nothing written)
+        self._species_preflight(chassis, str(req.get("feedstock", "")), str(req.get("target_product", "")), req_uptake, req_mu, req_prod)
         loader = self.live.loader()
         gem = loader.load_chassis_gem(chassis)
         idx = loader.species_index()
@@ -587,6 +601,11 @@ class ProjectService:
         aeration = proposed_aeration if proposed_aeration in AERATION_REGIMES else (req_aeration or "anaerobic_batch")
         if req_aeration and aeration != req_aeration and not re.search(rf"\b{aeration.split('_')[0]}", directive.lower()):
             aeration = req_aeration  # a regime the goal text never mentions does not override the user's explicit choice
+        try:  # the resolved plan must itself be runnable: never hand out a digest for a plan /runs would refuse
+            run_species_preflight(loader, chassis, feed_sym, prod_sym, uptake, mu_min, prod_min, require_resolved=True)
+        except PreflightRefusalError as exc:
+            raise PreflightRefusalError(exc.code, f"{exc.reason} (planned values: uptake {uptake:g}, mu_min {mu_min:g}, prod_min {prod_min:g}; "
+                                                  f"the planner call settled ${spent:.4f} and no assumptions digest was issued)") from exc
         env = gem["compartment_env"]["c"]
         pack = gem.get("pinned_cofactor_ratios", {})
         user_feed = loader.resolve_species(_name_part(str(req.get("feedstock", "")))) or loader.resolve_species(str(req.get("feedstock", "")))
@@ -745,14 +764,12 @@ class ProjectService:
             r = ready["reasons"][0]
             raise LiveRunBlockedError(r["code"], r["message"], r.get("hint", ""))
         loader = self.live.loader()
-        feed = loader.resolve_species(meta["feedstock"])
-        prod = loader.resolve_species(meta["target_product"])
-        for label, text, sym in (("feedstock", meta["feedstock"], feed), ("target product", meta["target_product"], prod)):
-            if sym is None:
-                raise PreflightRefusalError("REFUSED_UNSUITABLE", f"Cannot resolve {label} '{text}' to a species in the sealed metabolite pack")
-        self.require_growth_model(meta["chassis_profile"], float(meta.get("mu_min", DEFAULT_MU_MIN)))
+        feed, prod = run_species_preflight(  # growth readiness, species resolution and the carbon ceiling, all synchronous (HTTP 422)
+            loader, meta["chassis_profile"], meta["feedstock"], meta["target_product"], parse_uptake(meta["feedstock"]),
+            float(meta.get("mu_min", DEFAULT_MU_MIN)), float(meta.get("prod_min", 1.0)), require_resolved=True,
+        )
         idx = loader.species_index()
-        run_preflight_scope(  # deterministic pack-only refusals run synchronously (HTTP 422), never as 200-then-run_failed
+        run_preflight_scope(  # re-assert the scope gates (known terms from the pack) together with the hybrid contract
             chassis_profile=meta["chassis_profile"],
             directive=meta["directive"],
             feedstock_carbons=int(idx[feed]["formula"].get("C", 0)),  # type: ignore[index]
@@ -831,7 +848,12 @@ class ProjectService:
     # ----------------------------------------------------------------------- artifacts & tools
     def _results(self, project_id: str) -> dict[str, Any] | None:
         rp = self._project_dir(project_id) / "run_results.json"
-        return json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else None
+        if not rp.exists():
+            return None
+        try:
+            return json.loads(rp.read_text(encoding="utf-8"))
+        except ValueError as exc:  # unreadable sealed JSON is tamper evidence (HTTP 409), never a malformed-request 400
+            raise AuditFailedError(f"run_results.json is unreadable ({type(exc).__name__}): {exc}", kind="tamper") from exc
 
     def _bioir(self, project_id: str) -> tuple[BioIR, dict[str, Any]]:
         pdir = self._project_dir(project_id)
@@ -1201,10 +1223,7 @@ class ProjectService:
         if any((pdir / f).exists() for f in (RESULTS_FILE, "run_manifest.json", "PATHWAY_DOSSIER.md")):
             self._require_clean_audit(project_id)  # sealed artifacts exist: answer only from a workspace that re-audits clean (HTTP 409)
         q = question.lower()
-        try:
-            res = self._results(project_id) or {}
-        except ValueError as exc:
-            raise AuditFailedError(f"run_results.json is unreadable ({type(exc).__name__}): {exc}", kind="tamper") from exc
+        res = self._results(project_id) or {}
         dossier = (pdir / "PATHWAY_DOSSIER.md").read_text(encoding="utf-8") if (pdir / "PATHWAY_DOSSIER.md").exists() else ""
         answer: dict[str, Any] = {"status": meta.get("status"), "verdict": res.get("verdict"), "cycles": res.get("cycles"),
                                   "spent_usd": res.get("spent_usd", meta.get("spent_usd", 0.0))}

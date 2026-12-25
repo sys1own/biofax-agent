@@ -70,7 +70,7 @@ def test_pyproject_package_data_ships_the_runtime_crate_and_a_real_wheel_contain
     whl = next(out.glob("*.whl"))
     with zipfile.ZipFile(whl) as zf:
         names = set(zf.namelist())
-    for need in ("biofax_agent/sim/rust_runtime/Cargo.toml", "biofax_agent/sim/rust_runtime/src/lib.rs", "biofax_agent/sim/rust_runtime/src/bin/biofax_sim_cli.rs",
+    for need in ("biofax_agent/pricing.json", "biofax_agent/sim/rust_runtime/Cargo.toml", "biofax_agent/sim/rust_runtime/src/lib.rs", "biofax_agent/sim/rust_runtime/src/bin/biofax_sim_cli.rs",
                  "biofax_agent/sim/templates/standalone_rust.Cargo.lock", "biofax_agent/sim/templates/standalone_main.rs"):
         assert need in names, need
 

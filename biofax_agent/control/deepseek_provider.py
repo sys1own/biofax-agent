@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.resources
 import json
 import os
 import re
@@ -145,9 +146,25 @@ def _parse_json_strict_or_salvage(raw: str) -> dict[str, Any]:
         return dict(json.loads(m.group(0)))
 
 
+PRICING_ENV_VAR = "BIOFAX_PRICING_FILE"
+
+
+def default_pricing_path() -> Path:
+    """Where pricing is read from when `--pricing` is not given: `$BIOFAX_PRICING_FILE`, else the copy shipped inside the package
+    (`biofax_agent/pricing.json`, listed in package-data so a plain wheel install is ready without any flag)."""
+    env = os.environ.get(PRICING_ENV_VAR)
+    if env:
+        return Path(env)
+    return Path(str(importlib.resources.files("biofax_agent").joinpath("pricing.json")))
+
+
+def _read_pricing(pricing_path: str | Path | None) -> dict[str, Any]:
+    path = Path(pricing_path) if pricing_path else default_pricing_path()
+    return dict(json.loads(path.read_text(encoding="utf-8")))
+
+
 def load_deepseek_pricing(pricing_path: str | Path | None = None) -> tuple[str, dict[str, ModelPricing]]:
-    path = Path(pricing_path) if pricing_path else Path(__file__).resolve().parents[2] / "pricing.json"
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = _read_pricing(pricing_path)
     ds = raw["providers"]["deepseek"]
     models = {
         mid: ModelPricing(
@@ -162,15 +179,13 @@ def load_deepseek_pricing(pricing_path: str | Path | None = None) -> tuple[str, 
 
 def load_deepseek_model_cfg(pricing_path: str | Path | None = None) -> dict[str, dict[str, Any]]:
     """Raw per-model pricing.json entries (role, alias_of, capability flags)."""
-    path = Path(pricing_path) if pricing_path else Path(__file__).resolve().parents[2] / "pricing.json"
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = _read_pricing(pricing_path)
     return {str(k): dict(v) for k, v in raw["providers"]["deepseek"]["models"].items()}
 
 
 def load_deepseek_roles(pricing_path: str | Path | None = None) -> dict[str, str]:
     """Map pricing.json model `role` (fast | reasoning) -> model id. Fails closed on a missing role."""
-    path = Path(pricing_path) if pricing_path else Path(__file__).resolve().parents[2] / "pricing.json"
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = _read_pricing(pricing_path)
     roles = {cfg["role"]: mid for mid, cfg in raw["providers"]["deepseek"]["models"].items() if "role" in cfg}
     for needed in ("fast", "reasoning"):
         if needed not in roles:

@@ -96,21 +96,78 @@ def run_preflight_scope(
             "Directive does not describe a constraint-based metabolic-modeling task "
             "(no pathway, flux, yield, thermodynamic, growth or pack-species term found)",
         )
-    if (
-        feedstock_carbons is not None
-        and target_carbons is not None
-        and max_feedstock_uptake is not None
-        and target_product_flux is not None
-    ):
-        max_c_in = feedstock_carbons * max_feedstock_uptake
-        req_c_out = target_carbons * target_product_flux
-        if req_c_out > max_c_in + 1e-9:
-            raise PreflightRefusalError(
-                "REFUSED_IMPOSSIBLE",
-                f"Requested carbon flux ({req_c_out:.2f}) exceeds feedstock carbon ceiling ({max_c_in:.2f})",
-            )
+    check_carbon_ceiling(feedstock_carbons, target_carbons, max_feedstock_uptake, target_product_flux)
     if hybrid_contract is not None:
         run_hybrid_preflight(hybrid_contract)
+
+
+def check_carbon_ceiling(
+    feedstock_carbons: int | None,
+    target_carbons: int | None,
+    max_feedstock_uptake: float | None,
+    target_product_flux: float | None,
+) -> None:
+    """REFUSED_IMPOSSIBLE when the required product carbon flux provably exceeds the carbon the feedstock ceiling can supply."""
+    if feedstock_carbons is None or target_carbons is None or max_feedstock_uptake is None or target_product_flux is None:
+        return
+    max_c_in = feedstock_carbons * max_feedstock_uptake
+    req_c_out = target_carbons * target_product_flux
+    if req_c_out > max_c_in + 1e-9:
+        raise PreflightRefusalError(
+            "REFUSED_IMPOSSIBLE",
+            f"Requested carbon flux ({req_c_out:.2f}) exceeds feedstock carbon ceiling ({max_c_in:.2f})",
+        )
+
+
+def check_growth_model(chassis_profile: str, mu_min: float | None, has_growth_model: bool | None) -> None:
+    """`mu_min > 0` needs a sealed growth-associated ATP demand (GAM); refuse it up front instead of failing after work was done."""
+    if mu_min is None or mu_min <= 0 or has_growth_model is not False:
+        return
+    raise PreflightRefusalError(
+        "GROWTH_MODEL_UNAVAILABLE",
+        f"Sealed pack for {chassis_profile} carries no growth-associated ATP demand, so mu_min={mu_min:g} cannot be enforced. "
+        f"Set mu_min to 0 (default for this chassis) or choose ecoli_iML1515.",
+    )
+
+
+def _resolve_text(loader: Any, text: str | None) -> str | None:
+    raw = str(text or "")
+    return loader.resolve_species(raw) or loader.resolve_species(re.sub(r"\(.*$", "", raw).strip())
+
+
+def run_species_preflight(
+    loader: Any,
+    chassis_profile: str,
+    feedstock_text: str | None,
+    target_text: str | None,
+    max_feedstock_uptake: float | None,
+    mu_min: float | None,
+    prod_min: float | None,
+    *,
+    require_resolved: bool = False,
+) -> tuple[str | None, str | None]:
+    """Deterministic, zero-spend pack-only refusals shared by `/projects`, `/plan`, `/runs` and `biofax run`.
+
+    Order: growth-model readiness (mu_min > 0 on a chassis without a sealed GAM), then species resolution, then the carbon-ceiling
+    check. Without `require_resolved`, a species that does not resolve is simply not checked (a later gate owns that refusal).
+    Returns the resolved (feedstock, target) symbols.
+    """
+    try:
+        has_growth = loader.load_chassis_gem(chassis_profile).get("gam_atp_mmol_gdw") is not None
+    except Exception:  # noqa: BLE001 - an unreadable chassis pack is reported by the readiness gate, not guessed here
+        has_growth = None
+    check_growth_model(chassis_profile, mu_min, has_growth)
+    feed, prod = _resolve_text(loader, feedstock_text), _resolve_text(loader, target_text)
+    if require_resolved:
+        for label, text, sym in (("feedstock", feedstock_text, feed), ("target product", target_text, prod)):
+            if sym is None:
+                raise PreflightRefusalError("REFUSED_UNSUITABLE", f"Cannot resolve {label} '{text}' to a species in the sealed metabolite pack")
+    if feed is not None and prod is not None:
+        idx = loader.species_index()
+        check_carbon_ceiling(
+            int(idx[feed]["formula"].get("C", 0)), int(idx[prod]["formula"].get("C", 0)), max_feedstock_uptake, prod_min,
+        )
+    return feed, prod
 
 
 def run_hybrid_preflight(hybrid_contract: dict[str, Any]) -> None:

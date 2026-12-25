@@ -105,7 +105,7 @@ class _ReplayedProposal:
 
     usages: tuple[Any, ...] = ()
     prompt_tokens = cached_tokens = completion_tokens = 0
-    total_cost_usd = 0.0
+    total_cost_usd = 0.0  # the replay itself is free; the cycle's real settled cost is carried separately (see `cycle_cost`)
 
     def __init__(self, candidate: dict[str, Any]) -> None:
         self.stage_b_json = candidate
@@ -604,19 +604,32 @@ class LiveVerificationPipeline:
             if start_cycle >= lock.max_cycles and pending is None:
                 raise PipelineError("NOTHING_TO_RESUME", "All CEGIS cycles of the lock were already used.", "Start a new run instead.")
 
-        def snapshot(next_cycle: int, pend: dict[str, Any] | None = None, sigs: list[str] | None = None) -> dict[str, Any]:
+        # R-02: a cycle's cost is the settled spend booked while it ran (a governor delta), carried across a pause. The spend settled
+        # before an AWAITING_ASSUMPTIONS / stop checkpoint is persisted as `carry_usd`, so the certifying cycle of a resumed run records
+        # its true cost instead of the $0 of the replayed candidate.
+        cycle_base = [gov.spent_usd]
+        cycle_carry = [float(st.get("carry_usd", 0.0) or 0.0) if control.resume else 0.0]
+
+        def cycle_cost() -> float:
+            return round(max(0.0, gov.spent_usd - cycle_base[0]) + cycle_carry[0], 6)
+
+        def snapshot(next_cycle: int, pend: dict[str, Any] | None = None, sigs: list[str] | None = None, carry: float = 0.0) -> dict[str, Any]:
             return {
                 "next_cycle": next_cycle, "pending": pend, "history": history, "seen_sigs": list(seen_sigs if sigs is None else sigs),
                 "active_rss": active_rss.model_dump(mode="json") if active_rss is not None else None,
                 "cycle_log": outcome.cycle_log, "refutations": outcome.refutations, "tokens": tokens,
+                "carry_usd": round(carry, 8),
             }
 
         # a resumed run starts the HUD at its restored spend, on the cycle of the parked candidate (never one behind it)
         self._telemetry(gov, start_cycle + (1 if pending is not None else 0), lock, meta, 0.0, stage="Diagnose")
         for cycle in range(start_cycle, lock.max_cycles):
             outcome.cycles = cycle + 1
+            if cycle > start_cycle:
+                cycle_carry[0] = 0.0
+            cycle_base[0] = gov.spent_usd
             if control.cancel():
-                self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, pending)})
+                self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, pending, carry=cycle_carry[0])})
                 raise RunInterrupted("stopped", {"cycle": cycle, "reason": "stop requested between cycles"})
             cur_cycle[0] = cycle + 1  # 1-indexed: the HUD never sits at "Cycle 0" while a Propose is in flight
             live_stage[0] = "Propose"
@@ -643,7 +656,7 @@ class LiveVerificationPipeline:
                         cycle=cycle,
                     )
             except ProviderCancelled as exc:  # stop requested mid-stream: nothing usable was produced, spend is settled
-                self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, None)})
+                self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, None, carry=cycle_cost())})
                 raise RunInterrupted("stopped", {"cycle": cycle, "reason": f"stop requested during Propose: {exc}"}) from exc
             except ProviderError as exc:
                 if exc.code == "BUDGET_EXHAUSTED" and gov.spent_usd > 0:
@@ -665,7 +678,7 @@ class LiveVerificationPipeline:
                 )
             self._telemetry(gov, cycle + 1, lock, meta, 0.0)
             if control.cancel():  # the paid candidate is parked in the checkpoint so a resume evaluates it for free
-                self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, {"candidate": res.stage_b_json})})
+                self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, {"candidate": res.stage_b_json}, carry=cycle_cost())})
                 raise RunInterrupted("stopped", {"cycle": cycle, "reason": "stop requested after Propose"})
 
             node_id = f"cand_{cycle}"
@@ -679,7 +692,7 @@ class LiveVerificationPipeline:
                     envelope_ceiling, native_product, ledger, seen_sigs, meta, outcome, gov, control, hybrid_contract,
                 )
             except _HybridTerminal as ht:
-                self._finish_hybrid_terminal(ht, outcome, cycle, res.total_cost_usd)
+                self._finish_hybrid_terminal(ht, outcome, cycle, cycle_cost())
                 self.db.save_checkpoint(cycle, "TERMINAL", 0.0, {"verdict": outcome.verdict, "hybrid_status": ht.payload.get("status")})
                 self._telemetry(gov, cycle + 1, lock, meta, 0.0)
                 break
@@ -687,7 +700,7 @@ class LiveVerificationPipeline:
                 if ri.kind == "awaiting_assumptions":  # park the settled candidate; its signature is re-registered on replay
                     self.db.save_checkpoint(
                         cycle, "AWAITING_ASSUMPTIONS", 0.0,
-                        {"resume_state": snapshot(cycle, {"candidate": res.stage_b_json}, seen_sigs[:-1]), "awaiting": ri.payload},
+                        {"resume_state": snapshot(cycle, {"candidate": res.stage_b_json}, seen_sigs[:-1], carry=cycle_cost()), "awaiting": ri.payload},
                     )
                 raise
             except _CycleFailure as fail:
@@ -720,7 +733,7 @@ class LiveVerificationPipeline:
                 if fail.repairable and seen_sigs:  # a missing declaration must not ban the chemistry that was never refuted
                     seen_sigs.pop()
                 outcome.cycle_log.append(
-                    {"cycle": cycle + 1, "status": "REFUTED", "stage": fail.stage, "reasons": fail.reasons[:6], "cost_usd": round(res.total_cost_usd, 6)}
+                    {"cycle": cycle + 1, "status": "REFUTED", "stage": fail.stage, "reasons": fail.reasons[:6], "cost_usd": cycle_cost()}
                 )
                 self.db.save_checkpoint(
                     cycle, mode.value, delta_p,
@@ -735,7 +748,7 @@ class LiveVerificationPipeline:
             delta_p = meta.compute_delta_progress(5, False, True)
             mode = meta.next_mode(meta.detect_stall(delta_p, False), False, False, True)
             self.db.save_checkpoint(cycle, "CERTIFY", delta_p, {"verdict": outcome.verdict, "bioir_seal": outcome.bioir.bioir_seal if outcome.bioir else None})
-            outcome.cycle_log.append({"cycle": cycle + 1, "status": "CERTIFIED", "stage": "Evaluate", "reasons": [], "cost_usd": round(res.total_cost_usd, 6)})
+            outcome.cycle_log.append({"cycle": cycle + 1, "status": "CERTIFIED", "stage": "Evaluate", "reasons": [], "cost_usd": cycle_cost()})
             self._telemetry(gov, cycle + 1, lock, meta, delta_p)
             break
         else:

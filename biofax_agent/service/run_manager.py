@@ -93,7 +93,7 @@ class LiveConfig:
             raise ProviderError(
                 "PROVIDER_NOT_CONFIGURED" if not self.provider else "PROVIDER_UNSUPPORTED",
                 f"No supported live provider is configured (got {self.provider!r}).",
-                "Start the server with `biofax serve --provider deepseek --pricing pricing.json`.",
+                "Start the server with `biofax serve --provider deepseek` (pricing ships with the package; override with --pricing or BIOFAX_PRICING_FILE).",
             )
         pricing = self.pricing_path
         return lambda gov: DeepSeekLiveProvider(budget=gov, pricing_path=pricing)  # type: ignore[return-value]
@@ -104,7 +104,7 @@ class LiveConfig:
         if self.provider_factory is None:
             if not self.provider:
                 reasons.append({"code": "PROVIDER_NOT_CONFIGURED", "message": "No live provider configured.",
-                                "hint": "Start with `biofax serve --provider deepseek --pricing pricing.json`."})
+                                "hint": "Start with `biofax serve --provider deepseek` (pricing ships with the package)."})
             elif self.provider not in SUPPORTED_PROVIDERS:
                 reasons.append({"code": "PROVIDER_UNSUPPORTED", "message": f"Provider '{self.provider}' is not supported.",
                                 "hint": f"Supported: {', '.join(SUPPORTED_PROVIDERS)}."})
@@ -114,7 +114,7 @@ class LiveConfig:
                     load_deepseek_roles(self.pricing_path)
                 except (OSError, ValueError, KeyError, ProviderError) as exc:
                     reasons.append({"code": "PRICING_INVALID", "message": f"pricing.json unusable: {exc}",
-                                    "hint": "Pass a valid --pricing file."})
+                                    "hint": "Pass a valid --pricing file (or set BIOFAX_PRICING_FILE); the default is the pricing.json shipped inside the package."})
                 if not os.environ.get("DEEPSEEK_API_KEY"):
                     reasons.append({"code": "PROVIDER_API_KEY_MISSING", "message": "DEEPSEEK_API_KEY is not set.",
                                     "hint": "Export DEEPSEEK_API_KEY and restart; no placeholder output is ever substituted."})

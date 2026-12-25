@@ -10,7 +10,7 @@ from pathlib import Path
 
 import click
 
-from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope
+from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope, run_species_preflight
 from biofax_agent.data_packs.registry import get_default_loader
 from biofax_agent.docs_writer.metabolic_spec import write_metabolic_spec
 from biofax_agent.schemas.errors import PreflightRefusalError
@@ -121,10 +121,13 @@ def run(
         sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
     try:
         try:
-            terms = pack_species_terms(live.loader().species_index())
+            early_loader = live.loader()
+            terms = pack_species_terms(early_loader.species_index())
         except Exception:  # noqa: BLE001 - pack problems are reported by readiness() below
-            terms = None
+            early_loader, terms = None, None
         run_preflight_scope(chassis_profile=chassis_profile, directive=directive, known_terms=terms, hybrid_contract=hybrid_contract)
+        if early_loader is not None:  # R-14: deterministic pack-only refusals need no API key, so they come before the readiness gate
+            run_species_preflight(early_loader, chassis_profile, feedstock, product, uptake, mu_min, prod_min)
     except PreflightRefusalError as exc:
         click.echo(f"PREFLIGHT REFUSED: {exc}", err=True)
         sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
@@ -137,6 +140,11 @@ def run(
     feed, prod = loader.resolve_species(feedstock), loader.resolve_species(product)
     if feed is None or prod is None:
         click.echo(f"PREFLIGHT REFUSED: cannot resolve {'feedstock' if feed is None else 'product'} in the sealed metabolite pack", err=True)
+        sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
+    try:  # R-14: growth-model readiness and the carbon ceiling refuse (exit 3) BEFORE any workspace directory exists
+        run_species_preflight(loader, chassis_profile, feedstock, product, uptake, mu_min, prod_min, require_resolved=True)
+    except PreflightRefusalError as exc:
+        click.echo(f"PREFLIGHT REFUSED: {exc}", err=True)
         sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
     workspace.mkdir(parents=True, exist_ok=True)
     archive_previous_run(workspace)

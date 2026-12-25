@@ -1,0 +1,39 @@
+{
+  "schema_version": "biofax.pricing.v1",
+  "currency": "USD",
+  "updated_at": "2026-12-25",
+  "note": "Peak (worst-case) USD per million tokens. Legacy ids are provider-side aliases of deepseek-flash and keep existing configs working.",
+  "providers": {
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1",
+      "models": {
+        "deepseek-v4-pro": {
+          "role": "reasoning",
+          "input_usd_per_mtok": 1.32,
+          "cached_input_usd_per_mtok": 0.044,
+          "output_usd_per_mtok": 3.96,
+          "supports_reasoning_effort": true
+        },
+        "deepseek-flash": {
+          "role": "fast",
+          "input_usd_per_mtok": 0.3,
+          "cached_input_usd_per_mtok": 0.006,
+          "output_usd_per_mtok": 1.2,
+          "supports_thinking_control": true
+        },
+        "deepseek-chat": {
+          "alias_of": "deepseek-flash",
+          "input_usd_per_mtok": 0.3,
+          "cached_input_usd_per_mtok": 0.006,
+          "output_usd_per_mtok": 1.2
+        },
+        "deepseek-reasoner": {
+          "alias_of": "deepseek-flash",
+          "input_usd_per_mtok": 0.3,
+          "cached_input_usd_per_mtok": 0.006,
+          "output_usd_per_mtok": 1.2
+        }
+      }
+    }
+  }
+}

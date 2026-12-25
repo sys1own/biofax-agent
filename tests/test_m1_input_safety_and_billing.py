@@ -94,7 +94,11 @@ def test_directive_whitespace_name_and_control_char_rules(tmp_path: Path) -> Non
 
 def test_impossible_yield_is_a_synchronous_422_not_200_then_run_failed(tmp_path: Path) -> None:
     h = Harness(tmp_path, [MIXED_ACID_NETWORK])
-    pid = h.project(prod_min=500.0)  # 2 C x 500 > 6 C x 10 uptake
+    early = h.client.post("/api/v1/projects", json={**SPEC, "prod_min": 500.0})  # 2 C x 500 > 6 C x 10 uptake (R-05: refused at creation)
+    assert early.status_code == 422 and early.json()["error"] == "REFUSED_IMPOSSIBLE" and not list(h.projects.glob("proj_*"))
+    pid = h.project()
+    meta_p = h.pdir(pid) / "project_meta.json"  # a stored project that predates the creation gate must still be refused by /runs
+    meta_p.write_text(json.dumps({**json.loads(meta_p.read_text(encoding="utf-8")), "prod_min": 500.0}), encoding="utf-8")
     r = h.client.post("/api/v1/runs", json={"project_id": pid, "budget_cap_usd": 0.5, "assumptions_approved": True})
     assert r.status_code == 422 and r.json()["error"] == "REFUSED_IMPOSSIBLE"
     assert h.providers == []

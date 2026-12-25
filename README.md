@@ -146,7 +146,7 @@ cargo build --release
 export DEEPSEEK_API_KEY="your-key-here"
 ```
 
-Model prices in United States dollars per million tokens are read from `pricing.json` at the repository root, which currently covers the DeepSeek V4 models `deepseek-v4-pro` (reasoning, Stage A) and `deepseek-flash` (fast JSON projection, Stage B, thinking disabled) at their peak worst-case rates, including the discounted cached-input rates. The legacy ids `deepseek-chat` and `deepseek-reasoner` stay in `pricing.json` as aliases so existing configurations keep working. Live calls stream, so the Processing Log shows throttled `PROPOSE` heartbeats instead of going silent, and a response cut off at the completion limit is never used: the partial output is discarded, its cost is settled, and the cycle retries once with tighter framing before failing as `PROVIDER_TRUNCATED`.
+Model prices in United States dollars per million tokens are read from `biofax_agent/pricing.json`, which ships inside the installed package (a copy is kept at the repository root and a test keeps the two identical) and can be overridden with `--pricing <file>` or the `BIOFAX_PRICING_FILE` environment variable. It currently covers the DeepSeek V4 models `deepseek-v4-pro` (reasoning, Stage A) and `deepseek-flash` (fast JSON projection, Stage B, thinking disabled) at their peak worst-case rates, including the discounted cached-input rates. The legacy ids `deepseek-chat` and `deepseek-reasoner` stay in `pricing.json` as aliases so existing configurations keep working. Live calls stream, so the Processing Log shows throttled `PROPOSE` heartbeats instead of going silent, and a response cut off at the completion limit is never used: the partial output is discarded, its cost is settled, and the cycle retries once with tighter framing before failing as `PROVIDER_TRUNCATED`.
 
 **Optional spending ceiling.** The environment variable `BIOFAX_WEB_MAX_RUN_USD` caps the per-run budget any browser session may request. It defaults to `10.0` when unset.
 
@@ -425,7 +425,7 @@ biofax-agent/
 ├── tests/                      # Isolation gates, anti-gaming suite, controller suite, web API, simulator archive, hybrid coupling, live matrix
 ├── docs/audit/                 # LIVE_VERIFICATION_REPORT.md
 ├── docs/specs/                 # VERIFIED_SIMULATOR_ARCHIVE_SPEC.md, VERIFIED_HYBRID_TRANSFER_SPEC.md
-├── pricing.json                # DeepSeek model pricing in USD per million tokens
+├── pricing.json                # Repository-root copy of biofax_agent/pricing.json (kept identical by a test)
 ├── FROZEN_CORE.lock            # Byte-level checksum lock for biofax_agent/hypo_verify/
 ├── Cargo.toml                  # Rust workspace (biofax_agent/sim/rust_runtime and biofax_agent/hypo_verify/_native)
 └── pyproject.toml              # Python package, extras, pytest markers, ruff configuration
