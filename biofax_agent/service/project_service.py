@@ -380,6 +380,9 @@ class ProjectService:
         active = self.runs.active_run(project_id)
         if active:
             meta["active_run_id"] = active
+            st = self.runs.get(active)
+            if st is not None:  # the in-memory snapshot is fresher than the last mirrored project_meta.json write
+                meta["live_telemetry"] = dict(st.telemetry)
         return meta
 
     # ------------------------------------------------------------------------------- projects
@@ -800,12 +803,30 @@ class ProjectService:
             "status": "RUNNING" if terminal is None else terminal.event_type.upper(),
             "event_count": len(events),
         }
+        out.update(self._run_snapshot(state, events, terminal))
         if terminal is not None:
             out["result"] = terminal.data
         elif state is None:
             out["status"] = "RUN_FAILED"
             out["result"] = {"code": "RUN_INTERRUPTED", "message": "Server restarted mid-run; no result recorded.", "hint": "Start the run again."}
         return out
+
+    @staticmethod
+    def _run_snapshot(state: Any, events: list[Any], terminal: Any) -> dict[str, Any]:
+        """Full HUD snapshot of a run: the live in-memory one while it runs, else rebuilt from its persisted events."""
+        keys = ("cycle", "max_cycles", "spent_usd", "reserved_usd", "cap_usd", "stage")
+        if state is not None and terminal is None:
+            snap = {k: state.telemetry.get(k) for k in keys}
+            return {**snap, "event_count": len(events)}
+        snap = {"cycle": 0, "max_cycles": 0, "spent_usd": 0.0, "reserved_usd": 0.0, "cap_usd": 0.0, "stage": "Understand"}
+        for e in events:  # replay in order: the latest value of each field wins; the terminal event is authoritative
+            if e.event_type in ("run_started", "cycle_started", "telemetry", "budget_update") or e.terminal:
+                for k in keys:
+                    if isinstance(e.data, dict) and k in e.data:
+                        snap[k] = e.data[k]
+        if terminal is not None:
+            snap["reserved_usd"] = 0.0
+        return snap
 
     # ----------------------------------------------------------------------- artifacts & tools
     def _results(self, project_id: str) -> dict[str, Any] | None:

@@ -418,17 +418,31 @@ class LiveVerificationPipeline:
                 payload["substage"] = sub
         self.emit("step_log", payload)
 
-    def _telemetry(self, gov: BudgetGovernor, cycle: int, lock: RunLock, meta: AdaptiveMetaController, delta_p: float) -> None:
+    def _telemetry(
+        self, gov: BudgetGovernor, cycle: int, lock: RunLock, meta: AdaptiveMetaController, delta_p: float,
+        stage: str | None = None, substage: str | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "cycle": cycle,
+            "max_cycles": lock.max_cycles,
+            "spent_usd": round(gov.spent_usd, 6),
+            "reserved_usd": round(gov.held_usd, 6),
+            "cap_usd": lock.budget_cap_usd,
+            "mode": meta.current_mode.value,
+            "delta_p": round(delta_p, 4),
+        }
+        if stage:
+            payload["stage"] = stage
+        if substage and self._hybrid_run:  # default-off (non-hybrid) event streams carry no sub-stage metadata (test_h8 invariant)
+            payload["substage"] = substage
+        self.emit("telemetry", payload)
+
+    def _live_budget(self, gov: BudgetGovernor, cycle: int, lock: RunLock, meta: AdaptiveMetaController, stage: str) -> None:
+        """BudgetGovernor change hook: spend and reservations reach the HUD the instant a hold / settle / release happens."""
+        self._telemetry(gov, cycle, lock, meta, 0.0, stage=stage)
         self.emit(
-            "telemetry",
-            {
-                "cycle": cycle,
-                "max_cycles": lock.max_cycles,
-                "spent_usd": round(gov.spent_usd, 6),
-                "cap_usd": lock.budget_cap_usd,
-                "mode": meta.current_mode.value,
-                "delta_p": round(delta_p, 4),
-            },
+            "budget_update",
+            {"cycle": cycle, "spent_usd": round(gov.spent_usd, 6), "reserved_usd": round(gov.held_usd, 6), "cap_usd": lock.budget_cap_usd},
         )
 
     # --------------------------------------------------------------------------------- main entry
@@ -478,6 +492,13 @@ class LiveVerificationPipeline:
             )
         gam = float(gam or 0.0)
         self.db.set_metadata("init_lock", lock.as_dict(), tag=SealTag.INIT_LOCK)
+        self._step(
+            "Understand",
+            "completed",
+            f"INIT_LOCK sealed ({init_seal[:12]}); {lock.feedstock} -> {lock.product}; native Rust runtime {status['version']}; "
+            f"budget cap ${lock.budget_cap_usd:.2f}",
+            0,
+        )
 
         # ---- Stage 2a: Diagnose / global bound (zero tokens, before any provider or budget object exists) ----
         self._step("Diagnose", "active", "Candidate-independent global-bound proof over the sealed reaction superset", 0)
@@ -499,22 +520,18 @@ class LiveVerificationPipeline:
             )
         self._step("Diagnose", "completed" if gb.status != GLOBAL_CERTIFIED else "warning", f"Global bound: {gb.status} - {gb.detail}", 0)
         gov = BudgetGovernor(self.db, cap_usd=lock.budget_cap_usd)
+        meta = AdaptiveMetaController()
+        cur_cycle = [1]
+        live_stage = ["Propose"]
+        gov.set_on_change(lambda g: self._live_budget(g, cur_cycle[0], lock, meta, live_stage[0]))
         try:
             provider = self.provider_factory(gov)
         except ProviderError as exc:
             raise PipelineError(exc.code, exc.message, exc.hint) from exc
-        cur_cycle = [1]
         if hasattr(provider, "bind_run_hooks"):  # live providers stream: throttled heartbeats + mid-call cooperative cancel
             provider.bind_run_hooks(  # type: ignore[attr-defined]
                 progress=lambda msg: self._step("Propose", "progress", msg, cur_cycle[0]), cancel=control.cancel
             )
-        self._step(
-            "Understand",
-            "completed",
-            f"INIT_LOCK sealed ({init_seal[:12]}); {lock.feedstock} -> {lock.product}; native Rust runtime {status['version']}; "
-            f"budget cap ${lock.budget_cap_usd:.2f}",
-            0,
-        )
 
         # ---- Stage 2: Diagnose (zero-token pack lookups) --------------------------------------
         self._step("Diagnose", "active", "Sealed supply-envelope, baseline and carbon-ceiling lookup", 0)
@@ -538,7 +555,6 @@ class LiveVerificationPipeline:
         compiler = EpochContextCompiler(block_a, refresh_interval_k=4)
         ledger = RefutationLedger(self.db)
         tree = HypothesisTree(self.db, k_elites=32)
-        meta = AdaptiveMetaController()
         outcome = RunOutcome(
             verdict=AbsorbingVerdict.INCONCLUSIVE_UNVERIFIED.value,
             exit_code=int(VERDICT_EXIT_CODE[AbsorbingVerdict.INCONCLUSIVE_UNVERIFIED]),
@@ -568,7 +584,7 @@ class LiveVerificationPipeline:
             n_inh = ledger.inherit(control.inherited.get("refutations", []), str(control.inherited.get("parent_project_id", "parent")))
             seen_sigs = list(control.inherited.get("seen_signatures", []))
             ledger.ban_signatures(seen_sigs)
-            self._step("Understand", "completed", f"Inherited {n_inh} sealed refutation(s) and {len(seen_sigs)} refuted signature(s) from the parent revision", 0)
+            self._step("Diagnose", "completed", f"Inherited {n_inh} sealed refutation(s) and {len(seen_sigs)} refuted signature(s) from the parent revision", 0)
         if control.resume:
             cp = self.db.latest_checkpoint()
             st = (cp or {}).get("payload", {}).get("resume_state")
@@ -584,7 +600,7 @@ class LiveVerificationPipeline:
             start_cycle, pending = int(st["next_cycle"]), st.get("pending")
             ledger.ban_signatures(seen_sigs)
             outcome.cycles = start_cycle
-            self._step("Understand", "completed", f"Resumed from checkpoint: continuing at CEGIS cycle {start_cycle + 1}/{lock.max_cycles}", 0)
+            self._step("Diagnose", "completed", f"Resumed from checkpoint: continuing at CEGIS cycle {start_cycle + 1}/{lock.max_cycles}", 0)
             if start_cycle >= lock.max_cycles and pending is None:
                 raise PipelineError("NOTHING_TO_RESUME", "All CEGIS cycles of the lock were already used.", "Start a new run instead.")
 
@@ -595,11 +611,17 @@ class LiveVerificationPipeline:
                 "cycle_log": outcome.cycle_log, "refutations": outcome.refutations, "tokens": tokens,
             }
 
+        # a resumed run starts the HUD at its restored spend, on the cycle of the parked candidate (never one behind it)
+        self._telemetry(gov, start_cycle + (1 if pending is not None else 0), lock, meta, 0.0, stage="Diagnose")
         for cycle in range(start_cycle, lock.max_cycles):
             outcome.cycles = cycle + 1
             if control.cancel():
                 self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, pending)})
                 raise RunInterrupted("stopped", {"cycle": cycle, "reason": "stop requested between cycles"})
+            cur_cycle[0] = cycle + 1  # 1-indexed: the HUD never sits at "Cycle 0" while a Propose is in flight
+            live_stage[0] = "Propose"
+            self.emit("cycle_started", {"cycle": cycle + 1, "max_cycles": lock.max_cycles, "stage": "Propose", **({"substage": "stage_a"} if self._hybrid_run else {})})
+            self._telemetry(gov, cycle + 1, lock, meta, 0.0, stage="Propose", substage="stage_a")
             brief = compiler.compile(cycle, world, active_rss)
             user = build_stage_a_user(
                 brief.block_b_epoch_world_model, brief.block_c_active_rss, cycle, lock.max_cycles, render_history(history)

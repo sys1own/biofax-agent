@@ -332,6 +332,23 @@ class RunState:
         self.cancel = threading.Event()
         self.done = threading.Event()
         self.result: dict[str, Any] = {}
+        # live HUD snapshot (cycle / spend / reservation / stage): what GET /runs/{id} and a reloaded browser need mid-run
+        self.telemetry: dict[str, Any] = {
+            "cycle": 0, "max_cycles": 0, "spent_usd": 0.0, "reserved_usd": 0.0, "cap_usd": 0.0, "stage": "Understand",
+            "status": "RUNNING", "event_count": 0,
+        }
+
+
+def _ledger_spent(pdir: Path) -> float:
+    """Settled spend straight from the run's hash-chained ledger (0.0 when there is none): the truth after any crash."""
+    db_path = pdir / "state.db"
+    if not db_path.exists():
+        return 0.0
+    try:
+        with StateDB(db_path) as db:
+            return float(db.billing_total_usd())
+    except Exception:  # noqa: BLE001  (a locked / corrupt ledger must not mask the original failure)
+        return 0.0
 
 
 class RunManager:
@@ -382,22 +399,75 @@ class RunManager:
             state = RunState(run_id, project_id)
             self._runs[run_id] = state
             self._active[project_id] = run_id
-        self.broker.publish(run_id, "run_started", {"run_id": run_id, "project_id": project_id, "mode": "EXPLORE",
-                                                     "cap_usd": lock.budget_cap_usd, "max_cycles": lock.max_cycles,
-                                                     "resumed": resume, "started_at": time.time()})
-        self._update_meta(project_id, lambda m: m.update(status="RUNNING", last_run_id=run_id, recent_logs=[], error=None,
-                                                         awaiting=None, run_count=lock.attempt))
-        threading.Thread(target=self._execute, args=(state, pdir, lock, resume, approved), name=f"biofax-{run_id}", daemon=True).start()
+        initial_spent, initial_cycle = 0.0, 0
+        carried_logs: list[dict[str, Any]] = []
+        if resume:  # a resumed run continues the same ledger: the HUD restarts at the restored spend / cycle, never at 0
+            initial_spent = _ledger_spent(pdir)
+            try:
+                with StateDB(pdir / "state.db") as db:
+                    cp = db.latest_checkpoint()
+                st = ((cp or {}).get("payload") or {}).get("resume_state") or {}
+                # a parked (already-paid) candidate belongs to cycle next_cycle + 1: the HUD resumes *on* that cycle, never one behind it
+                initial_cycle = int(st.get("next_cycle", 0)) + (1 if st.get("pending") else 0)
+            except Exception:  # noqa: BLE001
+                initial_cycle = 0
+        state.telemetry.update(cycle=initial_cycle, max_cycles=lock.max_cycles, spent_usd=round(initial_spent, 6), cap_usd=lock.budget_cap_usd)
+        ev = self.broker.publish(run_id, "run_started", {"run_id": run_id, "project_id": project_id, "mode": "EXPLORE",
+                                                         "cap_usd": lock.budget_cap_usd, "max_cycles": lock.max_cycles,
+                                                         "cycle": initial_cycle, "spent_usd": round(initial_spent, 6), "reserved_usd": 0.0,
+                                                         "resumed": resume, "started_at": time.time()})
+        if ev is not None:
+            state.telemetry["event_count"] = ev.event_id
+
+        def begin(m: dict[str, Any]) -> None:
+            if resume:
+                carried_logs.extend(m.get("recent_logs") or [])  # a resume keeps the log rows already shown
+            m.update(status="RUNNING", last_run_id=run_id, recent_logs=list(carried_logs), error=None, awaiting=None,
+                     run_count=lock.attempt, live_telemetry=dict(state.telemetry), **({"spent_usd": round(initial_spent, 6)} if resume else {}))
+
+        self._update_meta(project_id, begin)
+        threading.Thread(target=self._execute, args=(state, pdir, lock, resume, approved, carried_logs), name=f"biofax-{run_id}", daemon=True).start()
         return state
 
-    def _execute(self, state: RunState, pdir: Path, lock: RunLock, resume: bool = False, approved: frozenset[str] = frozenset()) -> None:
+    def _sync_meta(self, state: RunState, recent: list[dict[str, Any]]) -> None:
+        """Mirror the live snapshot into project_meta.json so a reload / second client sees the real cycle and spend mid-run."""
+        snap, rows = dict(state.telemetry), list(recent)
+        try:
+            self._update_meta(state.project_id, lambda m: m.update(live_telemetry=snap, recent_logs=rows, spent_usd=snap["spent_usd"]))
+        except OSError:
+            pass
+
+    def _terminal_fields(self, state: RunState, spent: float, stage: str | None = None) -> dict[str, Any]:
+        """The full HUD snapshot every terminal event carries (so the UI never has to guess cycle / cap / spend)."""
+        t = state.telemetry
+        return {"cycle": t["cycle"], "max_cycles": t["max_cycles"], "spent_usd": round(spent, 6), "reserved_usd": 0.0,
+                "cap_usd": t["cap_usd"], "stage": stage or t["stage"], "timestamp": time.strftime("%H:%M:%S", time.gmtime())}
+
+    def _execute(
+        self, state: RunState, pdir: Path, lock: RunLock, resume: bool = False, approved: frozenset[str] = frozenset(),
+        carried_logs: list[dict[str, Any]] | None = None,
+    ) -> None:
         run_id = state.run_id
-        recent: list[dict[str, Any]] = []
+        recent: list[dict[str, Any]] = list(carried_logs or [])
 
         def emit(event_type: str, data: dict[str, Any]) -> None:
             ev = self.broker.publish(run_id, event_type, data)
+            tele = event_type in ("telemetry", "budget_update", "cycle_started")
+            if tele:
+                for k in ("cycle", "max_cycles", "spent_usd", "reserved_usd", "cap_usd", "stage"):
+                    if k in data:
+                        state.telemetry[k] = data[k]
+            if ev is not None:
+                state.telemetry["event_count"] = ev.event_id
             if ev is not None and event_type == "step_log" and data.get("status") != "progress":  # heartbeats are live-only
-                recent.append({"event_id": ev.event_id, **data})
+                recent.append({"event_id": ev.event_id, "run_id": run_id, **data})
+                if isinstance(data.get("stage"), str):
+                    state.telemetry["stage"] = data["stage"]
+                if isinstance(data.get("cycle"), int) and data["cycle"] > int(state.telemetry["cycle"]):
+                    state.telemetry["cycle"] = data["cycle"]
+                tele = True
+            if tele:
+                self._sync_meta(state, recent)
 
         try:
             loader = self.live.loader()
@@ -411,8 +481,8 @@ class RunManager:
                 except RunInterrupted as ri:
                     self._interrupted(state, pdir, recent, ri, db.billing_total_usd())
                     return
-                except (PipelineError, ProviderError, PreflightRefusalError):
-                    state.result = {"spent_usd": db.billing_total_usd()}
+                except BaseException:
+                    state.result = {"spent_usd": db.billing_total_usd()}  # any failure keeps the real settled spend
                     raise
             art = write_artifacts(pdir, run_id, outcome, loader)
             res = art["results"]
@@ -424,10 +494,14 @@ class RunManager:
                     log.error("sim_archive auto-seal failed for %s:\n%s", run_id, traceback.format_exc())
                     simulator = {"ready": False, "error": f"{type(exc).__name__}: {exc}"}
 
+            term = self._terminal_fields(state, outcome.spent_usd, "Evaluate")
+            term["cycle"] = max(int(term["cycle"]), int(outcome.cycles))
+
             def done(meta: dict[str, Any]) -> None:
                 meta.update(
                     status=outcome.verdict, last_run_id=run_id, dossier_seal=art["dossier_seal"], recent_logs=recent,
                     spent_usd=outcome.spent_usd, cycles=outcome.cycles, pareto_points=outcome.pareto, error=None,
+                    live_telemetry={**state.telemetry, **term, "status": outcome.verdict},
                 )
                 if simulator is not None:
                     meta["simulator"] = simulator
@@ -440,6 +514,7 @@ class RunManager:
                 run_id, "run_completed",
                 {"run_id": run_id, "verdict": outcome.verdict, "certification_scope": CERT_SCOPE_PATHWAY_ONLY, "exit_code": outcome.exit_code, "dossier_seal": art["dossier_seal"],
                  "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "cycles": res["cycles"], "tokens": outcome.tokens,
+                 "cycle": term["cycle"], "max_cycles": term["max_cycles"], "reserved_usd": 0.0, "stage": "Evaluate", "timestamp": term["timestamp"],
                  **({"simulator": simulator} if simulator is not None else {}),
                  **({"hybrid": {"status": res["hybrid"]["status"], "domain": res["hybrid"]["domain"],
                                 "coupling_mode": res["hybrid"]["coupling_mode"]}} if "hybrid" in res else {})},
@@ -463,19 +538,21 @@ class RunManager:
             awaiting = {"run_id": run_id, "digest": ri.payload["digest"], "assumptions": ri.payload["assumptions"]}
             state.status = "AWAITING_ASSUMPTIONS"
             self._update_meta(state.project_id, lambda m: m.update(
-                status="AWAITING_ASSUMPTIONS", awaiting=awaiting, recent_logs=recent, spent_usd=spent, error=None))
+                status="AWAITING_ASSUMPTIONS", awaiting=awaiting, recent_logs=recent, spent_usd=spent, error=None,
+                live_telemetry={**state.telemetry, **self._terminal_fields(state, spent), "status": "AWAITING_ASSUMPTIONS"}))
             self._release(state)
-            self.broker.publish(run_id, "awaiting_assumptions", {**awaiting, "spent_usd": spent, "cycle": ri.payload.get("cycle", 0) + 1}, terminal=True)
+            self.broker.publish(run_id, "awaiting_assumptions", {**awaiting, **self._terminal_fields(state, spent), "cycle": ri.payload.get("cycle", 0) + 1}, terminal=True)
         else:
             state.status = "RUN_PAUSED"
             self._update_meta(state.project_id, lambda m: m.update(
-                status="RUN_PAUSED", awaiting=None, recent_logs=recent, spent_usd=spent, error=None))
+                status="RUN_PAUSED", awaiting=None, recent_logs=recent, spent_usd=spent, error=None,
+                live_telemetry={**state.telemetry, **self._terminal_fields(state, spent), "status": "RUN_PAUSED"}))
             try:
                 append_progress_log(pdir, ri.payload.get("cycle", 0) + 1, f"Run {run_id} stopped by user at a checkpoint (resumable); settled ${spent:.6f}")
             except OSError:
                 pass
             self._release(state)
-            self.broker.publish(run_id, "run_paused", {"run_id": run_id, "reason": "stopped", "spent_usd": spent,
+            self.broker.publish(run_id, "run_paused", {"run_id": run_id, "reason": "stopped", **self._terminal_fields(state, spent),
                                                        "cycle": ri.payload.get("cycle", 0) + 1, "resumable": True}, terminal=True)
         state.result = {"spent_usd": spent, "paused": ri.kind}
 
@@ -486,20 +563,22 @@ class RunManager:
                 self._active.pop(state.project_id, None)
 
     def _fail(self, state: RunState, pdir: Path, recent: list[dict[str, Any]], code: str, message: str, hint: str) -> None:
-        spent = float(state.result.get("spent_usd", 0.0))
+        spent = max(float(state.result.get("spent_usd", 0.0)), _ledger_spent(pdir))  # the ledger is the truth, whatever raised
         state.status = "RUN_FAILED"
         state.result = {"code": code, "message": message, "hint": hint, "spent_usd": spent}
-        recent.append({"event_id": None, "timestamp": time.strftime("%H:%M:%S", time.gmtime()), "cycle": 0, "stage": "SYSTEM",
+        term = self._terminal_fields(state, spent)
+        error = {"code": code, "message": message, "hint": hint}
+        # status first (a client that reacts to the terminal event must already see RUN_FAILED), then free the slot, then publish
+        self._update_meta(state.project_id, lambda m: m.update(
+            status="RUN_FAILED", error=error, recent_logs=list(recent), spent_usd=spent, live_telemetry={**state.telemetry, **term, "status": "RUN_FAILED"}))
+        self._release(state)
+        ev = self.broker.publish(state.run_id, "run_failed", {"run_id": state.run_id, "code": code, "message": message, "hint": hint, **term}, terminal=True)
+        # the log row carries the real event id, so the UI's SSE replay of run_failed and this persisted row are one row, not two
+        recent.append({"event_id": ev.event_id if ev is not None else None, "run_id": state.run_id, "timestamp": term["timestamp"], "cycle": term["cycle"], "stage": "SYSTEM",
                        "status": "error", "message": f"{code}: {message}"})
+        rows = list(recent)
+        self._update_meta(state.project_id, lambda m: m.update(recent_logs=rows))
         try:
             append_progress_log(pdir, 0, f"Run {state.run_id} FAILED ({code}): {message}")
         except OSError:
             pass
-        self._update_meta(state.project_id, lambda m: m.update(
-            status="RUN_FAILED", error={"code": code, "message": message, "hint": hint}, recent_logs=recent, spent_usd=spent))
-        self._release(state)
-        self.broker.publish(
-            state.run_id, "run_failed",
-            {"run_id": state.run_id, "code": code, "message": message, "hint": hint, "spent_usd": spent},
-            terminal=True,
-        )

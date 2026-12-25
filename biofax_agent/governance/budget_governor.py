@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,23 @@ class BudgetGovernor:
         reconcile_orphaned_holds(db)
         self.spent_usd = db.billing_total_usd()
         self._held: dict[str, float] = {}
+        self._on_change: Callable[[BudgetGovernor], None] | None = None
+
+    def set_on_change(self, cb: Callable[[BudgetGovernor], None] | None) -> None:
+        """Register a callback fired after every hold / settle / release / charge (spend and reservations are live, not end-of-stage).
+
+        The callback is observational: an exception inside it can never affect the ledger or the cap, so it is swallowed.
+        """
+        self._on_change = cb
+
+    def _notify(self) -> None:
+        cb = self._on_change
+        if cb is None:
+            return
+        try:
+            cb(self)
+        except Exception:  # noqa: BLE001  (telemetry must never break billing)
+            pass
 
     @property
     def search_cap_usd(self) -> float:
@@ -107,6 +125,7 @@ class BudgetGovernor:
                 "spent_usd": round(self.spent_usd, 6),
             }
         )
+        self._notify()
         return True
 
     def reserve(self, worst_case_usd: float, role: str = "SEARCH") -> bool:
@@ -136,6 +155,7 @@ class BudgetGovernor:
             }
         )
         self._held[hold_id] = amount
+        self._notify()
         return hold_id
 
     def release(self, hold_id: str | None, reason: str = "settled") -> None:
@@ -144,6 +164,7 @@ class BudgetGovernor:
             return
         self._held.pop(hold_id)
         self.db.append_billing({"kind": KIND_RELEASE, "hold_id": hold_id, "reason": reason, "settled": False, "amount_usd": 0.0})
+        self._notify()
 
     def settle(
         self,
@@ -177,4 +198,5 @@ class BudgetGovernor:
         if usage:
             payload["usage"] = usage
         self.db.append_billing(payload)
+        self._notify()
         return self.spent_usd

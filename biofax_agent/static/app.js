@@ -8,6 +8,7 @@ const state = {
   lastTrashedId: null,
   seenLogIds: new Set(),
   logCount: 0,
+  telemetry: { cycle: 0, max_cycles: 0, spent_usd: 0, reserved_usd: 0, cap_usd: 0 },
   elapsedTimer: null,
   elapsedStartMs: 0,
   eventSource: null,
@@ -169,7 +170,8 @@ function clearLiveLogs() {
 function appendLogEntry(entry) {
   const box = document.getElementById("live-log-entries");
   if (!box) return;
-  const dedupKey = entry.event_id != null ? `sse:${entry.event_id}` : null;
+  // event ids restart at 1 for every run id (a resumed run is a new run), so the key is scoped by run: events 1..K of a resume are never dropped
+  const dedupKey = entry.event_id != null ? `sse:${entry.run_id || state.activeRunId || "static"}:${entry.event_id}` : null;
   if (dedupKey && state.seenLogIds.has(dedupKey)) return;
   if (dedupKey) state.seenLogIds.add(dedupKey);
 
@@ -223,7 +225,7 @@ function appendLogEntry(entry) {
   }
   box.appendChild(row);
 
-  state.logCount += 1;
+  if (status !== "progress") state.logCount += 1; // live-only heartbeats are not steps: the badge must not shift on reload
   const cnt = document.getElementById("live-log-count");
   if (cnt) cnt.textContent = `${state.logCount} ${state.logCount === 1 ? "step" : "steps"}`;
 
@@ -256,12 +258,35 @@ function showRunError(err) {
 
 function setTelemetry(t) {
   if (!t) return;
+  if (t.reset) state.telemetry = { cycle: 0, max_cycles: 0, spent_usd: 0, reserved_usd: 0, cap_usd: 0 };
+  for (const k of ["cycle", "max_cycles", "spent_usd", "reserved_usd", "cap_usd"]) {
+    if (t[k] != null && Number.isFinite(Number(t[k]))) state.telemetry[k] = Number(t[k]);
+  }
+  const cur = state.telemetry;
   const cyc = document.getElementById("telemetry-cycles");
   const spend = document.getElementById("telemetry-spend");
   const mode = document.getElementById("telemetry-mode");
-  if (cyc && t.cycle != null) cyc.textContent = t.max_cycles ? `Cycle ${t.cycle}/${t.max_cycles}` : `Cycle ${t.cycle}`;
-  if (spend && t.spent_usd != null) spend.textContent = `$${Number(t.spent_usd).toFixed(4)} / $${Number(t.cap_usd ?? 0).toFixed(2)}`;
+  if (cyc) cyc.textContent = cur.max_cycles ? `Cycle ${cur.cycle}/${cur.max_cycles}` : `Cycle ${cur.cycle}`;
+  if (spend) {
+    spend.textContent = `$${cur.spent_usd.toFixed(4)} / $${cur.cap_usd.toFixed(2)}`;
+    spend.title = cur.reserved_usd > 0 ? `settled $${cur.spent_usd.toFixed(4)}; $${cur.reserved_usd.toFixed(4)} reserved for in-flight calls` : "settled spend / hard cap";
+  }
   if (mode && t.mode) mode.textContent = `MODE: ${t.mode}`;
+}
+
+// Project payloads carry the live snapshot (mid-run / paused / failed) and the sealed results (finished); either way the HUD must show
+// the real numbers on selection, never the previous project's and never a stale "Cycle 0 / $0.0000".
+function hydrateTelemetry(proj) {
+  const lt = proj.live_telemetry || null;
+  const res = proj.results || null;
+  const finished = res && !["RUNNING", "RUN_PAUSED", "RUN_FAILED", "AWAITING_ASSUMPTIONS"].includes(String(proj.status));
+  if (finished) setTelemetry({ reset: true, cycle: res.cycles, max_cycles: lt ? lt.max_cycles : 0, spent_usd: res.spent_usd, cap_usd: res.cap_usd });
+  else if (lt) setTelemetry({ reset: true, cycle: lt.cycle, max_cycles: lt.max_cycles, spent_usd: lt.spent_usd, reserved_usd: lt.reserved_usd, cap_usd: lt.cap_usd });
+  else setTelemetry({ reset: true, cycle: proj.cycles || 0, spent_usd: proj.spent_usd || 0, cap_usd: proj.budget_cap_usd || 0 });
+}
+
+function terminalTelemetry(d) {
+  setTelemetry({ cycle: d.cycle ?? d.cycles, max_cycles: d.max_cycles, spent_usd: d.spent_usd, reserved_usd: 0, cap_usd: d.cap_usd });
 }
 
 function closeEventSource() {
@@ -396,12 +421,14 @@ function subscribeRunEvents(runId, projectId) {
       state.runStartMs = Math.min(Date.now(), Math.round(d.started_at * 1000));
       state.elapsedStartMs = state.runStartMs;
     }
-    setTelemetry({ cycle: 0, max_cycles: d.max_cycles, spent_usd: 0, cap_usd: d.cap_usd, mode: d.mode });
+    // a resumed run restores the ledger's spend and the next cycle; only a fresh run starts the HUD from zero
+    setTelemetry({ reset: !d.resumed, cycle: d.cycle ?? 0, max_cycles: d.max_cycles, spent_usd: d.spent_usd ?? 0, reserved_usd: 0, cap_usd: d.cap_usd, mode: d.mode });
   });
   es.addEventListener("step_log", (ev) => {
     const data = parse(ev);
     if (!data) return;
     appendLogEntry({ ...data, event_id: eid(ev) ?? data.event_id });
+    if (Number.isInteger(data.cycle) && data.cycle > state.telemetry.cycle && data.status !== "progress") setTelemetry({ cycle: data.cycle });
     if (data.substage) {
       state.hybridSub = data.substage;
       setHybridSubstage(data.substage);
@@ -412,6 +439,14 @@ function subscribeRunEvents(runId, projectId) {
     }
   });
   es.addEventListener("telemetry", (ev) => setTelemetry(parse(ev)));
+  es.addEventListener("cycle_started", (ev) => {
+    const d = parse(ev);
+    if (d) setTelemetry({ cycle: d.cycle, max_cycles: d.max_cycles });
+  });
+  es.addEventListener("budget_update", (ev) => {
+    const d = parse(ev);
+    if (d) setTelemetry({ cycle: d.cycle, spent_usd: d.spent_usd, reserved_usd: d.reserved_usd, cap_usd: d.cap_usd });
+  });
   es.addEventListener("run_completed", async (ev) => {
     const d = parse(ev) || {};
     endRun();
@@ -420,7 +455,7 @@ function subscribeRunEvents(runId, projectId) {
     if (String(d.verdict || "").startsWith("CERTIFIED") || coupledProof) setStageProgress("Evaluate", true);
     else setStageProgress("none", false, state.lastStage || "Evaluate");
     if (d.hybrid) setHybridSubstage(state.hybridSub || "PROCESS CHECK", d.hybrid.status === "PASS" || coupledProof ? "done" : "halted");
-    setTelemetry({ cycle: d.cycles, spent_usd: d.spent_usd, cap_usd: d.cap_usd });
+    terminalTelemetry(d);
     showRunError(null);
     if (projectId && state.activeProjectId === projectId) {
       await selectProject(projectId, { keepLogs: true });
@@ -431,6 +466,7 @@ function subscribeRunEvents(runId, projectId) {
     const d = parse(ev) || {};
     const halted = state.lastStage;
     endRun();
+    terminalTelemetry(d);
     setStageProgress("none", false, halted);
     if (state.hybridSub) setHybridSubstage(state.hybridSub, "halted");
     showRunError({ code: d.code, message: d.message, hint: d.hint });
@@ -442,6 +478,7 @@ function subscribeRunEvents(runId, projectId) {
     const d = parse(ev) || {};
     const halted = state.lastStage;
     endRun();
+    terminalTelemetry(d);
     state.pausedRunId = d.run_id;
     setStageProgress("none", false, halted);
     appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Run paused at cycle ${d.cycle} (settled $${Number(d.spent_usd).toFixed(4)}); use Resume to continue from the checkpoint` });
@@ -454,6 +491,7 @@ function subscribeRunEvents(runId, projectId) {
     const d = parse(ev) || {};
     const halted = state.lastStage;
     endRun();
+    terminalTelemetry(d);
     setStageProgress("none", false, halted);
     appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Paused: ${(d.assumptions || []).length} assumption(s) await your approval` });
     showAwaiting(d, projectId);
@@ -759,6 +797,11 @@ async function selectProject(projectId, opts = {}) {
   const switched = state.activeProjectId !== projectId;
   state.activeProjectId = projectId;
   if (switched) {
+    // the previous project's stream must not leak into this one (and a reload re-attaches only the project actually on screen)
+    closeEventSource();
+    state.activeRunId = null;
+    clearPersistedRun();
+    setProcessingState(false);
     // a pending "Approve Empirical Assumptions Ledger" card belongs to the previous project / form, never to this one (re-shown below
     // when THIS project is the one awaiting approval)
     hideAssumptionsCard();
@@ -775,10 +818,10 @@ async function selectProject(projectId, opts = {}) {
   renderParetoChart(proj.pareto_points);
   if (!opts.keepLogs) {
     clearLiveLogs();
-    if (Array.isArray(proj.recent_logs)) for (const entry of proj.recent_logs) appendLogEntry(entry);
+    if (Array.isArray(proj.recent_logs)) for (const entry of proj.recent_logs) appendLogEntry({ run_id: proj.last_run_id, ...entry });
   }
+  hydrateTelemetry(proj);
   if (proj.results) {
-    setTelemetry({ cycle: proj.results.cycles, spent_usd: proj.results.spent_usd, cap_usd: proj.results.cap_usd });
     if (proj.status === "CERTIFIED_FEASIBLE" || (proj.results.hybrid && proj.results.hybrid.status === "INFEASIBLE")) setStageProgress("Evaluate", true);
   }
   showRunError(proj.status === "RUN_FAILED" ? proj.error : null);
@@ -1381,8 +1424,10 @@ async function reattachActiveRun() {
       clearPersistedRun();
       return;
     }
-    clearLiveLogs();
-    subscribeRunEvents(runId, projectId);
+    if (state.activeRunId !== runId || !state.eventSource) { // selectProject may already have attached this very run: never a second stream
+      clearLiveLogs();
+      subscribeRunEvents(runId, projectId);
+    }
   } catch {
     clearPersistedRun();
   }
@@ -1614,6 +1659,8 @@ async function planWithFlash() {
     }, true);
     const baseline = composerSnapshot();
     const plan = await api("/api/v1/plan", { method: "POST", body: JSON.stringify(body) });
+    // the planner call is metered: its settled cost belongs on the HUD at once (it is the project's spend so far)
+    setTelemetry({ reset: true, spent_usd: Number(plan.planner_cost_usd) || 0, cap_usd: c.budget, reserved_usd: 0 });
     state.plan = { resp: plan, digest: plan.assumptions_digest || null, baseline, stale: false };
     if (plan.status === "NEEDS_CLARIFICATION") {
       renderPlanReview(plan);
@@ -1800,7 +1847,7 @@ async function launchRun({ digest = null } = {}) {
     if (digest) runBody.assumptions_digest = digest;
     const run = await api("/api/v1/runs", { method: "POST", body: JSON.stringify(runBody) });
     discardPlan();
-    setTelemetry({ cycle: 0, spent_usd: 0, cap_usd: cap, mode: "EXPLORE" });
+    setTelemetry({ reset: true, cycle: 0, spent_usd: 0, reserved_usd: 0, cap_usd: cap, mode: "EXPLORE" });
     await refreshProjects();
     subscribeRunEvents(run.run_id, proj.project_id);
   } catch (e) {
