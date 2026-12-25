@@ -444,3 +444,79 @@ def test_monotone_electrochemical_template_certifies_uniquely_with_a_sealed_encl
     res["hybrid"]["root_enclosure"]["max_roots"] = 7
     rp.write_text(json.dumps(res), encoding="utf-8")
     assert audit_workspace(h.pdir(pid))["ok"] is False
+
+
+# ----------------------------------------------------------------------------------- G8: continuous, support-audited MDF
+@pytest.fixture(scope="module")
+def mdf_case(tmp_path_factory: pytest.TempPathFactory) -> tuple[Any, dict[str, float], dict[Any, Any]]:
+    """A certified network, its LP optimum and its sealed cofactor pins."""
+    from biofax_agent.schemas.bioir import BioIR
+    from biofax_agent.sim.network_lp import build_flux_model, solve_lp
+
+    h = Harness(tmp_path_factory.mktemp("mdf"), [MIXED_ACID_NETWORK])
+    pid = h.project()
+    h.run(pid)
+    bioir = BioIR.model_validate(json.loads((h.pdir(pid) / "model" / "bioir.json").read_text(encoding="utf-8")))
+    lp = solve_lp(build_flux_model(bioir.symbol_table), {"EX_etoh_c": 1.0}, maximize=True)
+    pins = {(n, d): (lo, hi) for n, d, lo, hi in bioir.symbol_table.cofactor_ratio_bounds}
+    return bioir.symbol_table, lp["flux"], pins
+
+
+def _eet_like_flux(table: Any, flux: dict[str, float], magnitude: float) -> tuple[dict[str, float], str]:
+    """Run one flux-carrying internal reaction *against* its driving force at `magnitude` (the P2d thermodynamically wrong EET).
+
+    The reaction is the first one whose reversal is thermodynamically infeasible at a flux far above the cut-off, so the reference
+    value (>= min_flux) is a genuine refutation (MDF <= 0) and any smaller `magnitude` is the P2d situation."""
+    from biofax_agent.sim.network_lp import mdf_analysis
+
+    pins = {(n, d): (lo, hi) for n, d, lo, hi in table.cofactor_ratio_bounds}
+    for r in table.reactions:
+        if r.is_exchange or r.dg0_prime_kj_mol is None or abs(flux.get(r.rxn_id, 0.0)) <= 1e-3:
+            continue
+        out = dict(flux)
+        out[r.rxn_id] = -1.0 if flux[r.rxn_id] > 0 else 1.0
+        probe = mdf_analysis(table, out, ratio_pins=pins)
+        if probe["status"] == "OPTIMAL" and probe["mdf_kj_mol"] is not None and probe["mdf_kj_mol"] <= 1e-6:
+            out[r.rxn_id] = -magnitude if flux[r.rxn_id] > 0 else magnitude
+            return out, r.rxn_id
+    pytest.skip("no flux-carrying reaction of this network is thermodynamically infeasible when reversed")
+
+
+def test_mdf_support_discontinuity_guard(mdf_case: tuple[Any, dict[str, float], dict[Any, Any]]) -> None:
+    """G8: a thermodynamically wrong reaction at |flux| <= min_flux can no longer flip the verdict silently to a certified MDF > 0."""
+    from biofax_agent.sim.network_lp import MDF_MIN_FLUX, MDF_SUPPORT_FLOOR, mdf_analysis
+
+    table, flux, pins = mdf_case
+    base = mdf_analysis(table, flux, ratio_pins=pins)
+    assert base["status"] == "OPTIMAL" and base["mdf_kj_mol"] > 0
+    assert base["min_flux"] == MDF_MIN_FLUX and base["support_floor"] == MDF_SUPPORT_FLOOR  # the cut-off is a recorded parameter
+    assert base["support_sensitivity"]["status"] == "NO_BAND"
+
+    verdicts: dict[float, tuple[str, float]] = {}
+    for mag in (1e-3, 1e-5, 9.9e-7, 1e-7, 1e-9, 1e-11):
+        wrong, rid = _eet_like_flux(table, flux, mag)
+        r = mdf_analysis(table, wrong, ratio_pins=pins)
+        verdicts[mag] = (r["status"], r["mdf_kj_mol"])
+        # never a silently certified positive MDF once the reaction carries any nonzero flux against its driving force
+        assert not (r["status"] == "OPTIMAL" and r["mdf_kj_mol"] is not None and r["mdf_kj_mol"] > 1e-6), (mag, r)
+        if mag <= MDF_MIN_FLUX:
+            sens = r["support_sensitivity"]
+            assert r["status"] == "MDF_SUPPORT_DISCONTINUITY" and sens["sign_flip"] is True, (mag, r)
+            assert sens["mdf_nominal_kj_mol"] > 0 >= sens["mdf_extended_kj_mol"] and r["mdf_kj_mol"] == sens["mdf_extended_kj_mol"]
+            assert sens["band_reactions"][0]["rxn_id"] == rid and "MDF_SUPPORT_DISCONTINUITY" in r["reason"]
+    # the verdict is continuous across the cut-off: the extended value for a band flux equals the value above the cut-off
+    above, _ = _eet_like_flux(table, flux, 1e-3)
+    ref = mdf_analysis(table, above, ratio_pins=pins)["mdf_kj_mol"]
+    assert ref <= 1e-6 and abs(verdicts[1e-7][1] - ref) < 1e-6 and abs(verdicts[1e-9][1] - ref) < 1e-6
+
+    # an explicit, larger cut-off is honoured and recorded (a declared policy, not a hidden constant)
+    wrong, _ = _eet_like_flux(table, flux, 1e-4)
+    custom = mdf_analysis(table, wrong, ratio_pins=pins, min_flux=1e-3)
+    assert custom["min_flux"] == 1e-3 and custom["status"] == "MDF_SUPPORT_DISCONTINUITY"
+    # a band flux in the *right* direction (the same reaction at 1e-8, original sign) raises no false alarm
+    flux_ok = dict(flux)
+    rid = next(r.rxn_id for r in table.reactions if not r.is_exchange and r.dg0_prime_kj_mol is not None and abs(flux.get(r.rxn_id, 0.0)) > 1e-3)
+    flux_ok[rid] = 1e-8 if flux[rid] > 0 else -1e-8
+    tiny = mdf_analysis(table, flux_ok, ratio_pins=pins)
+    assert tiny["support_sensitivity"]["n_band_reactions"] == 1
+    assert tiny["status"] == "OPTIMAL" and tiny["support_sensitivity"]["status"] == "STABLE" and tiny["mdf_kj_mol"] > 0

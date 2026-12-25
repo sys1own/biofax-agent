@@ -67,6 +67,8 @@ def run_model_probe(bioir_json: dict[str, Any], lock: dict[str, Any], params: di
         )
         out["mdf_status"] = mdf["status"]
         out["mdf_kj_mol"] = round(mdf["mdf_kj_mol"], 6) if mdf.get("mdf_kj_mol") is not None else None
+        out["mdf_min_flux"] = mdf.get("min_flux")
+        out["mdf_support_sensitivity"] = (mdf.get("support_sensitivity") or {}).get("status")
         out["active_reactions"] = sum(1 for r in table.reactions if not r.is_exchange and abs(py["flux"].get(r.rxn_id, 0.0)) > 1e-9)
     st = native_status()
     out["native_runtime"] = st

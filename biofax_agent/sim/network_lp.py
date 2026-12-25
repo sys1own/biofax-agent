@@ -313,31 +313,18 @@ def find_exact_farkas_certificate(model: FluxModel) -> FarkasCertificate | None:
     )
 
 
-def mdf_analysis(
+MDF_MIN_FLUX = 1e-6  # default activity cut-off: a reaction with |flux| <= this is *not* an MDF constraint (a declared, recorded policy)
+MDF_SUPPORT_FLOOR = 1e-12  # below this a flux is numerically zero: the reaction is outside the primal support
+MDF_VERDICT_THRESHOLD_KJ_MOL = 1e-6  # the pipeline refutes an MDF at or below this
+
+
+def _mdf_over(
     table: FrozenBioSymbolTable,
     flux: dict[str, float],
-    ratio_pins: dict[tuple[str, str], tuple[float, float]] | None = None,
-    min_flux: float = 1e-6,
+    active: list[Any],
+    ratio_pins: dict[tuple[str, str], tuple[float, float]] | None,
 ) -> dict[str, Any]:
-    """Max-min driving force over reactions that carry flux, with pinned cofactor ratios.
-
-    Returns status UNAVAILABLE (never a made-up number) when any active internal reaction lacks dG0'.
-    """
-    active = [
-        r
-        for r in table.reactions
-        if not r.is_exchange and abs(flux.get(r.rxn_id, 0.0)) > min_flux
-    ]
-    if not active:
-        return {"status": "UNAVAILABLE", "reason": "no active internal reactions", "mdf_kj_mol": None}
-    missing = [r.rxn_id for r in active if r.dg0_prime_kj_mol is None]
-    if missing:
-        return {
-            "status": "UNAVAILABLE",
-            "reason": "missing dG0' for active reactions",
-            "missing_dg0": missing,
-            "mdf_kj_mol": None,
-        }
+    """Max-min driving force LP over exactly the reactions in `active` (all with a known dG0', direction taken from `flux`)."""
     sp_by_sym = {s.symbol: s for s in table.species}
     mets = sorted({sym for r in active for sym in r.stoichiometry if sym not in MDF_ACTIVITY_ONE})
     midx = {s: i for i, s in enumerate(mets)}
@@ -364,13 +351,97 @@ def mdf_analysis(
     res = solve_mdf_highs(dg0, rows, ln_bounds, temp_k=temp_k, cofactor_ratio_ln_bounds=pins)
     if res["status"] != "OPTIMAL":
         return {"status": res["status"], "reason": "MDF LP not optimal", "mdf_kj_mol": None}
-    shadows = {r.rxn_id: float(res["shadow_prices"][i]) for i, r in enumerate(active)}
-    bottlenecks = [active[i].rxn_id for i in res["bottleneck_indices"]]
     return {
         "status": "OPTIMAL",
         "mdf_kj_mol": float(res["mdf_kj_mol"]),
-        "bottleneck_reactions": bottlenecks,
-        "shadow_prices": shadows,
+        "bottleneck_reactions": [active[i].rxn_id for i in res["bottleneck_indices"]],
+        "shadow_prices": {r.rxn_id: float(res["shadow_prices"][i]) for i, r in enumerate(active)},
         "pinned_ratios": pinned_present,
-        "n_active_reactions": len(active),
     }
+
+
+def mdf_analysis(
+    table: FrozenBioSymbolTable,
+    flux: dict[str, float],
+    ratio_pins: dict[tuple[str, str], tuple[float, float]] | None = None,
+    min_flux: float = MDF_MIN_FLUX,
+    support_floor: float = MDF_SUPPORT_FLOOR,
+) -> dict[str, Any]:
+    """Max-min driving force over reactions that carry flux, with pinned cofactor ratios.
+
+    `min_flux` (the activity cut-off) and `support_floor` are explicit parameters and are recorded in the result (G8): MDF depends on
+    the *sign pattern* of the fluxes, not their magnitude, so the cut-off is a numerical policy that must never decide a verdict
+    silently. `support_sensitivity` re-solves the MDF LP with every reaction in the band `(support_floor, min_flux]` included
+    (adding reactions can only lower the MDF): if that flips the verdict (nominal MDF above the verdict threshold, extended MDF at or
+    below it) the status is `MDF_SUPPORT_DISCONTINUITY` and `mdf_kj_mol` is the *extended* (conservative) value, never the nominal.
+
+    Returns status UNAVAILABLE (never a made-up number) when any active internal reaction lacks dG0'.
+    """
+    policy = {
+        "min_flux": float(min_flux), "support_floor": float(support_floor),
+        "verdict_threshold_kj_mol": MDF_VERDICT_THRESHOLD_KJ_MOL,
+    }
+    internal = [r for r in table.reactions if not r.is_exchange]
+    active = [r for r in internal if abs(flux.get(r.rxn_id, 0.0)) > min_flux]
+    band = [r for r in internal if support_floor < abs(flux.get(r.rxn_id, 0.0)) <= min_flux]
+    if not active:
+        return {"status": "UNAVAILABLE", "reason": "no active internal reactions", "mdf_kj_mol": None, **policy}
+    missing = [r.rxn_id for r in active if r.dg0_prime_kj_mol is None]
+    if missing:
+        return {
+            "status": "UNAVAILABLE",
+            "reason": "missing dG0' for active reactions",
+            "missing_dg0": missing,
+            "mdf_kj_mol": None,
+            **policy,
+        }
+    nominal = _mdf_over(table, flux, active, ratio_pins)
+    if nominal["status"] != "OPTIMAL":
+        return {"status": nominal["status"], "reason": nominal["reason"], "mdf_kj_mol": None, **policy}
+    out: dict[str, Any] = {
+        "status": "OPTIMAL",
+        "mdf_kj_mol": nominal["mdf_kj_mol"],
+        "bottleneck_reactions": nominal["bottleneck_reactions"],
+        "shadow_prices": nominal["shadow_prices"],
+        "pinned_ratios": nominal["pinned_ratios"],
+        "n_active_reactions": len(active),
+        **policy,
+    }
+    sens: dict[str, Any] = {
+        "status": "NO_BAND", "band_reactions": [], "n_band_reactions": 0, "mdf_nominal_kj_mol": nominal["mdf_kj_mol"],
+        "mdf_extended_kj_mol": None, "sign_flip": False,
+    }
+    if band:
+        sens["status"] = "STABLE"
+        sens["n_band_reactions"] = len(band)
+        sens["band_reactions"] = [
+            {"rxn_id": r.rxn_id, "flux": float(flux[r.rxn_id]), "dg0_prime_kj_mol": None if r.dg0_prime_kj_mol is None else float(r.dg0_prime_kj_mol)}
+            for r in band
+        ]
+        unassessed = [r.rxn_id for r in band if r.dg0_prime_kj_mol is None]
+        sens["unassessed_missing_dg0"] = unassessed
+        extended = _mdf_over(table, flux, active + [r for r in band if r.dg0_prime_kj_mol is not None], ratio_pins)
+        if extended["status"] != "OPTIMAL":
+            sens["status"] = "INCONCLUSIVE_UNVERIFIED"  # the extended LP could not be solved: never certify on the nominal alone
+            sens["reason"] = f"extended MDF LP is {extended['status']}"
+        else:
+            sens["mdf_extended_kj_mol"] = extended["mdf_kj_mol"]
+            thr = MDF_VERDICT_THRESHOLD_KJ_MOL
+            if nominal["mdf_kj_mol"] > thr and extended["mdf_kj_mol"] <= thr:
+                sens["status"] = "MDF_SUPPORT_DISCONTINUITY"
+                sens["sign_flip"] = True
+                out["status"] = "MDF_SUPPORT_DISCONTINUITY"
+                out["mdf_nominal_kj_mol"] = nominal["mdf_kj_mol"]
+                out["mdf_kj_mol"] = extended["mdf_kj_mol"]  # conservative: includes every nonzero-flux reaction
+                out["bottleneck_reactions"] = extended["bottleneck_reactions"]
+                out["shadow_prices"] = extended["shadow_prices"]
+                out["pinned_ratios"] = extended["pinned_ratios"]
+                out["reason"] = (
+                    f"MDF_SUPPORT_DISCONTINUITY: the MDF verdict flips from {nominal['mdf_kj_mol']:.4g} to {extended['mdf_kj_mol']:.4g} kJ/mol "
+                    f"when the {len(band)} reaction(s) with {support_floor:g} < |flux| <= {min_flux:g} are counted "
+                    f"({', '.join(r.rxn_id for r in band)}); the activity cut-off alone would decide it"
+                )
+    if unassessed_note := (sens.get("unassessed_missing_dg0") or None):
+        sens["note"] = f"band reaction(s) without dG0' cannot be assessed: {', '.join(unassessed_note)}"
+    out["support_sensitivity"] = sens
+    return out

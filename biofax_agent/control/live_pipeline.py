@@ -1019,7 +1019,11 @@ class LiveVerificationPipeline:
                 bottleneck_reactions=list(mdf.get("bottleneck_reactions", [])),
                 shadow_prices=dict(mdf.get("shadow_prices", {})),
                 pinned_cofactors=list(mdf.get("pinned_ratios", [])),
-                detail=f"MDF {mdf.get('mdf_kj_mol')} kJ/mol <= 0 at pinned cofactor ratios and concentration bounds",
+                detail=(
+                    str(mdf.get("reason"))  # G8: MDF_SUPPORT_DISCONTINUITY names the band reactions and both MDF values
+                    if mdf.get("status") == "MDF_SUPPORT_DISCONTINUITY"
+                    else f"MDF {mdf.get('mdf_kj_mol')} kJ/mol <= 0 at pinned cofactor ratios and concentration bounds"
+                ),
             )
             raise _CycleFailure(
                 "Simulate", [cert.detail],

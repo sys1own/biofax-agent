@@ -249,6 +249,13 @@ def spec_findings(results: dict[str, Any]) -> list[str]:
         out.append(f"Maximum verified product flux: {results['product_flux']:.6g} mmol/gDW/h.")
     if results.get("mdf", {}).get("mdf_kj_mol") is not None:
         out.append(f"MDF at pinned cofactor ratios: {results['mdf']['mdf_kj_mol']:.4g} kJ/mol (conditional on LLM-inferred ΔG°′).")
+        sens = results["mdf"].get("support_sensitivity") or {}
+        if sens:
+            out.append(
+                f"MDF activity cut-off |flux| > {results['mdf'].get('min_flux'):g} (declared, sealed); support sensitivity: {sens.get('status')}"
+                + (f" ({sens.get('n_band_reactions')} reaction(s) in the band, extended MDF {sens.get('mdf_extended_kj_mol'):.4g} kJ/mol)" if sens.get("n_band_reactions") and sens.get("mdf_extended_kj_mol") is not None else "")
+                + "."
+            )
     if results.get("pareto"):
         pts = results["pareto"]
         out.append(f"Production–growth frontier: {pts[0]['v_prod']:.4g} mmol/gDW/h at mu=0 down to {pts[-1]['v_prod']:.4g} at mu={pts[-1]['mu']:.3g} h⁻¹.")
