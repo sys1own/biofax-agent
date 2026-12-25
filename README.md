@@ -25,6 +25,8 @@ Biofax-Agent's answer is to split the work in two. The AI assistant proposes and
 - **Hard dollar spending limits.** Every AI call reserves its worst-case cost in advance against a cap you set; the run stops cleanly rather than overspending.
 - **Crash-resumable runs.** Progress is checkpointed to a local database, so an interrupted run can be picked up where it stopped.
 - **Tamper-evident audit reports.** Certified results are cryptographically sealed with BLAKE3, and a single changed byte makes the audit fail.
+- **Verified simulator archive.** A certified model is archived as a sealed, parity-checked simulator that you can query for free in the Simulator Workbench or export as a standalone Python, Rust or C++20 program.
+- **Optional hybrid coupled modeling (off by default).** A certified pathway can optionally be coupled to verified process-engineering equations (bioreactor transport, electrochemical cell, and three more domains) to size real hardware. Pure metabolic runs are unchanged and show none of this unless you switch it on (Section 6).
 
 ---
 
@@ -36,6 +38,7 @@ Biofax-Agent's answer is to split the work in two. The AI assistant proposes and
 | Operates only on six allow-listed benign industrial and model host profiles (Section 4) | Produces no plasmid maps, primers, or cloning designs |
 | Checks exact atom and charge balance, thermodynamics, and resource budgets | Produces no chemical synthesis recipes or wet-lab instructions |
 | Refuses out-of-scope or structurally impossible requests before any AI call is made | Does not certify that a pathway will actually express or function in a living cell |
+| Optionally couples a certified pathway to five allow-listed process-engineering domains (Section 6) | Never evaluates arbitrary user equations, extension packs or code; only a closed expression language is accepted |
 | Produces sealed mathematical evidence and formal infeasibility proofs | Does not replace experimental validation |
 
 Requests are screened before any paid AI call by a deterministic preflight check in `biofax_agent/control/preflight_scope.py`. It returns `REFUSED_UNSUITABLE` for a chassis outside the allow-list or a directive containing non-modeling terms (such as wet-lab protocol or pipetting language), and `REFUSED_IMPOSSIBLE` when the requested product carbon flux provably exceeds the carbon available from the declared feedstock uptake ceiling. Both refusals exit with code `3`.
@@ -64,14 +67,14 @@ Every candidate model must pass, in order:
 
 When a check fails, Biofax-Agent does not simply say no. The verifier returns a precise mathematical witness naming the exact cause: a missing proton `H<sup>+</sup>` in a specific reaction, the single uphill reaction that caps the thermodynamic driving force, or the enzyme that consumes an impossible share of the protein budget. The next cycle repairs that named cause instead of guessing again. If no repair can satisfy the locked constraints, the engine instead produces a formal proof that no valid route exists at all.
 
-### Explicit Handling of Empirical Assumptions (Approve Assumptions and Run)
+### Explicit Handling of Empirical Assumptions (Approve Assumptions & Run)
 
 There is a hard line between two kinds of statement:
 
 - **Pure mathematics** — exact conservation arithmetic and formal infeasibility proofs. These are certain, given the model.
 - **Empirical estimates** — predicted reaction energies `Δ<sub>r</sub>G′°` and predicted enzyme turnover speeds `k<sub>cat</sub>`. These are estimates with real uncertainty, typically handled over an interval such as `[μ − 2σ, μ + 2σ]`.
 
-Every empirical value that enters a model is isolated in an **assumptions ledger** and requires explicit human sign-off through the **Approve Assumptions and Run** button before certification can proceed, so a certified result always states plainly what it was conditioned on.
+Every empirical value that enters a model is isolated in an **assumptions ledger** and requires explicit human sign-off through the **Approve Assumptions & Run** button before certification can proceed, so a certified result always states plainly what it was conditioned on.
 
 ### The Three Project Documents
 
@@ -165,10 +168,25 @@ The `serve` command also accepts `--provider` (default `deepseek`), `--pricing`,
 
 1. **Choose a host chassis profile** from the Chassis Profile selector at the top right. Only the six allow-listed profiles appear.
 2. **Describe your modeling goal.** Fill the six-field interview (project name, aeration and batch regime, feedstock and uptake ceiling, target product, minimum growth `μ<sub>min</sub>`, and budget cap in dollars) plus the free-text directive. Click **Plan with Flash** (a real, metered Flash call) to review the structured constraints the planner derived and fill the form, or **Auto-fill and Run** to run with exactly the values you entered.
-3. **Approve assumptions.** Whenever empirical parameters enter the model, the amber assumptions ledger appears; review each entry and click **Approve Assumptions and Run**.
+3. **Approve assumptions.** Whenever empirical parameters enter the model, the amber assumptions ledger appears; review each entry and click **Approve Assumptions & Run**.
 4. **Monitor live progress.** The pipeline strip across the top of the workspace tracks the seven verification stages (Understand, Diagnose, Propose, Verify, Integrate, Simulate, Evaluate) alongside the cycle counter and settled spend against your cap. If the server stops mid-run, the project is shown as `RUN_FAILED` (`RUN_INTERRUPTED`); start the run again.
-5. **Inspect results** across the five Inspector tabs: **Pathway Dossier**, **Metabolic Spec**, **Progress and Tree Log**, **Pareto and Probe**, and **Audit and Export**.
-6. **Use the zero-token tools** after a run. Test new operating conditions instantly in the Pareto and Probe panel or with `/probe`, re-verify all cryptographic seals with `/audit`, and reach the download options with `/export`. These cost no AI tokens at all.
+5. **Pick an action mode if you are working on an existing project.** The left rail switches between **Auto** (create a project and run), **Resume**, **Iterate** (a linked revision that inherits the earlier refutations) and **Ask** (a read-only, zero-cost answer from the sealed results). Tag a project in the directive as `@project:<id>`.
+6. **Stop or resume if needed.** The **Stop** button asks the worker to pause cooperatively at the next checkpoint boundary (the run becomes `RUN_PAUSED`, with its settled spend preserved); **Resume** continues from that checkpoint and re-buys nothing.
+7. **Inspect results** across the five Inspector tabs: **Pathway Dossier**, **Metabolic Spec**, **Progress and Tree Log**, **Simulator Workbench**, and **Audit and Export**.
+8. **Use the zero-token tools** after a run. Probe new operating conditions instantly in the Simulator Workbench or with `/probe`, re-verify all cryptographic seals with `/audit`, and reach the download options with `/export`. These cost no AI tokens at all.
+
+### Live Processing Log
+
+While a run is active, a Processing Log under the pipeline strip streams every step as a row (time, status icon, stage, message). Long model calls show a single throttled heartbeat row (elapsed seconds and an estimated token count) instead of flooding the log. The log is fed by the server-sent event stream (SSE v2.0): every event has a numeric id, the stream replays from the start (or from `Last-Event-ID`), and the browser de-duplicates by id, so reloading the page mid-run shows the same rows once. A project that was busy when the server stopped is shown as `RUN_FAILED` with the code `RUN_INTERRUPTED`.
+
+### Simulator Workbench (Verified Simulator Archive)
+
+A project that reaches `CERTIFIED_FEASIBLE` and passes the offline audit is archived as a two-tier simulator, schema `biofax.sim_archive.v1`:
+
+- **Tier 1** is sealed automatically: the model specification and `SIM_ARCHIVE_MANIFEST.json` (BLAKE3 tags `0x30` to `0x34`) under `sim_archive/`. The project card then shows a **SIM READY** pill.
+- **Tier 2** is compiled on demand: a standalone Python, Rust or C++20 program, built in a bounded subprocess and accepted only after its 32-point differential parity check against the sealed model.
+
+The **Simulator Workbench** tab offers seven modes: **Point Probe**, **1D Sweep**, **2D Sweep**, **Bound Scan**, **Sensitivity**, **Trajectory** (enabled only for models with the dynamic archetype) and **Export and Build**. Every mode is zero-token. A query outside the certified INIT_LOCK region is still answered, but is labelled `OUT_OF_CERTIFIED_DOMAIN` in an amber banner with a one-click button to start a new verification run with those bounds. A tampered or stale archive is refused (`ARCHIVE_TAMPERED`, `ARCHIVE_STALE`) and the project is shown as `TAMPERED`.
 
 ### Slash Commands
 
@@ -181,13 +199,107 @@ Implemented in `biofax_agent/static/app.js`; all are zero-token.
 | `/dossier` | Open the sealed Pathway Dossier tab |
 | `/spec` | Open the unsealed Metabolic Spec tab |
 | `/log` | Open the Progress and Tree Log tab |
-| `/pareto` | Open the Pareto and Probe tab |
-| `/probe` | Run an instant zero-token point probe and show the result |
-| `/export` | Open the Audit and Export tab |
+| `/pareto` | Open the Simulator Workbench tab |
+| `/probe [glucose_uptake=N] [mu_min=N]` | Run an instant zero-token point probe (aliases `glc`, `uptake`, `mu`) |
+| `/sim status\|compile\|sweep\|scan` | Simulator Workbench actions: archive status, compile a target, 1D sweep, bound scan |
+| `/export sbml\|bundle\|sim [python\|rust\|cpp20]` | Download the SBML model, the audit bundle or a standalone simulator |
 
 ---
 
-## 6. Understanding Verdicts, Cost Protection, and Exports
+## 6. Optional Hybrid Coupled-Modeling Tasks
+
+### What hybrid tasks do, in plain English
+
+A pure metabolic run answers "is this pathway physically possible inside the cell?". A hybrid run goes one step further and asks "what kind of equipment would that certified pathway need?". It takes the numbers that were just certified (for example, how fast the cell makes the product) and feeds them through verified process-engineering equations (for example, how much oxygen the culture takes up and how much heat the cooling jacket must remove) to check the hardware limits you chose.
+
+Hybrid mode is **off by default** and optional. With it off, a run, its `run_manifest.json`, its results, the command line and the web page look exactly as described in the rest of this document, with no extra panels. You switch it on per project, and a project that does not switch it on never carries any hybrid field.
+
+### The five supported process-engineering domains
+
+Only these five domains exist. Any other domain name is refused before any AI call (see "Refusals" below).
+
+| Domain | What it models, in everyday terms | Default coupling mode |
+|---|---|---|
+| `ELECTROCHEMICAL_CELL` | A bio-electrochemical cell: how much electrode current the product flux can drive, the voltage lost to reaction overpotential and to resistance in the liquid | `BIDIRECTIONAL_FEEDBACK` |
+| `BIOREACTOR_TRANSPORT` | A stirred bioreactor: the oxygen transfer rate (kLa) the culture needs and the cooling-jacket area that removes its metabolic heat | `DOWNSTREAM_SIZING` |
+| `PHOTOREACTOR_OPTICS` | A light-driven culture: how deep light penetrates the broth and how much lamp power is needed | `DOWNSTREAM_SIZING` |
+| `MICROFLUIDIC_SENSOR` | A microfluidic biosensor chip: flow rate, pressure drop across the channel and detectable signal | `DOWNSTREAM_SIZING` |
+| `CONTINUOUS_FLOW_REACTOR` | A chemostat-style reactor: dilution rate, product concentration and the margin before the culture washes out | `DOWNSTREAM_SIZING` |
+
+Each domain ships a fixed, reviewed template of equations, hardware variables (each with a safe range), constraints (for example a maximum cooling-jacket area) and objectives. You can change the hardware limits, not the equations.
+
+### Downstream sizing versus bidirectional feedback
+
+- **Downstream sizing** (`DOWNSTREAM_SIZING`) is feed-forward: the certified metabolic output goes in, and the hardware numbers come out, one equation after another. It is the default for four of the five domains.
+- **Bidirectional feedback** (`BIDIRECTIONAL_FEEDBACK`) is a closed loop: the hardware state also pushes back on the answer (in the electrochemical cell, the cell voltage depends on the current, and the current depends on the voltage). The system finds such loops automatically with Tarjan strongly connected components, cuts each loop at a minimal set of "tear" variables, orders the remaining blocks, and solves the loop numerically with a damped Newton method (with Anderson acceleration as a fallback) on the tear variables only. The mode you request must match the domain's structure: asking for the wrong one is refused with a clear message rather than silently changed.
+
+### Unit-bridge verification in exact Q<sup>7</sup>
+
+Every number crossing from the metabolic model into the process equations passes through a **port bridge** that converts units, for example from mmol per gram dry weight per hour to mol per kilogram per second. Each bridge, and every equation, is checked for dimensional consistency in the exact seven-dimensional rational unit space Q<sup>7</sup> (mass, length, time, current, temperature, amount of substance, luminous intensity), using the frozen core's unit registry read-only. If a bridge does not balance, the request fails closed with `E_HYBRID_UNIT_MISMATCH` (verdict `REFUSED_IMPOSSIBLE`, HTTP `422`, command-line exit `3`) before any AI call is made, at zero cost.
+
+### Grouped engineering-prior sign-off
+
+Process equations contain empirical constants (for example a heat-transfer coefficient or an oxygen solubility). These are listed as **engineering priors** and are never trusted silently. When a hybrid run needs approval, the amber review card shows two groups: **Metabolic priors** (sealed-pack values and LLM-inferred energies) and **Engineering priors** (one entry per empirical constant, with its allowed range). Click **Approve Assumptions & Run** to sign off both groups together; the approval is tied to the digest of exactly that list. A proof that a design is impossible does not need your sign-off, because it holds for every value in the stated ranges.
+
+### Three kinds of infeasibility proof
+
+When the coupled problem has no solution, the run ends with the verdict `DEFINITIVE_INFEASIBILITY_CERTIFIED` (exit code `2`), a positive result. The proof says where the conflict comes from:
+
+| Origin | Meaning |
+|---|---|
+| `MODEL_INFEASIBLE` | The metabolic side alone cannot meet the locked requirements (the existing Farkas-certificate path) |
+| `PROCESS_INFEASIBLE` | The hardware box and process equations alone cannot meet the hardware constraints |
+| `COUPLED_INTERFACE_INFEASIBLE` | Each side is feasible on its own, but together they conflict at the interface (for example, the certified product flux needs more cooling-jacket area than the limit allows). Proved with a Z3 nonlinear real arithmetic minimal unsatisfiable subset, or a sound interval bound where Z3 cannot encode a function. Sealed with tag `0x44` |
+
+In the web workspace a certified coupled-interface proof appears as an indigo card in the Pathway Dossier tab, and its row in the Progress and Tree Log carries an `INTERFACE` origin badge. No simulator is archived for an infeasible result. If a solver cannot decide, the run ends `INCONCLUSIVE_UNVERIFIED` and nothing is certified.
+
+### The two-document trust wall
+
+| Document | Status | Hybrid content |
+|---|---|---|
+| `PATHWAY_DOSSIER.md` | BLAKE3 sealed (`0x16`) | A sealed hybrid section: the contract (`0x40`), the system wiring (`0x41`), the 32-point Rust/Python parity receipt (`0x42`), and the hybrid dossier seal (`0x43`) |
+| `HYBRID_TECH_SPEC.md` | **Explicitly unsealed**, never listed in `run_manifest.json` | Engineering guidance and trade-offs for a person to read; refreshing it can never break an audit |
+
+In the web workspace the sealed hybrid result is a teal card in the Pathway Dossier tab, and the unsealed document is under **Metabolic Spec**, then **Hybrid Tech Spec**, framed in amber.
+
+### How to run a hybrid task in the web workspace
+
+1. Start `biofax serve` as usual. Switch on **Hybrid Coupled Modeling** under the Plan form. A three-column panel opens: pick the process domain (column 1, with its coupling mode and objectives), optionally enter a hardware limit (column 2), and read the Q<sup>7</sup> port preview (column 3).
+2. Write a directive that still names a metabolic goal, and click **Plan with Flash**. The planner fills the usual fields; the port preview lists each bridge with its exact Q<sup>7</sup> status, and the review card lists the engineering priors.
+3. Run. While it works, a row of sub-stages (`MODEL VERIFY`, `PORT BRIDGE`, `COUPLED SIM`, `PROCESS CHECK`) sits under the pipeline pulse, and log rows carry the same tag.
+4. If the run pauses at `AWAITING_ASSUMPTIONS`, review both groups and click **Approve Assumptions & Run**.
+5. Open the Pathway Dossier (teal hybrid card, or indigo proof card), **Metabolic Spec** then **Hybrid Tech Spec**, and the Simulator Workbench.
+6. In the Simulator Workbench, the Point Probe gains hardware setpoint fields (each shows its certified range). Probing is zero-token. A setpoint outside the certified range is still solved, but is labelled `OUT_OF_CERTIFIED_DOMAIN` in the amber banner. Solved outputs (constraint values) are shown as tiles; the setpoints you typed are inputs and are not repeated as results.
+
+### How to run a hybrid task on the command line
+
+```bash
+biofax run --workspace ./hybrid_run \
+  --directive "Verify aerobic glucose to succinate, then size oxygen transfer and the cooling jacket" \
+  --feedstock "D-Glucose" --product "Succinate" --aeration aerobic_batch \
+  --hybrid-domain BIOREACTOR_TRANSPORT --hybrid-mode DOWNSTREAM_SIZING \
+  --accept-inferred-assumptions --budget 0.75
+```
+
+- `--hybrid-domain` opts in (one of the five domains). Without it, no hybrid code runs.
+- `--hybrid-mode` is `DOWNSTREAM_SIZING` or `BIDIRECTIONAL_FEEDBACK` and must match the domain.
+- `--hybrid-spec FILE` takes a JSON file: either a small object of overrides by name (for example `{"A_jacket_max_m2": 0.5}`) or a full contract, which is Q<sup>7</sup>-verified before anything runs.
+- `--accept-inferred-assumptions` signs off both prior groups. Without it the run pauses and prints a digest for `biofax resume --approve-assumptions DIGEST`.
+- After a certified run, probe hardware setpoints at zero cost: `biofax sim-archive run --project ./hybrid_run --function probe --args '{"hardware": {"V_reactor_m3": 2.0}}'`.
+
+### Refusals and fail-closed behaviour
+
+| Situation | Result |
+|---|---|
+| A domain outside the five (for example a structural or aerodynamic one) | `REFUSED_UNSUITABLE`, HTTP `422`, exit `3`, zero cost |
+| A bridge or equation that does not close in Q<sup>7</sup> | `E_HYBRID_UNIT_MISMATCH` as `REFUSED_IMPOSSIBLE`, HTTP `422`, exit `3`, zero cost |
+| Hybrid fields sent without the opt-in, an unknown override name, or an upper limit that is zero or negative | HTTP `400` before any AI call; never silently ignored |
+| A solver failure, timeout or provider error | `INCONCLUSIVE_UNVERIFIED` or `RUN_FAILED`; nothing is certified |
+| A single changed byte in any sealed hybrid artifact | `biofax audit` exits `6` |
+
+---
+
+## 7. Understanding Verdicts, Cost Protection, and Exports
 
 ### Verdicts and Exit Codes
 
@@ -212,53 +324,65 @@ Before every AI call, `biofax_agent/governance/budget_governor.py` reserves the 
 | Export | What You Get |
 |---|---|
 | **SBML Level 3** | A standards-compliant SBML Level 3 Version 2 model file that opens in COBRApy, Escher, and other systems biology tools |
-| **Audit Bundle (.zip)** | A sanitized, leak-scanned archive containing the sealed `PATHWAY_DOSSIER.md`, `METABOLIC_SPEC.md`, `PROGRESS_LOG.md`, `run_manifest.json`, and the SBML model, with host paths and secrets stripped |
+| **Audit Bundle (.zip)** | A sanitized, leak-scanned archive containing the sealed `PATHWAY_DOSSIER.md`, `METABOLIC_SPEC.md`, `PROGRESS_LOG.md`, `run_manifest.json`, and the SBML model, with host paths and secrets stripped (hybrid runs also include `HYBRID_TECH_SPEC.md`, `model/hybrid_contract.json` and `model/hybrid_ir.json`) |
 | **Standalone simulator** | The sealed, parity-checked `biofax.sim_archive.v1` zip for one language: `sim_python.zip` (NumPy/SciPy HiGHS), `sim_rust.zip` (cargo, `--locked`; the first build needs crates.io unless you run `cargo vendor`) or `sim_cpp20.zip` (`g++ -std=c++20`). Each embeds the certified model's exact stoichiometry and bounds and answers `info`, `probe`, `sweep_1d`, `bound_scan`, `sensitivity` over JSON on stdin; `verify_parity.py` inside the zip re-checks it offline |
 
 All exports are generated from the project's certified `model/bioir.json` and are refused (HTTP 404) until a run has certified a model; a workspace or archive that fails the offline BLAKE3 audit is refused with HTTP 409. The legacy `/export/sim?lang=python|rust|cpp20` endpoint and `biofax export-sim --lang ...` serve exactly the sealed archive zip that `/simulator/download/{lang}` serves. Python is built on demand; a Rust or C++20 zip must be compiled first (`/sim compile rust`, or `biofax sim-archive compile --target rust`), otherwise the answer is `409 SIM_TARGET_NOT_BUILT`. A model whose archetypes a language cannot reproduce (for example `MILP_THERMO_LOOPLESS`, or `CONVEX_ECM_ALLOCATION` in C++20) answers `422 SIM_ARCHETYPE_UNSUPPORTED`; no stub code is ever shipped. `biofax sim-archive verify` runs the same verifier as `biofax audit`.
 
 ---
 
-## 7. Command-Line Quick Reference
+## 8. Command-Line Quick Reference
 
-Every command below exists in `biofax_agent/cli.py`.
+Every command below exists in `biofax_agent/cli.py` (`biofax --help` lists `audit`, `export-sim`, `resume`, `run`, `serve`, `sim-archive`, `simulate`, `spec`, `status`).
 
 ```bash
 # Launch the local web workspace (default host 127.0.0.1, default port 8000)
-biofax serve --projects-dir ./biofax_projects --host 127.0.0.1 --port 8000
+biofax serve --projects-dir ./biofax_projects --host 127.0.0.1 --port 8000 --auto-compile-sim python
 
-# Run the real live pipeline (needs DEEPSEEK_API_KEY and the native runtime; hard USD cap via --budget).
-# Exit code follows the verdict: 0 certified, 1 inconclusive / runtime or provider error, 3 preflight refused.
+# Run the real live pipeline (needs DEEPSEEK_API_KEY and the native runtime; hard USD cap via --budget, default 0.75).
+# Exit code follows the verdict: 0 certified, 2 certified infeasible, 3 preflight refused, 6 tamper, 1 otherwise.
+# Without --accept-inferred-assumptions the run pauses at a checkpoint and prints the assumptions digest.
 biofax run --workspace ./my_run --chassis-profile ecoli_iML1515 --directive "Verify anaerobic glucose to ethanol pathway" \
-  --feedstock "D-Glucose" --product "Ethanol" --uptake 10 --mu-min 0.2 --budget 0.75
+  --feedstock "D-Glucose" --product "Ethanol" --uptake 10 --mu-min 0.2 --prod-min 1.0 --aeration anaerobic_batch \
+  --max-cycles 4 --budget 0.75 --accept-inferred-assumptions
 
-# Show the latest checkpoint (cycle, mode, progress score)
-biofax resume --workspace ./my_run
+# Optional hybrid coupled modeling (off unless --hybrid-domain is given; see Section 6)
+biofax run --workspace ./hybrid_run --hybrid-domain ELECTROCHEMICAL_CELL --hybrid-mode BIDIRECTIONAL_FEEDBACK \
+  --hybrid-spec ./overrides.json --accept-inferred-assumptions
+
+# Resume a paused or interrupted run from its latest checkpoint (re-uses every settled candidate)
+biofax resume --workspace ./my_run --approve-assumptions DIGEST
+biofax resume --workspace ./my_run --accept-inferred-assumptions
 
 # Print the current checkpoint and billing chain status as JSON
 biofax status --workspace ./my_run
 
-# Offline audit of billing chain, INIT_LOCK, dossier (0x16), manifest, BioIR seal and data packs; exits 0 if clean, 6 on any tamper
+# Offline audit of billing chain, INIT_LOCK, dossier (0x16), manifest, BioIR seal, data packs and (when present) the hybrid seals;
+# also verifies an unzipped bundle. Exits 0 if clean, 6 on any tamper
 biofax audit --workspace ./my_run
 
 # Print the offline baseline simulation check for a chassis profile
 biofax simulate --chassis-profile ecoli_iML1515
 
-# Re-render the unsealed METABOLIC_SPEC.md from the workspace's real run results
+# Re-render the unsealed METABOLIC_SPEC.md (and HYBRID_TECH_SPEC.md for hybrid runs)
 biofax spec --workspace ./my_run
 
 # Write the SBML L3 model and the sealed, parity-checked standalone simulator zip (python | rust | cpp20)
-biofax export-sim --workspace ./my_run --lang python
+biofax export-sim --workspace ./my_run --lang python --out-dir ./out
 
-# Verified simulator archive: verify (same verifier as `biofax audit`), seal, run, compile, prune the build cache
+# Verified simulator archive (biofax.sim_archive.v1): verify, seal (tier 1), run, compile (tier 2), prune the build cache
 biofax sim-archive verify --project ./my_run --json
+biofax sim-archive seal --project ./my_run
+biofax sim-archive run --project ./my_run --function probe --args '{"glucose_uptake": 8, "mu_min": 0.1}'
 biofax sim-archive compile --project ./my_run --target rust
 biofax sim-archive gc --max-cache-mb 512
 ```
 
+`biofax sim-archive run` accepts the functions `info`, `probe`, `sweep_1d`, `sweep_2d`, `sensitivity`, `bound_scan`, `trajectory` and `pareto_query`. `biofax sim-archive verify` exits `0` when verified, `6` on tamper, stale archive or audit failure, and `1` when there is nothing to verify.
+
 ---
 
-## 8. Architecture, Repository Layout, and Development
+## 9. Architecture, Repository Layout, and Development
 
 ### Architecture in Brief
 
@@ -270,6 +394,7 @@ biofax sim-archive gc --max-cache-mb 512
 - **Deterministic Rust runtime.** `biofax_agent/sim/rust_runtime/` provides the conic and linear programming path through Clarabel.rs, optional HiGHS behind the `highs-ffi` Cargo feature, exact rational Farkas infeasibility certificates with `num-rational`, MPRK22 and ROS2 positivity-preserving integrators, Krawczyk fixed-point enclosures, and an NSGA-II frontier search. `biofax_agent/sim/parity_32pt.py` enforces a 32-point differential parity check against the Python oracle.
 - **Isolated solver workers.** Z3, SCIP, and RDKit run in resource-limited subprocesses under `biofax_agent/sandbox/`, failing closed to `INCONCLUSIVE_UNVERIFIED` rather than guessing when an optional solver is absent.
 - **Layer 3 and 4 search and governance.** `biofax_agent/control/` holds the epoch context compiler, the counterexample-guided loop, and the adaptive meta-controller; `biofax_agent/governance/` holds the AND/OR hypothesis tree with PUCT and expected information gain, the refutation ledger of all six certificate types, the non-gameable progress functional, and the `BudgetGovernor`.
+- **Optional hybrid coupled modeling.** `biofax_agent/schemas/hybrid.py` defines the contract, system and certificate schemas; `biofax_agent/composition/hybrid_wiring.py` holds the exact Q<sup>7</sup> unit registry (imported read-only from the frozen core), the closed JSON expression language, the five domain templates, and the Tarjan SCC, Kahn ordering and greedy feedback-tearing wiring; `biofax_agent/sim/hybrid_runtime.py` is the Python oracle with Newton and Anderson loop solvers and the 32-point parity and joint Pareto routines; `biofax_agent/consistency/hybrid_gate.py` runs the four hybrid gate levels and the Z3 QF_NRA minimal-unsatisfiable-subset prover (worker in `biofax_agent/sandbox/hybrid_z3_worker.py`). The Rust runtime adds `scc_solver.rs` and `hybrid_eval.rs` (pure `std`, `f64`, no new dependencies) behind a `hybrid_batch` request, and both are vendored into standalone Rust simulator archives. Hybrid seal tags: `0x40` contract, `0x41` system IR, `0x42` parity receipt, `0x43` hybrid dossier, `0x44` interface certificate, `0x45` coupled simulation result.
 - **Six-layer acyclic import DAG.** Schemas and storage at the base, then the frozen verification core, then composition and consistency, then control and governance, then service, then web. Imports only go downward, enforced by `tests/test_import_dag.py`.
 
 ### Repository Layout
@@ -277,44 +402,49 @@ biofax sim-archive gc --max-cache-mb 512
 ```
 biofax-agent/
 ├── biofax_agent/
-│   ├── cli.py                  # Click CLI: serve, run, resume, status, audit, simulate, spec, export-sim
-│   ├── schemas/                # biofax.bioir.v1, certificates, control contracts, exit codes, problem map
-│   ├── storage/                # BLAKE3 sealing, hash chain, SQLite WAL state, run manifest
+│   ├── cli.py                  # Click CLI: serve, run, resume, status, audit, simulate, spec, export-sim, sim-archive
+│   ├── schemas/                # biofax.bioir.v1, certificates, control contracts, exit codes, sim archive, hybrid.py
+│   ├── storage/                # BLAKE3 sealing (tags 0x01-0x45), hash chain, SQLite WAL state, run manifest
 │   ├── hypo_verify/            # FROZEN CORE: IR compiler, 8 epistemic gates, total FSM, solvers, _native crate
-│   ├── sandbox/                # Resource-limited Z3, SCIP, and RDKit subprocess workers
+│   ├── sandbox/                # Resource-limited Z3, SCIP, RDKit and hybrid Z3 subprocess workers
 │   ├── data_packs/             # BLAKE3-verified offline prototype packs, loader, builder, verifier
-│   ├── composition/            # Heterologous GEM wiring and Tarjan SCC analysis
-│   ├── consistency/            # Four-level consistency gate and infeasibility prover
-│   ├── control/                # Context compiler, CEGIS loop, meta-controller, preflight, DeepSeek provider
+│   ├── composition/            # Heterologous GEM wiring, Tarjan SCC analysis, hybrid_wiring.py (Q7 bridges, domain templates)
+│   ├── consistency/            # Four-level consistency gate, infeasibility prover, hybrid_gate.py
+│   ├── control/                # Context compiler, CEGIS loop, meta-controller, preflight, live pipeline, DeepSeek provider
 │   ├── governance/             # BudgetGovernor, hypothesis tree, refutation ledger, feedback transducer
-│   ├── sim/                    # Python oracle, 32-point parity, SBML L3 and standalone exporters
-│   ├── docs_writer/            # Sealed dossier, unsealed spec, append-only progress log
-│   ├── service/                # Layer 5: project service, SSE v2.0 broker, zero-token probe service
+│   ├── sim/                    # Python oracle, 32-point parity, simulator archive builder, polyglot emitters, hybrid_runtime.py
+│   │   └── rust_runtime/       # Deterministic Rust crate: Clarabel, HiGHS, Farkas, MPRK22/ROS2, NSGA-II, scc_solver, hybrid_eval
+│   ├── docs_writer/            # Sealed dossier, unsealed spec, append-only progress log, hybrid_docs.py
+│   ├── service/                # Project service, run manager, SSE v2.0 broker, audit, probe and simulator-archive services, hybrid_service.py
 │   ├── web/                    # FastAPI app with strict localhost Content Security Policy
-│   └── static/                 # Zero-bundler browser workspace, emblem and favicons, vendored KaTeX and marked
-├── biofax_agent/sim/rust_runtime/  # Deterministic Rust runtime: Clarabel, HiGHS, Farkas, MPRK22/ROS2, NSGA-II
-├── tests/                      # Isolation gates, anti-gaming suite, controller suite, web API, live matrix
+│   └── static/                 # Zero-bundler browser workspace (app.js, simulator.js, styles.css), emblem, vendored KaTeX and marked
+├── tests/                      # Isolation gates, anti-gaming suite, controller suite, web API, simulator archive, hybrid coupling, live matrix
 ├── docs/audit/                 # LIVE_VERIFICATION_REPORT.md
+├── docs/specs/                 # VERIFIED_SIMULATOR_ARCHIVE_SPEC.md, VERIFIED_HYBRID_TRANSFER_SPEC.md
 ├── pricing.json                # DeepSeek model pricing in USD per million tokens
 ├── FROZEN_CORE.lock            # Byte-level checksum lock for biofax_agent/hypo_verify/
-├── Cargo.toml                  # Rust workspace
+├── Cargo.toml                  # Rust workspace (biofax_agent/sim/rust_runtime and biofax_agent/hypo_verify/_native)
 └── pyproject.toml              # Python package, extras, pytest markers, ruff configuration
 ```
 
 ### Running Tests and Verification Checks
 
 ```bash
-# Rust runtime and native core tests
-cargo test --release
+# Rust runtime and native core tests (includes the hybrid SCC solver and expression evaluator)
+cargo test --workspace --release
 
 # Structural isolation gates
 pytest tests/test_import_dag.py tests/test_frozen_core.py tests/test_domain_isolation.py
 
+# Web, static UI and hybrid coupled-modeling suites (hybrid: eight groups H1-H8 plus 32-point parity for all five domains)
+pytest tests/test_web_api_and_sse.py tests/test_sim_ui_static.py tests/test_hybrid_coupling.py
+
 # Full offline regression suite (excludes anything needing network access)
 pytest -m "not live"
 
-# Linter
-ruff check biofax_agent tests
+# Linter and JavaScript syntax checks
+ruff check .
+node --check biofax_agent/static/app.js && node --check biofax_agent/static/simulator.js
 
 # Optional live tests against the DeepSeek API; requires DEEPSEEK_API_KEY and spends real money
 pytest tests/test_live_biofax_deepseek.py -m live
