@@ -10,7 +10,7 @@ import blake3
 
 
 class SealTag(IntEnum):
-    """Canonical BLAKE3 domain-separation tags (0x01-0x07, 0x10-0x18, 0x20-0x24, 0x30-0x34)."""
+    """Canonical BLAKE3 domain-separation tags (0x01-0x07, 0x10-0x18, 0x20-0x24, 0x30-0x34, 0x40-0x45)."""
 
     # Core IR & verification tags (0x01-0x07)
     BIOIR = 0x01
@@ -45,6 +45,14 @@ class SealTag(IntEnum):
     SIM_PARITY_RECEIPT = 0x32
     SIM_BUILD_JOB = 0x33
     SIM_EXPORT_BUNDLE = 0x34
+
+    # Optional hybrid coupled-modeling tags (0x40-0x45; disjoint from every tag above)
+    HYBRID_CONTRACT = 0x40
+    HYBRID_SYSTEM_IR = 0x41
+    HYBRID_PARITY_RECEIPT = 0x42
+    HYBRID_DOSSIER = 0x43
+    HYBRID_CERT_INTERFACE = 0x44
+    HYBRID_SIM_RESULT = 0x45
 
 
 def _normalize_jcs(obj: Any) -> Any:

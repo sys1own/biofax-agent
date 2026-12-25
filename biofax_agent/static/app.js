@@ -18,7 +18,19 @@ const state = {
   awaiting: null,
   probePoint: null,
   paretoPoints: [],
+  hybrid: { enabled: false, domains: [], plan: null, overrides: {} },
 };
+
+// Optional hybrid coupled modeling (default OFF). Objective labels are deliberately short so the three-column panel never clips at 1280x800.
+const HYBRID_STAGES = ["MODEL VERIFY", "PORT BRIDGE", "COUPLED SIM", "PROCESS CHECK"];
+const HYBRID_DOMAIN_PRESETS = {
+  ELECTROCHEMICAL_CELL: { name: "Electrochemical cell", objective: "Max j_cell, cap V_cell" },
+  BIOREACTOR_TRANSPORT: { name: "Bioreactor transport", objective: "Min kLa, min jacket area" },
+  PHOTOREACTOR_OPTICS: { name: "Photoreactor optics", objective: "Min lamp power, cap PFD" },
+  MICROFLUIDIC_SENSOR: { name: "Microfluidic sensor", objective: "Max signal, cap dP" },
+  CONTINUOUS_FLOW_REACTOR: { name: "Continuous-flow reactor", objective: "Max titer, keep wash-out margin" },
+};
+const byId = (id) => document.getElementById(id);
 
 const SS_RUN = "biofax.activeRunId";
 const SS_PROJECT = "biofax.activeProjectId";
@@ -116,7 +128,34 @@ function revealLiveLog() {
   box.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
+function setHybridSubstage(sub, final = null) {
+  const box = byId("hybrid-substages");
+  if (!box) return;
+  const cur = HYBRID_STAGES.indexOf(sub);
+  if (cur < 0 && !final) return;
+  box.hidden = false;
+  box.querySelectorAll(".hybrid-sub").forEach((chip) => {
+    const i = HYBRID_STAGES.indexOf(chip.dataset.substage);
+    chip.classList.remove("active", "done", "halted");
+    if (final === "done") chip.classList.add("done");
+    else if (final === "halted") {
+      if (i < cur) chip.classList.add("done");
+      else if (i === cur) chip.classList.add("halted");
+    } else if (i < cur) chip.classList.add("done");
+    else if (i === cur) chip.classList.add("active");
+  });
+}
+
+function hideHybridSubstages() {
+  const box = byId("hybrid-substages");
+  if (!box) return;
+  box.hidden = true;
+  box.querySelectorAll(".hybrid-sub").forEach((chip) => chip.classList.remove("active", "done", "halted"));
+  state.hybridSub = null;
+}
+
 function clearLiveLogs() {
+  hideHybridSubstages();
   state.seenLogIds.clear();
   state.logCount = 0;
   const box = document.getElementById("live-log-entries");
@@ -174,6 +213,12 @@ function appendLogEntry(entry) {
   msg.textContent = entry.message || "";
 
   row.append(ts, ic, st, msg);
+  if (entry.substage) {
+    const sub = document.createElement("span");
+    sub.className = "log-sub mono";
+    sub.textContent = String(entry.substage);
+    msg.appendChild(sub); // inside the message cell so the 4-column log grid is never disturbed
+  }
   box.appendChild(row);
 
   state.logCount += 1;
@@ -231,20 +276,73 @@ function endRun() {
   clearPersistedRun();
 }
 
+const GROUP_TITLES = {
+  METABOLIC_PRIOR: "Metabolic priors (sealed packs and LLM-inferred values)",
+  ENGINEERING_PRIOR: "Engineering priors (empirical, need your sign-off)",
+};
+
+function assumptionLine(a) {
+  const li = document.createElement("li");
+  const code = document.createElement("code");
+  code.textContent = a.key;
+  const val = a.value_jcs ?? a.value;
+  li.append(code, document.createTextNode(` = ${val}${a.unit ? ` ${a.unit}` : ""} (${a.source_tier})`));
+  if (a.lo != null && a.hi != null) {
+    const rng = document.createElement("span");
+    rng.className = "prior-range";
+    rng.textContent = ` range ${a.lo} to ${a.hi}`;
+    li.appendChild(rng);
+  }
+  return li;
+}
+
+// One flat list for a pure metabolic ledger (unchanged); grouped Amber sections only when the ledger carries hybrid groups.
+function renderAssumptionItems(items) {
+  const ul = byId("assumptions-list");
+  const groups = byId("assumptions-groups");
+  ul.innerHTML = "";
+  groups.innerHTML = "";
+  const grouped = (items || []).some((a) => a.group);
+  ul.hidden = grouped;
+  groups.hidden = !grouped;
+  if (!grouped) {
+    for (const a of items || []) ul.appendChild(assumptionLine(a));
+    return;
+  }
+  const order = ["METABOLIC_PRIOR", "ENGINEERING_PRIOR"];
+  const buckets = new Map(order.map((g) => [g, []]));
+  for (const a of items) {
+    const g = a.group || "METABOLIC_PRIOR";
+    if (!buckets.has(g)) buckets.set(g, []);
+    buckets.get(g).push(a);
+  }
+  for (const [g, list] of buckets) {
+    if (!list.length) continue;
+    const sec = document.createElement("section");
+    sec.className = "assumption-group";
+    sec.dataset.group = g;
+    const h = document.createElement("h4");
+    h.textContent = GROUP_TITLES[g] || g;
+    const cnt = document.createElement("span");
+    cnt.className = "group-count mono";
+    cnt.textContent = String(list.length);
+    h.appendChild(cnt);
+    const ul2 = document.createElement("ul");
+    for (const a of list) ul2.appendChild(assumptionLine(a));
+    sec.append(h, ul2);
+    groups.appendChild(sec);
+  }
+}
+
 function showAwaiting(d, projectId) {
   state.awaiting = { runId: d.run_id, digest: d.digest, projectId };
-  const ul = document.getElementById("assumptions-list");
-  ul.innerHTML = "";
-  for (const a of d.assumptions || []) {
-    const li = document.createElement("li");
-    const code = document.createElement("code");
-    code.textContent = a.key;
-    li.append(code, document.createTextNode(` = ${a.value_jcs} (${a.source_tier})`));
-    ul.appendChild(li);
-  }
-  document.getElementById("assumptions-title").textContent = "Run paused \u2014 approve LLM-inferred assumptions to certify";
-  document.getElementById("approve-run-btn").textContent = "Approve Assumptions & Run";
-  document.getElementById("assumptions-card").hidden = false;
+  renderAssumptionItems(d.assumptions || []);
+  const hybrid = (d.assumptions || []).some((a) => a.group);
+  byId("assumptions-title").textContent = hybrid
+    ? "Run paused \u2014 approve metabolic and engineering priors to certify"
+    : "Run paused \u2014 approve LLM-inferred assumptions to certify";
+  byId("approve-run-btn").textContent = "Approve Assumptions & Run";
+  byId("assumptions-card").hidden = false;
 }
 
 // Re-hydrate the Simulator Workbench for a project whose state just changed (run finished, failed, paused, awaiting approval) without a reload.
@@ -294,6 +392,10 @@ function subscribeRunEvents(runId, projectId) {
     const data = parse(ev);
     if (!data) return;
     appendLogEntry({ ...data, event_id: eid(ev) ?? data.event_id });
+    if (data.substage) {
+      state.hybridSub = data.substage;
+      setHybridSubstage(data.substage);
+    }
     if (data.stage && STAGES.includes(data.stage)) {
       state.lastStage = data.stage;
       setProcessingState(true, data.stage);
@@ -304,8 +406,10 @@ function subscribeRunEvents(runId, projectId) {
     const d = parse(ev) || {};
     endRun();
     // only a certified run completes every stage; an inconclusive one halts where it actually stopped
-    if (String(d.verdict || "").startsWith("CERTIFIED")) setStageProgress("Evaluate", true);
+    const coupledProof = Boolean(d.hybrid && d.hybrid.status === "INFEASIBLE");
+    if (String(d.verdict || "").startsWith("CERTIFIED") || coupledProof) setStageProgress("Evaluate", true);
     else setStageProgress("none", false, state.lastStage || "Evaluate");
+    if (d.hybrid) setHybridSubstage(state.hybridSub || "PROCESS CHECK", d.hybrid.status === "PASS" || coupledProof ? "done" : "halted");
     setTelemetry({ cycle: d.cycles, spent_usd: d.spent_usd, cap_usd: d.cap_usd });
     showRunError(null);
     if (projectId && state.activeProjectId === projectId) {
@@ -318,6 +422,7 @@ function subscribeRunEvents(runId, projectId) {
     const halted = state.lastStage;
     endRun();
     setStageProgress("none", false, halted);
+    if (state.hybridSub) setHybridSubstage(state.hybridSub, "halted");
     showRunError({ code: d.code, message: d.message, hint: d.hint });
     appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "error", message: `${d.code}: ${d.message}` });
     await refreshProjects();
@@ -340,7 +445,7 @@ function subscribeRunEvents(runId, projectId) {
     const halted = state.lastStage;
     endRun();
     setStageProgress("none", false, halted);
-    appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Paused: ${(d.assumptions || []).length} LLM-inferred assumption(s) await your approval` });
+    appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Paused: ${(d.assumptions || []).length} assumption(s) await your approval` });
     showAwaiting(d, projectId);
     await refreshProjects();
     if (projectId) await refreshWorkbenchFor(projectId);
@@ -616,6 +721,8 @@ async function refreshProjects() {
 function hideAssumptionsCard() {
   document.getElementById("assumptions-card").hidden = true;
   document.getElementById("assumptions-list").innerHTML = "";
+  byId("assumptions-groups").innerHTML = "";
+  byId("assumptions-groups").hidden = true;
 }
 
 async function selectProject(projectId, opts = {}) {
@@ -634,6 +741,7 @@ async function selectProject(projectId, opts = {}) {
   document.getElementById("dossier-render").innerHTML = renderMarkdownWithKatex(proj.dossier_md || "*No sealed dossier yet.*");
   document.getElementById("spec-render").innerHTML = renderMarkdownWithKatex(proj.metabolic_spec_md || "*Complete a run, then click Generate / Refresh Spec*");
   document.getElementById("log-render").textContent = proj.progress_log_md || "No log entries yet.";
+  renderHybridProject(proj, switched);
   renderParetoChart(proj.pareto_points);
   if (!opts.keepLogs) {
     clearLiveLogs();
@@ -641,7 +749,7 @@ async function selectProject(projectId, opts = {}) {
   }
   if (proj.results) {
     setTelemetry({ cycle: proj.results.cycles, spent_usd: proj.results.spent_usd, cap_usd: proj.results.cap_usd });
-    if (proj.status === "CERTIFIED_FEASIBLE") setStageProgress("Evaluate", true);
+    if (proj.status === "CERTIFIED_FEASIBLE" || (proj.results.hybrid && proj.results.hybrid.status === "INFEASIBLE")) setStageProgress("Evaluate", true);
   }
   showRunError(proj.status === "RUN_FAILED" ? proj.error : null);
   const rb = document.getElementById("resume-run-btn");
@@ -814,7 +922,7 @@ async function handleSlashCommand(raw) {
 }
 
 function specFromForm() {
-  return {
+  const spec = {
     name: document.getElementById("proj-name").value,
     chassis_profile: document.getElementById("chassis-select").value,
     directive: document.getElementById("directive-input").value,
@@ -823,6 +931,7 @@ function specFromForm() {
     target_product: document.getElementById("target-product").value,
     mu_min: readMuMin(),
   };
+  return withHybridFields(spec);
 }
 
 function readMuMin() {
@@ -873,6 +982,271 @@ function applyPlanBounds(bounds, source) {
   return { ok: true, bounds: next };
 }
 window.applyPlanBounds = applyPlanBounds;
+
+// ---------------------------------------------------------------------------------------- optional hybrid coupled modeling
+function hybridDomainInfo(domain) {
+  return state.hybrid.domains.find((d) => d.domain === domain) || null;
+}
+
+function hybridLimitValue() {
+  const raw = byId("hybrid-limit-input").value.trim();
+  if (raw === "") return null;
+  const v = Number(raw);
+  return Number.isFinite(v) ? v : null;
+}
+
+// Hybrid fields are added ONLY when the toggle is on, so a default (pure metabolic) request is byte-identical to before.
+function withHybridFields(body, forPlan = false) {
+  if (!state.hybrid.enabled) return body;
+  const info = hybridDomainInfo(byId("hybrid-domain-select").value);
+  if (!info) return body;
+  const overrides = { ...state.hybrid.overrides };
+  const lim = hybridLimitValue();
+  if (lim !== null) overrides[info.limit] = lim;
+  else delete overrides[info.limit];
+  body.hybrid_mode = true;
+  body.hybrid_domain = info.domain;
+  body.hybrid_coupling_mode = info.coupling_mode;
+  if (Object.keys(overrides).length) body.hybrid_overrides = overrides;
+  if (!forPlan && state.hybrid.plan && state.hybrid.plan.hybrid_overrides_applied) {
+    // the Flash-proposed overrides the user reviewed are exactly what the plan digest covers
+    body.hybrid_overrides = { ...state.hybrid.plan.hybrid_overrides_applied, ...(lim !== null ? { [info.limit]: lim } : {}) };
+  }
+  return body;
+}
+
+function invalidateHybridPlan() {
+  state.hybrid.plan = null;
+  state.hybrid.overrides = {};
+  state.planDigest = null;
+  if (!state.awaiting) hideAssumptionsCard();
+  renderHybridPortPreview(null);
+}
+
+function renderHybridPanel() {
+  const panel = byId("hybrid-panel");
+  panel.hidden = !state.hybrid.enabled;
+  byId("hybrid-toggle-hint").hidden = state.hybrid.enabled;
+  if (!state.hybrid.enabled) return;
+  const info = hybridDomainInfo(byId("hybrid-domain-select").value);
+  if (!info) return;
+  const preset = HYBRID_DOMAIN_PRESETS[info.domain] || { name: info.domain, objective: "" };
+  byId("hybrid-mode-badge").textContent = info.coupling_mode;
+  byId("hybrid-mode-badge").title = info.coupling_mode === "BIDIRECTIONAL_FEEDBACK"
+    ? "Closed loop: a cyclic algebraic block is solved by Tarjan SCC tearing (Newton / Anderson)"
+    : "Feed-forward: certified metabolic outputs size the hardware";
+  byId("hybrid-objective-label").textContent = preset.objective;
+  byId("hybrid-objective-label").title = preset.objective;
+  byId("hybrid-domain-summary").textContent = info.summary;
+  byId("hybrid-limit-label").textContent = `${info.limit} [${info.limit_unit}]`;
+  byId("hybrid-limit-input").placeholder = `default ${info.limit_default}`;
+  byId("hybrid-limit-hint").textContent = `Optional hardware limit (${info.limit_comparator}); leave empty for the template default ${info.limit_default}.`;
+}
+
+function renderHybridPortPreview(plan) {
+  const box = byId("hybrid-port-preview");
+  box.textContent = "";
+  if (!plan || !plan.hybrid) {
+    box.append("Run ", Object.assign(document.createElement("strong"), { textContent: "Plan with Flash" }), " to verify the unit bridges in exact Q");
+    box.appendChild(Object.assign(document.createElement("sup"), { textContent: "7" }));
+    box.append(".");
+    return;
+  }
+  for (const b of plan.hybrid.port_bridges) {
+    const row = document.createElement("div");
+    row.className = "port-row";
+    const ok = document.createElement("span");
+    ok.className = b.proof_status === "VERIFIED_Q7" ? "port-ok" : "port-unit";
+    ok.textContent = b.proof_status === "VERIFIED_Q7" ? "Q7 \u2713" : "UNVERIFIED";
+    const path = document.createElement("span");
+    path.textContent = `${b.source_port} \u2192 ${b.target_var}`;
+    const unit = document.createElement("span");
+    unit.className = "port-unit";
+    unit.textContent = `[${b.source_unit}] \u2192 [${b.target_unit}]`;
+    row.append(ok, path, unit);
+    box.appendChild(row);
+  }
+  const pri = document.createElement("div");
+  pri.className = "port-row";
+  pri.textContent = `${plan.hybrid.engineering_priors.length} ENGINEERING_PRIOR item(s) need sign-off before the run certifies.`;
+  box.appendChild(pri);
+}
+
+function applyHybridPlan(plan) {
+  state.hybrid.plan = { ...plan, hybrid_overrides_applied: plan.hybrid_overrides || {} };
+  state.hybrid.overrides = { ...(plan.hybrid_overrides || {}) };
+  const info = hybridDomainInfo(plan.hybrid.domain);
+  if (info && plan.hybrid_overrides && info.limit in plan.hybrid_overrides && hybridLimitValue() === null) {
+    byId("hybrid-limit-input").value = String(plan.hybrid_overrides[info.limit]);
+  }
+  renderHybridPortPreview(plan);
+  for (const n of plan.hybrid_override_notes || []) appendLogEntry({ stage: "PLANNER", status: "warning", message: n });
+}
+
+function initHybridPanel(caps) {
+  state.hybrid.domains = (caps.hybrid && caps.hybrid.domains) || [];
+  const sel = byId("hybrid-domain-select");
+  sel.innerHTML = "";
+  for (const d of state.hybrid.domains) {
+    const o = document.createElement("option");
+    o.value = d.domain;
+    o.textContent = (HYBRID_DOMAIN_PRESETS[d.domain] || { name: d.domain }).name;
+    sel.appendChild(o);
+  }
+  const toggle = byId("hybrid-mode-toggle");
+  toggle.disabled = state.hybrid.domains.length === 0;
+  toggle.addEventListener("change", () => {
+    state.hybrid.enabled = toggle.checked;
+    invalidateHybridPlan();
+    renderHybridPanel();
+  });
+  sel.addEventListener("change", () => {
+    byId("hybrid-limit-input").value = "";
+    invalidateHybridPlan();
+    renderHybridPanel();
+  });
+  byId("hybrid-limit-input").addEventListener("input", invalidateHybridPlan);
+  renderHybridPanel();
+}
+
+// Everything hybrid on the project detail view; a default (pure metabolic) project shows none of it.
+function renderHybridProject(proj, switched) {
+  const isHybrid = Boolean(proj.hybrid_mode);
+  const hy = (proj.results && proj.results.hybrid) || null;
+  const tabs = byId("spec-subtabs");
+  tabs.hidden = !isHybrid;
+  if (switched || !isHybrid) selectSpecSubtab("metabolic");
+  byId("hybrid-spec-render").innerHTML = isHybrid ? renderMarkdownWithKatex(proj.hybrid_tech_spec_md || "*Run a hybrid task, then refresh the spec.*") : "";
+  renderRefutations(proj, isHybrid);
+  const teal = byId("hybrid-dossier-card");
+  const indigo = byId("infeasibility-card");
+  const halt = byId("hybrid-halt-card");
+  for (const c of [teal, indigo, halt]) {
+    c.hidden = true;
+    c.textContent = "";
+  }
+  if (!isHybrid || !hy) return;
+  if (hy.status === "PASS") buildTealCard(teal, hy);
+  else if (hy.status === "INFEASIBLE") buildIndigoCard(indigo, hy);
+  else buildHaltCard(halt, hy);
+}
+
+function stat(label, value, hint) {
+  const d = document.createElement("div");
+  d.className = "hybrid-stat";
+  const l = document.createElement("span");
+  l.className = "micro-label";
+  l.textContent = label;
+  const v = document.createElement("strong");
+  v.className = "mono";
+  v.textContent = value;
+  if (hint) d.title = hint;
+  d.append(l, v);
+  return d;
+}
+
+function cardHead(card, title, tag) {
+  const h = document.createElement("h3");
+  h.textContent = title;
+  const t = document.createElement("span");
+  t.className = "hybrid-tag mono";
+  t.textContent = tag;
+  h.appendChild(t);
+  card.appendChild(h);
+}
+
+function chipSeal(text) {
+  const c = document.createElement("span");
+  c.className = "hash-chip mono";
+  c.textContent = text;
+  return c;
+}
+
+function buildTealCard(card, hy) {
+  card.hidden = false;
+  cardHead(card, "Hybrid coupled model certified", "HYBRID");
+  const par = hy.parity || {};
+  const p = document.createElement("p");
+  p.textContent = `${hy.domain} \u00B7 ${hy.coupling_mode}. Exact Q7 port bridges, the Tarjan-wired process system and a Rust-vs-Python differential check are sealed in PATHWAY_DOSSIER.md.`;
+  card.appendChild(p);
+  const grid = document.createElement("div");
+  grid.className = "hybrid-grid";
+  grid.append(
+    stat("Parity (0x42)", par.passed ? `${par.n_points}/${par.n_points}` : `${par.n_points || 0} FAILED`, `max relative error ${par.max_rel_err}`),
+    stat("Q7 bridges", String(hy.n_bridges ?? "\u2014")),
+    stat("Cyclic SCCs", String(hy.n_cyclic_sccs ?? 0), (hy.tear_variables || []).length ? `torn at ${hy.tear_variables.join(", ")}` : "feed-forward"),
+    stat("Joint Pareto", String((hy.pareto && hy.pareto.points ? hy.pareto.points.length : 0))),
+  );
+  card.appendChild(grid);
+  const ul = document.createElement("ul");
+  for (const c of (hy.design && hy.design.constraints) || []) {
+    const li = document.createElement("li");
+    li.textContent = `${c.constraint_id}: ${Number(c.value).toPrecision(5)} ${c.comparator} ${c.threshold} ${c.satisfied ? "(satisfied)" : "(VIOLATED)"}`;
+    ul.appendChild(li);
+  }
+  card.appendChild(ul);
+  const seals = document.createElement("div");
+  seals.className = "pill-group";
+  seals.append(chipSeal(`contract 0x40 ${String(hy.contract_seal || "").slice(0, 10)}`), chipSeal(`parity 0x42 ${String(hy.parity_seal || "").slice(0, 10)}`), chipSeal(`sim 0x45 ${String(hy.sim_result_seal || "").slice(0, 10)}`));
+  card.appendChild(seals);
+}
+
+function buildIndigoCard(card, hy) {
+  card.hidden = false;
+  const cert = hy.certificate || {};
+  cardHead(card, "Certified infeasibility", String(cert.origin || "COUPLED_INTERFACE_INFEASIBLE"));
+  const p = document.createElement("p");
+  p.textContent = cert.detail || "No coupled operating point exists.";
+  card.appendChild(p);
+  const ul = document.createElement("ul");
+  (cert.mus_labels || []).forEach((lb, i) => {
+    const li = document.createElement("li");
+    li.textContent = `${lb}: ${(cert.mus_expressions || [])[i] || ""}`;
+    ul.appendChild(li);
+  });
+  card.appendChild(ul);
+  const note = document.createElement("p");
+  note.textContent = `Method ${cert.method || "Z3_QF_NRA_MUS"}. No simulator is archived for a certified-infeasible result.`;
+  card.appendChild(note);
+  const seals = document.createElement("div");
+  seals.className = "pill-group";
+  seals.append(chipSeal(`certificate 0x44 ${String(hy.certificate_seal || "").slice(0, 10)}`), chipSeal(`contract 0x40 ${String(hy.contract_seal || "").slice(0, 10)}`));
+  card.appendChild(seals);
+}
+
+function buildHaltCard(card, hy) {
+  card.hidden = false;
+  cardHead(card, "Hybrid result inconclusive", "FAIL CLOSED");
+  const p = document.createElement("p");
+  p.textContent = hy.reason || "The coupled system could not be decided; nothing is certified.";
+  card.appendChild(p);
+}
+
+function renderRefutations(proj, isHybrid) {
+  const box = byId("log-refutations");
+  box.textContent = "";
+  const list = (proj.results && proj.results.refutations) || [];
+  box.hidden = !isHybrid || list.length === 0;
+  if (box.hidden) return;
+  for (const r of list) {
+    const row = document.createElement("div");
+    row.className = "ref-row";
+    const badge = document.createElement("span");
+    const origin = String(r.origin || "MODEL");
+    badge.className = `origin-badge origin-${origin.toLowerCase()}`;
+    badge.textContent = origin;
+    const txt = document.createElement("span");
+    txt.textContent = `cycle ${r.cycle} \u00B7 ${r.cert_type} \u00B7 ${String(r.seal || "").slice(0, 12)}`;
+    row.append(badge, txt);
+    box.appendChild(row);
+  }
+}
+
+function selectSpecSubtab(which) {
+  document.querySelectorAll(".spec-subtab").forEach((b) => b.classList.toggle("active", b.dataset.spec === which));
+  byId("spec-render").hidden = which !== "metabolic";
+  byId("hybrid-spec-render").hidden = which !== "hybrid";
+}
 
 // Reload mid-run: re-attach to the persisted run; the SSE endpoint replays from the start and appendLogEntry de-dups by event id.
 async function reattachActiveRun() {
@@ -1109,6 +1483,8 @@ async function recheckReadiness() {
 
 window.addEventListener("DOMContentLoaded", async () => {
   await loadCapabilities();
+  initHybridPanel(state.caps || {});
+  document.querySelectorAll(".spec-subtab").forEach((b) => b.addEventListener("click", () => selectSpecSubtab(b.dataset.spec)));
   window.setInterval(() => {
     if (!state.liveReady) recheckReadiness();
   }, 10000);
@@ -1167,7 +1543,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     try {
       const plan = await api("/api/v1/plan", {
         method: "POST",
-        body: JSON.stringify({
+        body: JSON.stringify(withHybridFields({
           chassis_profile: document.getElementById("chassis-select").value,
           aeration_regime: document.getElementById("aeration-regime").value,
           feedstock: planFeedstockText(planBounds),
@@ -1175,7 +1551,7 @@ window.addEventListener("DOMContentLoaded", async () => {
           mu_min: planBounds.mu_min,
           directive: document.getElementById("directive-input").value,
           budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "0.75"),
-        }),
+        }, true)),
       });
       if (plan.status === "NEEDS_CLARIFICATION") {
         state.planDigest = null;
@@ -1189,17 +1565,10 @@ window.addEventListener("DOMContentLoaded", async () => {
       document.getElementById("feedstock-input").value = f.feedstock;
       document.getElementById("target-product").value = f.target_product;
       document.getElementById("mu-min").value = f.physiological_constraints.mu_min;
-      const ul = document.getElementById("assumptions-list");
-      ul.innerHTML = "";
-      for (const a of plan.assumptions_ledger) {
-        const li = document.createElement("li");
-        const code = document.createElement("code");
-        code.textContent = a.key;
-        li.append(code, document.createTextNode(` = ${a.value} (${a.source_tier})`));
-        ul.appendChild(li);
-      }
+      if (plan.hybrid) applyHybridPlan(plan);
+      renderAssumptionItems(plan.assumptions_ledger);
       state.awaiting = null;
-      document.getElementById("assumptions-title").textContent = "Approve Empirical Assumptions Ledger";
+      document.getElementById("assumptions-title").textContent = plan.hybrid ? "Approve Metabolic and Engineering Priors" : "Approve Empirical Assumptions Ledger";
       document.getElementById("assumptions-card").hidden = false;
       appendLogEntry({ stage: "PLANNER", status: "warning", message: `Plan ready (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}); ${plan.assumptions_ledger.length} assumptions awaiting approval` });
     } catch (e) {
@@ -1227,6 +1596,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     try {
       const res = await api(`/api/v1/projects/${state.activeProjectId}/spec`, { method: "POST" });
       document.getElementById("spec-render").innerHTML = renderMarkdownWithKatex(res.content);
+      if (res.hybrid_tech_spec) byId("hybrid-spec-render").innerHTML = renderMarkdownWithKatex(res.hybrid_tech_spec.content);
     } catch (e) {
       document.getElementById("spec-render").textContent = `SPEC UNAVAILABLE: ${e.message}`;
     }

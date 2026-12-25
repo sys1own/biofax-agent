@@ -96,6 +96,13 @@
             <button id="resume-run-btn" type="button" class="btn-ghost btn-xs" hidden>Resume</button>
           </div>
         </div>
+        <div id="hybrid-substages" class="hybrid-substages mono" aria-label="Hybrid coupled-modeling sub-stages" hidden>
+          <span class="hybrid-sub-label">HYBRID</span>
+          <span class="hybrid-sub" data-substage="MODEL VERIFY">MODEL VERIFY</span>
+          <span class="hybrid-sub" data-substage="PORT BRIDGE">PORT BRIDGE</span>
+          <span class="hybrid-sub" data-substage="COUPLED SIM">COUPLED SIM</span>
+          <span class="hybrid-sub" data-substage="PROCESS CHECK">PROCESS CHECK</span>
+        </div>
         <div id="run-error" class="run-error" role="alert" hidden></div>
         <div id="live-log-box" class="live-log-box">
           <div class="live-log-head">
@@ -151,6 +158,38 @@
           </div>
           <textarea id="directive-input" rows="2" maxlength="8000" placeholder="Specify stoichiometric, thermodynamic (MDF), or growth-coupled pathway objective...">Verify anaerobic glucose to ethanol pathway with exact conservation</textarea>
         </div>
+        <div class="hybrid-toggle-row">
+          <label class="hybrid-toggle" for="hybrid-mode-toggle">
+            <input id="hybrid-mode-toggle" type="checkbox" />
+            <span class="hybrid-switch" aria-hidden="true"></span>
+            <span class="micro-label">Hybrid Coupled Modeling</span>
+            <span class="hybrid-optional mono">OPTIONAL</span>
+          </label>
+          <span id="hybrid-toggle-hint" class="hybrid-hint">Off: a pure metabolic run. On: also size process hardware from the certified pathway.</span>
+        </div>
+        <div id="hybrid-panel" class="hybrid-panel" hidden>
+          <div class="hybrid-col">
+            <span class="micro-label">1 &middot; Process Domain</span>
+            <select id="hybrid-domain-select" class="mono-select" aria-label="Hybrid process-engineering domain"></select>
+            <div class="hybrid-mode-line">
+              <span id="hybrid-mode-badge" class="hybrid-badge mono">DOWNSTREAM_SIZING</span>
+              <span id="hybrid-objective-label" class="hybrid-objective mono"></span>
+            </div>
+            <p id="hybrid-domain-summary" class="hybrid-summary"></p>
+          </div>
+          <div class="hybrid-col">
+            <span class="micro-label">2 &middot; Hardware Limit</span>
+            <label class="field">
+              <span id="hybrid-limit-label" class="micro-label mono">limit</span>
+              <input id="hybrid-limit-input" class="mono-input" type="number" step="any" placeholder="template default" />
+            </label>
+            <span id="hybrid-limit-hint" class="hybrid-hint"></span>
+          </div>
+          <div class="hybrid-col">
+            <span class="micro-label">3 &middot; Q<sup>7</sup> Port Preview</span>
+            <div id="hybrid-port-preview" class="hybrid-port-preview mono">Run <strong>Plan with Flash</strong> to verify the unit bridges in exact Q<sup>7</sup>.</div>
+          </div>
+        </div>
         <div class="btn-row">
           <button id="plan-flash-btn" type="button" class="btn-ghost">Plan with Flash</button>
           <button id="autofill-run-btn" type="button" class="primary">Auto-fill &amp; Run</button>
@@ -162,6 +201,7 @@
             <span class="unsealed-pill">ASSUMPTIONS PENDING</span>
           </div>
           <ul id="assumptions-list"></ul>
+          <div id="assumptions-groups" class="assumptions-groups" hidden></div>
           <button id="approve-run-btn" type="button" class="primary">Approve Assumptions &amp; Run</button>
         </div>
       </div>
@@ -192,6 +232,9 @@
         </nav>
 
         <div id="tab-dossier" class="tab-panel active">
+          <div id="hybrid-dossier-card" class="hybrid-card hybrid-sealed" hidden></div>
+          <div id="infeasibility-card" class="hybrid-card hybrid-proof" hidden></div>
+          <div id="hybrid-halt-card" class="hybrid-card hybrid-halt" hidden></div>
           <div class="trust-box trust-sealed">
             <div class="panel-head">
               <div class="pill-group">
@@ -210,14 +253,20 @@
               <span class="unsealed-pill">UNSEALED &middot; EXPLORATORY</span>
               <button id="gen-spec-btn" type="button" class="btn-ghost btn-sm">Generate / Refresh Spec</button>
             </div>
+            <div id="spec-subtabs" class="spec-subtabs" role="tablist" aria-label="Spec documents" hidden>
+              <button type="button" class="spec-subtab active" data-spec="metabolic" role="tab">Metabolic Spec</button>
+              <button type="button" class="spec-subtab hybrid-spec-tab" data-spec="hybrid" role="tab">Hybrid Tech Spec</button>
+            </div>
             <div class="unsealed-notice">
               Unsealed guidance only &mdash; not covered by BLAKE3 <code>0x16</code> verification seal. Use <strong>Pathway Dossier</strong> for certified mathematical facts.
             </div>
             <div id="spec-render" class="markdown-body"></div>
+            <div id="hybrid-spec-render" class="markdown-body hybrid-spec-body" hidden></div>
           </div>
         </div>
 
         <div id="tab-log" class="tab-panel">
+          <div id="log-refutations" class="log-refutations" hidden></div>
           <pre id="log-render" class="log-body mono"></pre>
         </div>
 
@@ -288,6 +337,11 @@
                       </label>
                       <label class="field"><span class="micro-label">lb</span><input id="probe-ov-lo" class="mono-input" type="number" step="1" placeholder="lb" /></label>
                       <label class="field"><span class="micro-label">ub</span><input id="probe-ov-hi" class="mono-input" type="number" step="1" placeholder="ub" /></label>
+                    </div>
+                    <div id="hybrid-probe-controls" class="hybrid-probe-controls" hidden>
+                      <span id="hybrid-probe-title" class="micro-label">Hybrid hardware setpoints</span>
+                      <div id="hybrid-probe-fields" class="hybrid-probe-fields"></div>
+                      <button id="hybrid-probe-reset" type="button" class="btn-ghost btn-xs">Reset to design point</button>
                     </div>
                     <button id="run-probe-btn" type="button" class="primary">Zero-Token Probe</button>
                   </div>

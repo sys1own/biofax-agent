@@ -118,3 +118,25 @@ class ExportLeakDetectedError(BiofaxError):
     def __init__(self, detail: str) -> None:
         super().__init__(f"{self.code}: {detail}")
         self.detail = detail
+
+
+class HybridUnitMismatchError(BiofaxError):
+    """A hybrid port bridge or process equation is not dimensionally closed in exact rational Q^7 (fail closed, HTTP 422)."""
+
+    code = "E_HYBRID_UNIT_MISMATCH"
+
+    def __init__(self, detail: str, bridge_id: str = "") -> None:
+        super().__init__(f"{self.code}: {detail}")
+        self.detail = detail
+        self.bridge_id = bridge_id
+
+
+class HybridSolverError(BiofaxError):
+    """The coupled process-engineering solve failed closed (singular / ill-conditioned / non-finite / diverged)."""
+
+    code = "E_HYBRID_SOLVER_FAILED"
+
+    def __init__(self, detail: str, failure: str = "") -> None:
+        super().__init__(f"{self.code}: {detail}")
+        self.detail = detail
+        self.failure = failure

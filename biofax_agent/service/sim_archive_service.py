@@ -41,6 +41,7 @@ from biofax_agent.service.archive_integrity import (
     verify_archive_dir,
 )
 from biofax_agent.service.audit import BIOIR_FILE, RESULTS_FILE, audit_workspace
+from biofax_agent.service.hybrid_service import OUT_OF_DOMAIN, hybrid_info, run_hybrid_probe
 from biofax_agent.sim import archive_builder as ab
 from biofax_agent.sim.archive_runtime import (
     ArchiveRuntime,
@@ -447,12 +448,50 @@ class SimArchiveService:
             "functions": [f.model_dump(mode="json") for f in manifest.functions], "targets": targets,
             "lock": spec["lock"], "reactions": [r for r, ex in zip(spec["rxn_ids"], spec["is_exchange"]) if not ex],
             "tier1_seconds": manifest.tier1_seconds, "native_runtime": native_status(),
+            **({"hybrid": {**hybrid_info(h[0]), "status": h[1]["status"], "operating_point": h[1].get("operating_point"),
+                          "design_hardware": (h[1].get("design") or {}).get("hardware")}}
+               if (h := self._hybrid_of(pdir_)) is not None else {}),
         }
+
+    @staticmethod
+    def _hybrid_of(pdir: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """(hybrid IR json, run_results hybrid block) for a certified hybrid project; None for every default-off project."""
+        ir_p, res_p = pdir / "model" / "hybrid_ir.json", pdir / "run_results.json"
+        if not ir_p.is_file() or not res_p.is_file():
+            return None
+        try:
+            hyb = json.loads(res_p.read_text(encoding="utf-8")).get("hybrid")
+            if not hyb or hyb.get("status") != "PASS":
+                return None
+            return json.loads(ir_p.read_text(encoding="utf-8")), hyb
+        except (OSError, ValueError):
+            return None
 
     def run(self, project_id: str, function: str, args: dict[str, Any] | None) -> dict[str, Any]:
         pdir = self._pdir(project_id)
         self.ensure_archive(project_id)
-        return run_archived_simulator(pdir, self._packs_dir(), function, args)
+        hyb = self._hybrid_of(pdir)
+        if hyb is None:
+            return run_archived_simulator(pdir, self._packs_dir(), function, args)
+        a = dict(args) if isinstance(args, dict) else {}
+        hardware = a.pop("hardware", None)
+        if hardware is not None and not isinstance(hardware, dict):
+            raise ValueError("BAD_ARGUMENT: 'hardware' must be an object of {name: number}")
+        out = run_archived_simulator(pdir, self._packs_dir(), function, a)
+        if function == "probe" and out.get("ok") and isinstance(out.get("result"), dict):
+            res = out["result"]
+            v, mu = res.get("v_prod_max"), res.get("mu_min", 0.0)
+            if v is None:
+                res["hybrid"] = {"solve_status": "SKIPPED", "reason": f"metabolic model is {res.get('fba_status')} at this operating point", "llm_tokens_used": 0}
+            else:
+                hp = run_hybrid_probe(hyb[0], float(v), float(mu), hardware)
+                res["hybrid"] = hp
+                if hp["domain_status"] == OUT_OF_DOMAIN:
+                    dc = out.get("domain_check") or {}
+                    dc["in_certified_domain"], dc["status_tag"] = False, OUT_OF_DOMAIN
+                    dc["violations"] = [*dc.get("violations", []), *hp["violations"]]
+                    out["domain_check"], out["domain_status"] = dc, OUT_OF_DOMAIN
+        return out
 
     def _rail_signature(self, pdir: Path) -> tuple[Any, ...]:
         """Cache key over every input the rail verdict depends on, incl. the SQLite WAL and the sealed data packs."""

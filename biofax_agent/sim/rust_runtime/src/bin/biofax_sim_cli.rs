@@ -2,6 +2,7 @@
 //! Exit code 0 on success, 2 on malformed input. Never prints anything else on stdout.
 
 use biofax_sim_runtime::batch::{solve_batch, BatchRequest};
+use biofax_sim_runtime::hybrid_eval::{solve_hybrid_batch, HybridBatchIn};
 use std::io::{Read, Write};
 
 fn main() {
@@ -15,7 +16,41 @@ fn main() {
         eprintln!("biofax_sim_cli: failed to read stdin");
         std::process::exit(2);
     }
-    let req: BatchRequest = match serde_json::from_str(&raw) {
+    let value: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("biofax_sim_cli: invalid request JSON: {e}");
+            std::process::exit(2);
+        }
+    };
+    // Optional hybrid coupled-modeling dispatch; every other request is the unchanged LP batch protocol.
+    if let Some(h) = value.get("hybrid_batch") {
+        let hreq: HybridBatchIn = match serde_json::from_value(h.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("biofax_sim_cli: invalid hybrid_batch request: {e}");
+                std::process::exit(2);
+            }
+        };
+        match solve_hybrid_batch(&hreq) {
+            Ok(resp) => {
+                let out = match serde_json::to_string(&resp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("biofax_sim_cli: hybrid response not serialisable: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                std::io::stdout().write_all(out.as_bytes()).expect("stdout write");
+            }
+            Err(e) => {
+                eprintln!("biofax_sim_cli: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    let req: BatchRequest = match serde_json::from_value(value) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("biofax_sim_cli: invalid request JSON: {e}");

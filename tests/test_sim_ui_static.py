@@ -63,3 +63,23 @@ def test_workbench_renders_scope_banners_and_cache_aware_compile() -> None:
     for name in ("sim_python.zip", "sim_rust.zip", "sim_cpp20.zip"):
         assert name in APP
     assert "SIM_TARGET_NOT_BUILT" in APP
+
+
+def test_hybrid_ui_is_opt_in_and_epistemically_coloured() -> None:
+    for i in ("hybrid-mode-toggle", "hybrid-panel", "hybrid-port-preview", "assumptions-groups", "hybrid-substages", "hybrid-dossier-card",
+              "infeasibility-card", "spec-subtabs", "log-refutations", "hybrid-probe-controls"):
+        assert f'id="{i}"' in HTML, i
+    assert re.search(r'id="hybrid-panel"[^>]*\bhidden\b', HTML) and re.search(r'id="hybrid-dossier-card"[^>]*\bhidden\b', HTML)
+    assert not re.search(r'id="hybrid-mode-toggle"[^>]*\bchecked\b', HTML), "hybrid mode must default to OFF"
+    assert "Hybrid Tech Spec" in HTML and "HYBRID_DOMAIN_PRESETS" in APP and "hybrid_mode = true" in APP
+    css_hybrid = CSS.split("Optional hybrid coupled modeling")[1]
+    assert "--hybrid-fg: #38BDF8" in css_hybrid  # Steel-Cyan: secondary HYBRID badge / border only
+    assert ".hybrid-sealed" in css_hybrid and "--verdict-ok-bd" in css_hybrid.split(".hybrid-sealed")[1][:120]  # Bio-Teal = sealed
+    assert "--verdict-proof-bd" in css_hybrid.split(".hybrid-proof")[1][:120]  # Proof Indigo = certified infeasibility
+    assert "--verdict-warn-bd" in css_hybrid.split(".spec-subtab.hybrid-spec-tab.active")[1][:160]  # Amber = unsealed tech spec
+
+
+def test_probe_readout_never_tiles_hardware_setpoints() -> None:
+    body = JS.split("function hybridTiles")[1].split("function lock")[0]
+    assert "hwNames" in body and "hwNames.has(k)" in body
+    assert "hardware_vars" in body

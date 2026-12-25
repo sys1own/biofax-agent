@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from typing import Any
 
+from biofax_agent.composition.hybrid_wiring import contract_from_dict
 from biofax_agent.schemas.bioir import ALLOWLISTED_CHASSIS_PROFILES
-from biofax_agent.schemas.errors import PreflightRefusalError
+from biofax_agent.schemas.errors import HybridUnitMismatchError, PreflightRefusalError
+from biofax_agent.schemas.hybrid import ALLOWLISTED_HYBRID_DOMAINS, HybridDomain
 
 _NON_MODELING_KEYWORDS = (
     "wet-lab protocol",
@@ -66,8 +69,14 @@ def run_preflight_scope(
     max_feedstock_uptake: float | None = None,
     target_product_flux: float | None = None,
     known_terms: Iterable[str] | None = None,
+    hybrid_contract: dict[str, Any] | None = None,
 ) -> None:
-    """Reject out-of-scope chassis, non-modeling queries, or impossible carbon directives (fail closed)."""
+    """Reject out-of-scope chassis, non-modeling queries, or impossible carbon directives (fail closed).
+
+    With `hybrid_contract` (hybrid mode only) the coupling contract is also checked here, at zero cost: a domain outside the
+    five allow-listed process-engineering domains is `REFUSED_UNSUITABLE`; a port bridge or equation whose exact Q^7
+    dimensions do not close is `REFUSED_IMPOSSIBLE` (`E_HYBRID_UNIT_MISMATCH`).
+    """
     if chassis_profile not in ALLOWLISTED_CHASSIS_PROFILES:
         raise PreflightRefusalError(
             "REFUSED_UNSUITABLE",
@@ -99,3 +108,22 @@ def run_preflight_scope(
                 "REFUSED_IMPOSSIBLE",
                 f"Requested carbon flux ({req_c_out:.2f}) exceeds feedstock carbon ceiling ({max_c_in:.2f})",
             )
+    if hybrid_contract is not None:
+        run_hybrid_preflight(hybrid_contract)
+
+
+def run_hybrid_preflight(hybrid_contract: dict[str, Any]) -> None:
+    """Zero-spend scope + dimensional check of a hybrid coupling contract (raises PreflightRefusalError)."""
+    dom = hybrid_contract.get("domain") if isinstance(hybrid_contract, dict) else None
+    if dom not in {d.value for d in ALLOWLISTED_HYBRID_DOMAINS}:
+        raise PreflightRefusalError(
+            "REFUSED_UNSUITABLE",
+            f"hybrid domain {dom!r} is outside the allow-list ({', '.join(d.value for d in ALLOWLISTED_HYBRID_DOMAINS)})",
+        )
+    HybridDomain(dom)
+    try:
+        contract_from_dict(hybrid_contract)
+    except HybridUnitMismatchError as exc:
+        raise PreflightRefusalError("REFUSED_IMPOSSIBLE", f"{exc.code}: {exc.detail}") from exc
+    except ValueError as exc:
+        raise PreflightRefusalError("REFUSED_UNSUITABLE", f"hybrid contract rejected: {exc}") from exc

@@ -34,6 +34,13 @@ from biofax_agent.control.live_pipeline import (
 from biofax_agent.control.llm_two_stage import LLMProvider, ProviderError
 from biofax_agent.data_packs.loader import DataPackLoader
 from biofax_agent.data_packs.registry import BUNDLED_PACKS_DIR
+from biofax_agent.docs_writer.hybrid_docs import (
+    HYBRID_DOSSIER_RECEIPT,
+    hybrid_dossier_seal,
+    hybrid_dossier_sections,
+    results_view,
+    write_hybrid_tech_spec,
+)
 from biofax_agent.docs_writer.metabolic_spec import write_metabolic_spec
 from biofax_agent.docs_writer.pathway_dossier import inline_code, write_pathway_dossier
 from biofax_agent.docs_writer.progress_log import append_progress_log
@@ -49,7 +56,7 @@ log = logging.getLogger("biofax.run")
 SUPPORTED_PROVIDERS = ("deepseek",)
 RUN_ARTIFACTS = (
     "state.db", "state.db-wal", "state.db-shm", "PATHWAY_DOSSIER.md", "METABOLIC_SPEC.md",
-    "PROGRESS_LOG.md", "run_manifest.json", "run_results.json", "model", "sim_archive",
+    "PROGRESS_LOG.md", "run_manifest.json", "run_results.json", "model", "sim_archive", "HYBRID_TECH_SPEC.md",
 )
 
 
@@ -185,6 +192,8 @@ def render_dossier(run_id: str, outcome: RunOutcome, pdir: Path, loader: DataPac
         ]))
         sections.append(("Epistemic Gates", [f"`{g['gate']}`: {g.get('status') or ('PASS' if g['passed'] else 'FAIL')} — {g['detail']}" for g in outcome.gates]))
         sections.append(("Assumptions Ledger", _ledger_lines(outcome)))
+    if outcome.hybrid is not None:  # hybrid mode only: sealed hybrid sections live inside the 0x16 body
+        sections.extend(hybrid_dossier_sections(outcome.hybrid))
     if outcome.global_bound.get("certificate"):
         gbd = outcome.global_bound
         cert = gbd["certificate"]
@@ -261,6 +270,12 @@ def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPa
         (pdir / "model" / "system_ir.json").write_text(
             json.dumps(outcome.system_ir.model_dump(mode="json"), indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
+    if outcome.hybrid is not None:
+        hy = outcome.hybrid
+        (pdir / "model" / "hybrid_contract.json").write_text(json.dumps(hy["contract"], indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if hy.get("ir"):
+            (pdir / "model" / "hybrid_ir.json").write_text(json.dumps(hy["ir"], indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        outcome.receipts = {**outcome.receipts, **hy.get("receipts", {}), HYBRID_DOSSIER_RECEIPT: hybrid_dossier_seal(hy)}
     results = {
         "run_id": run_id, "verdict": outcome.verdict, "certification_scope": CERT_SCOPE_PATHWAY_ONLY, "exit_code": outcome.exit_code, "cycles": outcome.cycles,
         "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "lock": outcome.lock, "tokens": outcome.tokens,
@@ -269,6 +284,8 @@ def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPa
         "refutations": outcome.refutations, "stop_reason": outcome.stop_reason, "exploratory_notes": outcome.exploratory_notes,
         "global_bound": outcome.global_bound,
     }
+    if outcome.hybrid is not None:  # key appears ONLY in hybrid mode (default-off results are unchanged)
+        results["hybrid"] = results_view(outcome.hybrid)
     _atomic_write_json(pdir / RESULTS_FILE, results)
     results_seal = seal_results_bytes((pdir / RESULTS_FILE).read_bytes())
     for c in outcome.cycle_log:
@@ -279,6 +296,7 @@ def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPa
     append_progress_log(pdir, outcome.cycles, f"Run {run_id}: {outcome.verdict}; settled ${outcome.spent_usd:.6f} of ${outcome.cap_usd:.2f}")
     _, dossier_seal = render_dossier(run_id, outcome, pdir, loader)
     billing_rows, billing_head = seal_billing_state(pdir / "state.db") if (pdir / "state.db").exists() else (None, None)
+    hyb = outcome.hybrid or {}
     RunManifest(
         run_id=run_id,
         chassis_profile=outcome.lock["chassis_profile"],
@@ -291,7 +309,13 @@ def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPa
         billing_rows=billing_rows,
         billing_head_hash=billing_head,
         verdict=outcome.verdict,
+        **({
+            "hybrid_domain": hyb["domain"], "hybrid_coupling_mode": hyb["coupling_mode"], "hybrid_contract_seal": hyb["contract_seal"],
+            "hybrid_ir_seal": hyb.get("ir_seal"), "hybrid_parity_seal": hyb.get("parity_seal"),
+        } if outcome.hybrid is not None else {}),
     ).write_json(pdir / "run_manifest.json")
+    if outcome.hybrid is not None:
+        write_hybrid_tech_spec(pdir, run_id, results["hybrid"], (results["hybrid"].get("operating_point") or {}).get("v_prod"), outcome.lock.get("mu_min"))
     write_metabolic_spec(
         pdir, run_id, outcome.lock["chassis_profile"],
         exploratory_notes=outcome.exploratory_notes or ["No verified candidate: refine the directive or raise the budget and retry."],
@@ -416,7 +440,9 @@ class RunManager:
                 run_id, "run_completed",
                 {"run_id": run_id, "verdict": outcome.verdict, "certification_scope": CERT_SCOPE_PATHWAY_ONLY, "exit_code": outcome.exit_code, "dossier_seal": art["dossier_seal"],
                  "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "cycles": res["cycles"], "tokens": outcome.tokens,
-                 **({"simulator": simulator} if simulator is not None else {})},
+                 **({"simulator": simulator} if simulator is not None else {}),
+                 **({"hybrid": {"status": res["hybrid"]["status"], "domain": res["hybrid"]["domain"],
+                                "coupling_mode": res["hybrid"]["coupling_mode"]}} if "hybrid" in res else {})},
                 terminal=True,
             )
         except (PipelineError, ProviderError) as exc:

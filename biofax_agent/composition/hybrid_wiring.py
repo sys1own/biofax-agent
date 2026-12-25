@@ -1,0 +1,804 @@
+"""Hybrid coupled-modeling wiring (Layer 3): exact Q^7 port bridges, a safe JSON-AST evaluator, Tarjan/Kahn wiring.
+
+* Dimensional closure is checked in the frozen exact-rational Q^7 algebra (`BioUnit`, imported read-only): a bridge or an
+  equation whose dimensions do not close fails with `HybridUnitMismatchError` (`E_HYBRID_UNIT_MISMATCH`).
+* Equations are *data*: a JSON AST over a closed op set. There is no `eval`/`exec`/`sympify` anywhere.
+* The dependency graph over equation targets is condensed with Tarjan SCC + Kahn layering; every cyclic block is torn at
+  a greedy feedback vertex set so a Newton/Anderson solve iterates only on the tear variables.
+* Five canonical templates (one per allow-listed `HybridDomain`) carry the engineering equations, the hardware box, the
+  empirical priors that need explicit sign-off, and the process / interface constraints.
+"""
+
+from __future__ import annotations
+
+import math
+from fractions import Fraction
+from typing import Any
+
+from biofax_agent.composition.tarjan_scc import find_sccs
+from biofax_agent.hypo_verify.ir.unit_algebra import UNIT_REGISTRY, BioUnit
+from biofax_agent.schemas.errors import HybridUnitMismatchError, PreflightRefusalError
+from biofax_agent.schemas.hybrid import (
+    ALLOWLISTED_HYBRID_DOMAINS,
+    CouplingMode,
+    HybridConstraintSpec,
+    HybridCouplingContract,
+    HybridDomain,
+    HybridEquationSpec,
+    HybridObjectiveSpec,
+    HybridSccBlock,
+    HybridSystemIR,
+    HybridVarSpec,
+    PortBridgeSpec,
+)
+
+# --------------------------------------------------------------------------------------------- Q^7 unit registry
+_DIM_ORDER = ("M", "L", "T", "I", "Th", "N", "J")
+
+
+def _u(**e: int | Fraction) -> BioUnit:
+    return BioUnit(tuple(Fraction(e.get(k, 0)) for k in _DIM_ORDER))  # type: ignore[arg-type]
+
+
+HYBRID_SI_UNIT_REGISTRY: dict[str, BioUnit] = {
+    **UNIT_REGISTRY,
+    "h_inv": _u(T=-1),
+    "s": _u(T=1),
+    "s_inv": _u(T=-1),
+    "kg": _u(M=1),
+    "m": _u(L=1),
+    "m2": _u(L=2),
+    "m3": _u(L=3),
+    "m_inv": _u(L=-1),
+    "mol": _u(N=1),
+    "A": _u(I=1),
+    "A_m_inv2": _u(L=-2, I=1),
+    "A_kg_inv": _u(M=-1, I=1),
+    "A_m3_mol_inv": _u(L=3, I=1, N=-1),
+    "V": _u(M=1, L=2, T=-3, I=-1),
+    "ohm_m2": _u(M=1, L=4, T=-3, I=-2),
+    "C_mol_inv": _u(T=1, I=1, N=-1),
+    "J_mol_inv": _u(M=1, L=2, T=-2, N=-1),
+    "J_mol_inv_K_inv": _u(M=1, L=2, T=-2, N=-1, Th=-1),
+    "W": _u(M=1, L=2, T=-3),
+    "W_m_inv2": _u(M=1, T=-3),
+    "W_m_inv3": _u(M=1, L=-1, T=-3),
+    "W_m_inv2_K_inv": _u(M=1, T=-3, Th=-1),
+    "Pa": _u(M=1, L=-1, T=-2),
+    "Pa_s": _u(M=1, L=-1, T=-1),
+    "kg_m_inv3": _u(M=1, L=-3),
+    "kg_m_inv2": _u(M=1, L=-2),
+    "m2_kg_inv": _u(M=-1, L=2),
+    "mol_kg_inv_s_inv": _u(M=-1, T=-1, N=1),
+    "mol_m_inv3": _u(L=-3, N=1),
+    "mol_m_inv3_s_inv": _u(L=-3, T=-1, N=1),
+    "mol_m_inv2_s_inv": _u(L=-2, T=-1, N=1),
+    "mol_s_inv": _u(T=-1, N=1),
+    "m3_s_inv": _u(L=3, T=-1),
+}
+
+R_GAS = 8.314462618  # J mol^-1 K^-1 (exact SI)
+FARADAY = 96485.33212  # C mol^-1
+MMOL_GDW_H_TO_MOL_KG_S = 1.0 / 3600.0  # (1e-3 mol)/(1e-3 kg)/(3600 s)
+
+
+def unit_dim(name: str) -> BioUnit:
+    try:
+        return HYBRID_SI_UNIT_REGISTRY[name]
+    except KeyError as exc:
+        raise HybridUnitMismatchError(f"unit '{name}' is not in the Q^7 hybrid unit registry") from exc
+
+
+def _fmt_dim(u: BioUnit) -> str:
+    parts = [f"{n}^{e}" for n, e in zip(_DIM_ORDER, u.exps) if e != 0]
+    return "[" + (" ".join(parts) or "1") + "]"
+
+
+# ------------------------------------------------------------------------------------------------- AST helpers
+class AstEvalError(ValueError):
+    """An AST node is malformed, unbound, outside the closed op set, or produced a non-finite value."""
+
+
+_UNARY = ("neg", "exp", "ln", "sqrt", "asinh", "abs")
+_NARY = ("add", "mul", "min", "max")
+_BINARY = ("sub", "div", "pow")
+AST_OPS = ("const", "var", *_UNARY, *_NARY, *_BINARY)
+
+
+def C(value: float, unit: str = "dimensionless") -> dict[str, Any]:
+    return {"op": "const", "value": float(value), "unit": unit}
+
+
+def V(name: str) -> dict[str, Any]:
+    return {"op": "var", "name": name}
+
+
+def _op(name: str, *args: dict[str, Any]) -> dict[str, Any]:
+    return {"op": name, "args": list(args)}
+
+
+def add(*a: dict[str, Any]) -> dict[str, Any]:
+    return _op("add", *a)
+
+
+def sub(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    return _op("sub", a, b)
+
+
+def mul(*a: dict[str, Any]) -> dict[str, Any]:
+    return _op("mul", *a)
+
+
+def div(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    return _op("div", a, b)
+
+
+def pw(a: dict[str, Any], e: float) -> dict[str, Any]:
+    return _op("pow", a, C(e))
+
+
+def neg(a: dict[str, Any]) -> dict[str, Any]:
+    return _op("neg", a)
+
+
+def exp_(a: dict[str, Any]) -> dict[str, Any]:
+    return _op("exp", a)
+
+
+def asinh_(a: dict[str, Any]) -> dict[str, Any]:
+    return _op("asinh", a)
+
+
+def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
+    args = node.get("args")
+    if not isinstance(args, list) or not all(isinstance(a, dict) for a in args):
+        raise AstEvalError(f"op '{node.get('op')}' needs an `args` list of AST nodes")
+    return args
+
+
+def ast_validate(node: Any, depth: int = 0) -> None:
+    """Structural validation of an AST (closed op set, arity, bounded depth). Raises AstEvalError."""
+    if depth > 64 or not isinstance(node, dict):
+        raise AstEvalError("AST is not an object or is nested too deeply")
+    op = node.get("op")
+    if op == "const":
+        val = node.get("value")
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise AstEvalError("const node needs a finite numeric `value`")
+        return
+    if op == "var":
+        if not isinstance(node.get("name"), str) or not node["name"]:
+            raise AstEvalError("var node needs a non-empty `name`")
+        return
+    if op not in AST_OPS:
+        raise AstEvalError(f"unsupported AST op {op!r}; allowed: {', '.join(AST_OPS)}")
+    kids = _children(node)
+    lo, hi = (1, 1) if op in _UNARY else (2, 2) if op in _BINARY else (2, 64)
+    if not (lo <= len(kids) <= hi):
+        raise AstEvalError(f"op '{op}' needs {lo}..{hi} args, got {len(kids)}")
+    for k in kids:
+        ast_validate(k, depth + 1)
+
+
+def ast_free_vars(node: dict[str, Any]) -> set[str]:
+    if node.get("op") == "var":
+        return {str(node["name"])}
+    out: set[str] = set()
+    if node.get("op") != "const":
+        for k in _children(node):
+            out |= ast_free_vars(k)
+    return out
+
+
+def eval_ast_safe(node: dict[str, Any], env: dict[str, float]) -> float:
+    """Total, closed-form evaluation of a JSON AST. Mirrors `hybrid_eval::eval_ast` in the Rust runtime op for op."""
+    op = node.get("op")
+    if op == "const":
+        return float(node["value"])
+    if op == "var":
+        name = str(node["name"])
+        if name not in env:
+            raise AstEvalError(f"unbound variable '{name}'")
+        return float(env[name])
+    kids = _children(node)
+    try:
+        if op in _NARY:
+            vals = [eval_ast_safe(k, env) for k in kids]
+            acc = vals[0]
+            for y in vals[1:]:
+                acc = acc + y if op == "add" else acc * y if op == "mul" else min(acc, y) if op == "min" else max(acc, y)
+            out = acc
+        elif op in _BINARY:
+            x, y = eval_ast_safe(kids[0], env), eval_ast_safe(kids[1], env)
+            if op == "sub":
+                out = x - y
+            elif op == "div":
+                if y == 0.0:
+                    raise AstEvalError("division by zero")
+                out = x / y
+            else:
+                out = math.pow(x, y)
+        elif op in _UNARY:
+            x = eval_ast_safe(kids[0], env)
+            out = {"neg": lambda: -x, "exp": lambda: math.exp(x), "ln": lambda: math.log(x), "sqrt": lambda: math.sqrt(x),
+                   "asinh": lambda: math.asinh(x), "abs": lambda: abs(x)}[op]()
+        else:
+            raise AstEvalError(f"unsupported AST op {op!r}")
+    except (ValueError, OverflowError, ZeroDivisionError) as exc:
+        if isinstance(exc, AstEvalError):
+            raise
+        raise AstEvalError(f"op '{op}' is undefined for its arguments: {exc}") from exc
+    if not math.isfinite(out):
+        raise AstEvalError(f"non-finite result in op '{op}'")
+    return out
+
+
+def ast_to_str(node: dict[str, Any]) -> str:
+    """Compact infix rendering used in sealed proof text (never parsed back)."""
+    op = node.get("op")
+    if op == "const":
+        return f"{float(node['value']):g}"
+    if op == "var":
+        return str(node["name"])
+    kids = [ast_to_str(k) for k in _children(node)]
+    sym = {"add": " + ", "sub": " - ", "mul": " * ", "div": " / "}
+    if op in sym:
+        return "(" + sym[op].join(kids) + ")"
+    if op == "pow":
+        return f"({kids[0]})^({kids[1]})"
+    return f"{op}(" + ", ".join(kids) + ")"
+
+
+def _exact_exponent(value: float) -> Fraction:
+    frac = Fraction(value).limit_denominator(1000)
+    if float(frac) != value:
+        raise HybridUnitMismatchError(f"pow exponent {value!r} is not an exact small rational; dimensions cannot be tracked")
+    return frac
+
+
+def ast_dim(node: dict[str, Any], dims: dict[str, BioUnit]) -> BioUnit:
+    """Exact Q^7 dimension of an AST under `dims` (variable -> dimension). Raises HybridUnitMismatchError on any mismatch."""
+    op = node.get("op")
+    if op == "const":
+        return unit_dim(str(node.get("unit", "dimensionless")))
+    if op == "var":
+        name = str(node["name"])
+        if name not in dims:
+            raise HybridUnitMismatchError(f"variable '{name}' has no declared unit")
+        return dims[name]
+    kids = _children(node)
+    one = unit_dim("dimensionless")
+    if op in ("add", "sub", "min", "max"):
+        ds = [ast_dim(k, dims) for k in kids]
+        for d in ds[1:]:
+            if d != ds[0]:
+                raise HybridUnitMismatchError(f"'{op}' mixes incompatible dimensions {_fmt_dim(ds[0])} and {_fmt_dim(d)}")
+        return ds[0]
+    if op == "mul":
+        d = one
+        for k in kids:
+            d = d * ast_dim(k, dims)
+        return d
+    if op == "div":
+        return ast_dim(kids[0], dims) / ast_dim(kids[1], dims)
+    if op in ("neg", "abs"):
+        return ast_dim(kids[0], dims)
+    if op == "pow":
+        if kids[1].get("op") != "const":
+            raise HybridUnitMismatchError("pow needs a constant exponent so the result dimension is exact")
+        e = _exact_exponent(float(kids[1]["value"]))
+        base = ast_dim(kids[0], dims)
+        return BioUnit(tuple(x * e for x in base.exps))  # type: ignore[arg-type]
+    if op in ("exp", "ln", "asinh"):
+        d = ast_dim(kids[0], dims)
+        if d != one:
+            raise HybridUnitMismatchError(f"'{op}' needs a dimensionless argument, got {_fmt_dim(d)}")
+        return one
+    if op == "sqrt":
+        base = ast_dim(kids[0], dims)
+        return BioUnit(tuple(x / 2 for x in base.exps))  # type: ignore[arg-type]
+    raise HybridUnitMismatchError(f"unsupported AST op {op!r}")
+
+
+# ------------------------------------------------------------------------------------------ port bridge (Q^7)
+def verify_port_bridge_q7(bridge: PortBridgeSpec) -> PortBridgeSpec:
+    """dim(source) * prod(dim(factor_k)) must equal dim(target) exactly; returns a copy marked VERIFIED_Q7, else fails closed."""
+    src, tgt = unit_dim(bridge.source_unit), unit_dim(bridge.target_unit)
+    dim_out = src
+    for name, mult, unit in bridge.conversion_factors:
+        if not math.isfinite(mult) or mult == 0.0:
+            raise HybridUnitMismatchError(f"conversion factor '{name}' must be finite and non-zero (got {mult!r})", bridge.bridge_id)
+        dim_out = dim_out * unit_dim(unit)
+    if not math.isfinite(bridge.offset):
+        raise HybridUnitMismatchError("bridge offset must be finite", bridge.bridge_id)
+    if dim_out != tgt:
+        raise HybridUnitMismatchError(
+            f"bridge '{bridge.bridge_id}': {bridge.source_unit} {_fmt_dim(src)} "
+            f"x factors -> {_fmt_dim(dim_out)} does not equal target {bridge.target_unit} {_fmt_dim(tgt)}",
+            bridge.bridge_id,
+        )
+    return bridge.model_copy(update={"proof_status": "VERIFIED_Q7"})
+
+
+def bridge_factor(bridge: PortBridgeSpec) -> float:
+    f = 1.0
+    for _name, mult, _unit in bridge.conversion_factors:
+        f *= float(mult)
+    return f
+
+
+def bridge_equation(bridge: PortBridgeSpec) -> HybridEquationSpec:
+    """A bridge as an explicit equation `target = source * prod(multipliers) + offset` (evaluated by Python *and* Rust)."""
+    terms = [V(bridge.source_model_port)] + [C(m, u) for _n, m, u in bridge.conversion_factors]
+    body = mul(*terms) if len(terms) > 1 else terms[0]
+    if bridge.offset != 0.0:
+        body = add(body, C(bridge.offset, bridge.target_unit))
+    return HybridEquationSpec(
+        eq_id=f"bridge::{bridge.bridge_id}", target_var=bridge.target_engineering_var, target_unit=bridge.target_unit,
+        expr_ast=body, form="EXPLICIT", domain_equation_label=f"port bridge {bridge.source_model_port} -> {bridge.target_engineering_var}",
+    )
+
+
+# ------------------------------------------------------------------------------------------ dimension context
+def contract_dims(contract: HybridCouplingContract | HybridSystemIR, include_ports: bool = True) -> dict[str, BioUnit]:
+    dims: dict[str, BioUnit] = {}
+    if include_ports:
+        for b in contract.port_bridges:
+            dims.setdefault(b.source_model_port, unit_dim(b.source_unit))
+    for b in contract.port_bridges:
+        dims[b.target_engineering_var] = unit_dim(b.target_unit)
+    for hv in (*contract.hardware_vars, *contract.empirical_priors):
+        dims[hv.name] = unit_dim(hv.unit)
+    for eq in contract.equations:
+        dims[eq.target_var] = unit_dim(eq.target_unit)
+    return dims
+
+
+def verify_contract_q7(contract: HybridCouplingContract) -> HybridCouplingContract:
+    """Verify every bridge and every equation in exact Q^7. Returns the contract with bridges marked VERIFIED_Q7."""
+    names: set[str] = set()
+    for hv in (*contract.hardware_vars, *contract.empirical_priors):
+        unit_dim(hv.unit)
+        if not (math.isfinite(hv.lo) and math.isfinite(hv.hi) and hv.lo < hv.hi):
+            raise ValueError(f"hardware variable '{hv.name}' needs finite lo < hi")
+        if not (hv.lo <= hv.default_value <= hv.hi):
+            raise ValueError(f"hardware variable '{hv.name}' default {hv.default_value} is outside [{hv.lo}, {hv.hi}]")
+        if hv.name in names:
+            raise ValueError(f"duplicate variable name '{hv.name}'")
+        names.add(hv.name)
+    bridges = tuple(verify_port_bridge_q7(b) for b in contract.port_bridges)
+    dims = contract_dims(contract)
+    targets: set[str] = {b.target_engineering_var for b in bridges}
+    for eq in contract.equations:
+        ast_validate(eq.expr_ast)
+        if eq.target_var in targets or eq.target_var in names:
+            raise ValueError(f"variable '{eq.target_var}' is defined more than once")
+        targets.add(eq.target_var)
+        d = ast_dim(eq.expr_ast, dims)
+        if d != unit_dim(eq.target_unit):
+            raise HybridUnitMismatchError(
+                f"equation '{eq.eq_id}': right-hand side is {_fmt_dim(d)} but target '{eq.target_var}' is "
+                f"{eq.target_unit} {_fmt_dim(unit_dim(eq.target_unit))}"
+            )
+    known = set(dims)
+    for o in contract.objectives:
+        if o.metric_var not in known:
+            raise ValueError(f"objective '{o.objective_id}' references unknown variable '{o.metric_var}'")
+        if unit_dim(o.unit) != dims[o.metric_var]:
+            raise HybridUnitMismatchError(f"objective '{o.objective_id}' unit {o.unit} does not match '{o.metric_var}'")
+    for c in contract.constraints:
+        if c.metric_var not in known:
+            raise ValueError(f"constraint '{c.constraint_id}' references unknown variable '{c.metric_var}'")
+        if unit_dim(c.unit) != dims[c.metric_var]:
+            raise HybridUnitMismatchError(f"constraint '{c.constraint_id}' unit {c.unit} does not match '{c.metric_var}'")
+        if not math.isfinite(c.threshold):
+            raise ValueError(f"constraint '{c.constraint_id}' threshold must be finite")
+    return contract.model_copy(update={"port_bridges": bridges})
+
+
+# ----------------------------------------------------------------------------------------------- SCC wiring
+def _greedy_tear(nodes: list[str], deps: dict[str, set[str]]) -> list[str]:
+    """Greedy feedback vertex set: repeatedly tear the node that feeds the most nodes of a cyclic block (ties -> largest name)."""
+    tears: list[str] = []
+    remaining = set(nodes)
+    while True:
+        graph = {n: sorted(d for d in deps[n] if d in remaining) for n in remaining}
+        cyc = [c for c in find_sccs(graph) if len(c) > 1 or c[0] in graph[c[0]]]
+        if not cyc:
+            return sorted(tears)
+        comp = cyc[0]
+        indeg = {n: sum(1 for m in comp if n in deps[m]) for n in comp}
+        pick = max(comp, key=lambda n: (indeg[n], n))
+        tears.append(pick)
+        remaining.discard(pick)
+
+
+def _topo(nodes: list[str], deps: dict[str, set[str]]) -> list[str]:
+    left, order = set(nodes), []
+    while left:
+        ready = sorted(n for n in left if not (deps[n] & left))
+        if not ready:
+            raise ValueError("internal: residual cycle after tearing")
+        order.append(ready[0])
+        left.discard(ready[0])
+    return order
+
+
+def wire_hybrid_system(contract: HybridCouplingContract, bioir_seal: str | None = None) -> HybridSystemIR:
+    """Q^7-verify, Tarjan-condense, Kahn-layer and tear the contract; returns the sealed (0x41) `HybridSystemIR`."""
+    verified = verify_contract_q7(contract)
+    eq_by_target = {e.target_var: e for e in verified.equations}
+    inputs = {b.source_model_port for b in verified.port_bridges} | {b.target_engineering_var for b in verified.port_bridges}
+    inputs |= {hv.name for hv in (*verified.hardware_vars, *verified.empirical_priors)}
+    deps: dict[str, set[str]] = {}
+    for t, eq in eq_by_target.items():
+        free = ast_free_vars(eq.expr_ast)
+        unknown = free - set(eq_by_target) - inputs
+        if unknown:
+            raise ValueError(f"equation '{eq.eq_id}' uses undefined variable(s): {', '.join(sorted(unknown))}")
+        deps[t] = (free & set(eq_by_target))
+    graph = {t: sorted(d) for t, d in deps.items()}
+    comps = find_sccs(graph)  # dependencies are emitted before their dependents
+    comp_of = {n: i for i, comp in enumerate(comps) for n in comp}
+    layer: dict[int, int] = {}
+    for i, comp in enumerate(comps):  # `comps` is already in dependency order
+        ext = {comp_of[d] for n in comp for d in deps[n] if comp_of[d] != i}
+        layer[i] = 0 if not ext else 1 + max(layer[j] for j in ext)
+    order = sorted(range(len(comps)), key=lambda i: (layer[i], comps[i][0]))
+    blocks: list[HybridSccBlock] = []
+    tear_vars: list[str] = []
+    for bi, i in enumerate(order):
+        nodes = comps[i]
+        cyclic = len(nodes) > 1 or nodes[0] in deps[nodes[0]]
+        tear_edges: tuple[tuple[str, str], ...] = ()
+        if cyclic:
+            if any(eq_by_target[n].form == "RESIDUAL" for n in nodes):
+                tears = sorted(nodes)  # implicit equations cannot be evaluated sequentially: iterate on every node
+            else:
+                tears = _greedy_tear(nodes, deps)
+            tear_vars.extend(tears)
+            tear_edges = tuple(sorted((d, t) for t in tears for d in deps[t] if d in nodes))
+        blocks.append(
+            HybridSccBlock(
+                block_id=f"blk_{bi}", kahn_layer=layer[i], nodes=tuple(nodes), is_cyclic_scc=cyclic, tear_edges=tear_edges,
+                solver_strategy="DEUFLHARD_NEWTON_ANDERSON" if cyclic else "SEQUENTIAL_EVAL",
+            )
+        )
+    if verified.coupling_mode == CouplingMode.DOWNSTREAM_SIZING and any(b.is_cyclic_scc for b in blocks):
+        raise ValueError("DOWNSTREAM_SIZING contracts must be acyclic; use BIDIRECTIONAL_FEEDBACK for a feedback loop")
+    if verified.coupling_mode == CouplingMode.BIDIRECTIONAL_FEEDBACK and not any(b.is_cyclic_scc for b in blocks):
+        raise ValueError("BIDIRECTIONAL_FEEDBACK contracts need at least one cyclic block (no feedback loop was found)")
+    ir = HybridSystemIR(
+        bioir_seal=bioir_seal, contract_seal=verified.compute_seal(), domain=verified.domain, coupling_mode=verified.coupling_mode,
+        port_bridges=verified.port_bridges, equations=verified.equations, hardware_vars=verified.hardware_vars,
+        empirical_priors=verified.empirical_priors, objectives=verified.objectives, constraints=verified.constraints,
+        scc_blocks=tuple(blocks), tear_variables=tuple(sorted(tear_vars)),
+    )
+    return ir.sealed()
+
+
+def runtime_blocks(ir: HybridSystemIR) -> list[dict[str, Any]]:
+    """Blocks in evaluation order, with the tear / sequential-order split the Python oracle and the Rust runtime both consume.
+
+    Bridge equations are acyclic singletons evaluated first; the IR's own blocks follow in Kahn order.
+    """
+    eq_by_target = {e.target_var: e for e in ir.equations}
+    deps = {t: ast_free_vars(e.expr_ast) & set(eq_by_target) for t, e in eq_by_target.items()}
+    out: list[dict[str, Any]] = [
+        {"nodes": [b.target_engineering_var], "cyclic": False, "tear": [], "order": []} for b in ir.port_bridges
+    ]
+    for blk in ir.scc_blocks:
+        if not blk.is_cyclic_scc:
+            out.append({"nodes": list(blk.nodes), "cyclic": False, "tear": [], "order": []})
+            continue
+        nodes = list(blk.nodes)
+        tears = sorted({t for _d, t in blk.tear_edges}) or sorted(nodes)
+        rest = [n for n in nodes if n not in tears]
+        order = _topo(rest, {n: deps[n] & set(rest) for n in rest})
+        out.append({"nodes": nodes, "cyclic": True, "tear": tears, "order": order})
+    return out
+
+
+def runtime_equations(ir: HybridSystemIR) -> list[dict[str, Any]]:
+    """Every equation (bridges first) in the JSON shape consumed by both runtimes."""
+    eqs = [bridge_equation(b) for b in ir.port_bridges] + list(ir.equations)
+    return [{"target": e.target_var, "form": e.form, "expr": e.expr_ast, "guess": 1.0} for e in eqs]
+
+
+# ------------------------------------------------------------------------------------------ domain templates
+_V_PROD_SI = PortBridgeSpec(
+    bridge_id="br_v_prod_si", source_model_port="v_prod", source_unit="mmol_gdw_inv_h_inv",
+    target_engineering_var="v_prod_mol_kg_s", target_unit="mol_kg_inv_s_inv",
+    conversion_factors=(("mmol_gdw_h_to_mol_kg_s", MMOL_GDW_H_TO_MOL_KG_S, "dimensionless"),),
+)
+
+
+def _hv(name: str, unit: str, lo: float, hi: float, default: float, desc: str, prior: bool = False) -> HybridVarSpec:
+    return HybridVarSpec(
+        name=name, unit=unit, lo=lo, hi=hi, default_value=default, is_empirical_prior=prior,
+        prior_source_tier="HYBRID_EMPIRICAL_PRIOR" if prior else "USER_LOCKED", description=desc,
+    )
+
+
+def _eq(target: str, unit: str, ast: dict[str, Any], label: str) -> HybridEquationSpec:
+    return HybridEquationSpec(eq_id=f"eq_{target}", target_var=target, target_unit=unit, expr_ast=ast, form="EXPLICIT", domain_equation_label=label)
+
+
+def _bioreactor() -> HybridCouplingContract:
+    return HybridCouplingContract(
+        domain=HybridDomain.BIOREACTOR_TRANSPORT, coupling_mode=CouplingMode.DOWNSTREAM_SIZING, port_bridges=(_V_PROD_SI,),
+        hardware_vars=(
+            _hv("V_reactor_m3", "m3", 0.5, 20.0, 2.0, "working volume"),
+            _hv("X_biomass_kg_m3", "kg_m_inv3", 2.0, 50.0, 5.0, "biomass concentration"),
+            _hv("C_L_mol_m3", "mol_m_inv3", 0.02, 0.15, 0.06, "dissolved-oxygen setpoint"),
+            _hv("dT_cool_K", "K", 3.0, 25.0, 10.0, "culture-to-coolant approach temperature"),
+        ),
+        empirical_priors=(
+            _hv("y_O2_mol_mol", "dimensionless", 1.0, 3.0, 1.5, "mol O2 consumed per mol product-flux equivalent", True),
+            _hv("q_O2_J_mol", "J_mol_inv", 4.0e5, 5.0e5, 4.6e5, "metabolic heat released per mol O2", True),
+            _hv("U_jacket_W_m2_K", "W_m_inv2_K_inv", 300.0, 1500.0, 800.0, "jacket overall heat-transfer coefficient", True),
+            _hv("C_sat_mol_m3", "mol_m_inv3", 0.15, 0.25, 0.21, "oxygen saturation concentration", True),
+        ),
+        equations=(
+            _eq("OUR_mol_m3_s", "mol_m_inv3_s_inv", mul(V("v_prod_mol_kg_s"), V("X_biomass_kg_m3"), V("y_O2_mol_mol")), "oxygen uptake rate = q_p * X * Y_O2"),
+            _eq("k_L_a_s_inv", "s_inv", div(V("OUR_mol_m3_s"), sub(V("C_sat_mol_m3"), V("C_L_mol_m3"))), "kLa = OUR / (C* - C_L)"),
+            _eq("Q_metabolic_W", "W", mul(V("OUR_mol_m3_s"), V("V_reactor_m3"), V("q_O2_J_mol")), "metabolic heat = OUR * V * q_O2"),
+            _eq("A_jacket_m2", "m2", div(V("Q_metabolic_W"), mul(V("U_jacket_W_m2_K"), V("dT_cool_K"))), "jacket area = Q / (U * dT)"),
+        ),
+        objectives=(
+            HybridObjectiveSpec(objective_id="min_A_jacket", metric_var="A_jacket_m2", direction="MINIMIZE", unit="m2"),
+            HybridObjectiveSpec(objective_id="min_kLa", metric_var="k_L_a_s_inv", direction="MINIMIZE", unit="s_inv"),
+        ),
+        constraints=(
+            HybridConstraintSpec(constraint_id="kLa_max_s_inv", metric_var="k_L_a_s_inv", comparator="<=", threshold=0.2, unit="s_inv", origin="PROCESS"),
+            HybridConstraintSpec(constraint_id="A_jacket_max_m2", metric_var="A_jacket_m2", comparator="<=", threshold=10.0, unit="m2", origin="INTERFACE"),
+        ),
+    )
+
+
+def _electrochemical() -> HybridCouplingContract:
+    k_rt = div(mul(C(R_GAS, "J_mol_inv_K_inv"), V("T_CELL_K")), mul(C(0.5), C(FARADAY, "C_mol_inv")))
+    return HybridCouplingContract(
+        domain=HybridDomain.ELECTROCHEMICAL_CELL, coupling_mode=CouplingMode.BIDIRECTIONAL_FEEDBACK,
+        port_bridges=(
+            _V_PROD_SI,
+            PortBridgeSpec(
+                bridge_id="br_i_spec", source_model_port="v_prod", source_unit="mmol_gdw_inv_h_inv",
+                target_engineering_var="i_spec_A_kg", target_unit="A_kg_inv",
+                conversion_factors=(
+                    ("faraday", FARADAY, "C_mol_inv"), ("electrons_per_product", 2.0, "dimensionless"),
+                    ("mmol_gdw_h_to_mol_kg_s", MMOL_GDW_H_TO_MOL_KG_S, "dimensionless"),
+                ),
+            ),
+        ),
+        hardware_vars=(
+            _hv("E_APPLIED_V", "V", 0.8, 3.0, 1.6, "applied cell voltage"),
+            _hv("T_CELL_K", "K", 290.0, 330.0, 310.0, "cell temperature"),
+            _hv("biomass_areal_kg_m2", "kg_m_inv2", 0.005, 0.2, 0.05, "electrode biomass loading"),
+        ),
+        empirical_priors=(
+            _hv("j0_A_m2", "A_m_inv2", 0.01, 10.0, 0.5, "exchange current density", True),
+            _hv("R_ohm_m2", "ohm_m2", 0.002, 0.2, 0.02, "area-specific ohmic resistance", True),
+        ),
+        equations=(
+            _eq("j_base_A_m2", "A_m_inv2", mul(V("i_spec_A_kg"), V("biomass_areal_kg_m2")), "metabolic electron supply per electrode area"),
+            _eq("eta_V", "V", mul(k_rt, asinh_(div(V("j_cell_A_m2"), mul(C(2.0), V("j0_A_m2"))))), "Butler-Volmer overpotential (inverse form)"),
+            _eq("j_cell_A_m2", "A_m_inv2", div(sub(sub(V("E_APPLIED_V"), C(1.0, "V")), V("eta_V")), V("R_ohm_m2")), "ohmic balance: E = E_rev + eta + j*R"),
+            _eq("V_cell_V", "V", add(C(1.0, "V"), V("eta_V"), mul(V("j_cell_A_m2"), V("R_ohm_m2"))), "cell voltage = E_rev + eta + j*R"),
+            _eq("E_spec_J_mol", "J_mol_inv", mul(C(2.0), C(FARADAY, "C_mol_inv"), V("V_cell_V")), "specific electrical energy = z F V"),
+            _eq("j_margin_A_m2", "A_m_inv2", sub(V("j_base_A_m2"), V("j_cell_A_m2")), "supply margin = j_base - j_cell"),
+        ),
+        objectives=(
+            HybridObjectiveSpec(objective_id="max_j_cell", metric_var="j_cell_A_m2", direction="MAXIMIZE", unit="A_m_inv2"),
+            HybridObjectiveSpec(objective_id="min_E_spec", metric_var="E_spec_J_mol", direction="MINIMIZE", unit="J_mol_inv"),
+        ),
+        constraints=(
+            HybridConstraintSpec(constraint_id="V_cell_max_V", metric_var="V_cell_V", comparator="<=", threshold=2.2, unit="V", origin="PROCESS"),
+            HybridConstraintSpec(constraint_id="j_supply_margin_min", metric_var="j_margin_A_m2", comparator=">=", threshold=0.0, unit="A_m_inv2", origin="INTERFACE"),
+        ),
+    )
+
+
+def _photoreactor() -> HybridCouplingContract:
+    return HybridCouplingContract(
+        domain=HybridDomain.PHOTOREACTOR_OPTICS, coupling_mode=CouplingMode.DOWNSTREAM_SIZING, port_bridges=(_V_PROD_SI,),
+        hardware_vars=(
+            _hv("L_depth_m", "m", 0.01, 0.3, 0.02, "optical path (culture depth)"),
+            _hv("X_biomass_kg_m3", "kg_m_inv3", 0.5, 30.0, 2.0, "biomass concentration"),
+        ),
+        empirical_priors=(
+            _hv("eps_ext_m2_kg", "m2_kg_inv", 5.0, 80.0, 25.0, "specific light extinction coefficient", True),
+            _hv("n_photon_mol_mol", "dimensionless", 4.0, 20.0, 8.0, "photons required per mol product", True),
+            _hv("eta_led", "dimensionless", 0.2, 0.6, 0.4, "LED wall-plug efficiency", True),
+        ),
+        equations=(
+            _eq("r_prod_mol_m3_s", "mol_m_inv3_s_inv", mul(V("v_prod_mol_kg_s"), V("X_biomass_kg_m3")), "volumetric production rate"),
+            _eq("tau_opt", "dimensionless", mul(V("eps_ext_m2_kg"), V("X_biomass_kg_m3"), V("L_depth_m")), "optical depth (Beer-Lambert)"),
+            _eq("f_abs", "dimensionless", sub(C(1.0), exp_(neg(V("tau_opt")))), "absorbed fraction = 1 - exp(-tau)"),
+            _eq("PFD_demand_mol_m2_s", "mol_m_inv2_s_inv", mul(V("r_prod_mol_m3_s"), V("L_depth_m"), V("n_photon_mol_mol")), "photon demand per illuminated area"),
+            _eq("PFD_surface_mol_m2_s", "mol_m_inv2_s_inv", div(V("PFD_demand_mol_m2_s"), V("f_abs")), "surface photon flux = demand / absorbed fraction"),
+            _eq("P_elec_W_m2", "W_m_inv2", div(mul(V("PFD_surface_mol_m2_s"), C(2.4e5, "J_mol_inv")), V("eta_led")), "electrical lighting power per area"),
+        ),
+        objectives=(
+            HybridObjectiveSpec(objective_id="min_P_elec", metric_var="P_elec_W_m2", direction="MINIMIZE", unit="W_m_inv2"),
+            HybridObjectiveSpec(objective_id="max_r_prod", metric_var="r_prod_mol_m3_s", direction="MAXIMIZE", unit="mol_m_inv3_s_inv"),
+        ),
+        constraints=(
+            HybridConstraintSpec(constraint_id="PFD_surface_max", metric_var="PFD_surface_mol_m2_s", comparator="<=", threshold=3.0e-3, unit="mol_m_inv2_s_inv", origin="INTERFACE"),
+        ),
+    )
+
+
+def _microfluidic() -> HybridCouplingContract:
+    return HybridCouplingContract(
+        domain=HybridDomain.MICROFLUIDIC_SENSOR, coupling_mode=CouplingMode.DOWNSTREAM_SIZING, port_bridges=(_V_PROD_SI,),
+        hardware_vars=(
+            _hv("m_biomass_kg", "kg", 1e-9, 1e-6, 1e-7, "biomass mass in the culture chamber"),
+            _hv("Q_flow_m3_s", "m3_s_inv", 1e-11, 1e-8, 1.7e-10, "volumetric flow rate"),
+            _hv("h_ch_m", "m", 2e-5, 3e-4, 1e-4, "channel height"),
+            _hv("w_ch_m", "m", 1e-4, 2e-3, 5e-4, "channel width"),
+            _hv("L_ch_m", "m", 0.005, 0.05, 0.02, "channel length"),
+        ),
+        empirical_priors=(
+            _hv("mu_visc_Pa_s", "Pa_s", 8e-4, 1.5e-3, 1e-3, "medium dynamic viscosity", True),
+            _hv("S_sens_A_m3_mol", "A_m3_mol_inv", 1e-8, 1e-5, 5e-7, "amperometric sensor sensitivity", True),
+        ),
+        equations=(
+            _eq("C_out_mol_m3", "mol_m_inv3", div(mul(V("v_prod_mol_kg_s"), V("m_biomass_kg")), V("Q_flow_m3_s")), "analyte concentration at the sensor"),
+            _eq("S_signal_A", "A", mul(V("S_sens_A_m3_mol"), V("C_out_mol_m3")), "sensor signal"),
+            _eq("dP_Pa", "Pa", div(mul(C(12.0), V("mu_visc_Pa_s"), V("L_ch_m"), V("Q_flow_m3_s")), mul(V("w_ch_m"), pw(V("h_ch_m"), 3.0))), "channel pressure drop (w >> h)"),
+            _eq("tau_res_s", "s", div(mul(V("w_ch_m"), V("h_ch_m"), V("L_ch_m")), V("Q_flow_m3_s")), "residence time"),
+        ),
+        objectives=(
+            HybridObjectiveSpec(objective_id="max_signal", metric_var="S_signal_A", direction="MAXIMIZE", unit="A"),
+            HybridObjectiveSpec(objective_id="min_response_time", metric_var="tau_res_s", direction="MINIMIZE", unit="s"),
+        ),
+        constraints=(
+            HybridConstraintSpec(constraint_id="dP_max_Pa", metric_var="dP_Pa", comparator="<=", threshold=5.0e4, unit="Pa", origin="PROCESS"),
+            HybridConstraintSpec(constraint_id="C_LOD_min_mol_m3", metric_var="C_out_mol_m3", comparator=">=", threshold=1.0e-3, unit="mol_m_inv3", origin="INTERFACE"),
+        ),
+    )
+
+
+def _continuous_flow() -> HybridCouplingContract:
+    return HybridCouplingContract(
+        domain=HybridDomain.CONTINUOUS_FLOW_REACTOR, coupling_mode=CouplingMode.DOWNSTREAM_SIZING,
+        port_bridges=(
+            _V_PROD_SI,
+            PortBridgeSpec(
+                bridge_id="br_mu_si", source_model_port="mu", source_unit="h_inv", target_engineering_var="mu_s_inv", target_unit="s_inv",
+                conversion_factors=(("per_hour_to_per_s", 1.0 / 3600.0, "dimensionless"),),
+            ),
+        ),
+        hardware_vars=(
+            _hv("V_reactor_m3", "m3", 0.01, 50.0, 1.0, "working volume"),
+            _hv("D_dilution_s_inv", "s_inv", 1e-5, 4e-4, 5e-5, "dilution rate"),
+            _hv("X_biomass_kg_m3", "kg_m_inv3", 1.0, 40.0, 8.0, "steady-state biomass concentration"),
+        ),
+        empirical_priors=(_hv("f_active", "dimensionless", 0.3, 1.0, 0.8, "viable, producing fraction of the biomass", True),),
+        equations=(
+            _eq("F_flow_m3_s", "m3_s_inv", mul(V("D_dilution_s_inv"), V("V_reactor_m3")), "feed flow = D * V"),
+            _eq("P_prod_mol_s", "mol_s_inv", mul(V("v_prod_mol_kg_s"), V("X_biomass_kg_m3"), V("f_active"), V("V_reactor_m3")), "production rate"),
+            _eq("C_prod_mol_m3", "mol_m_inv3", div(V("P_prod_mol_s"), V("F_flow_m3_s")), "outlet concentration = P / F"),
+            _eq("STY_mol_m3_s", "mol_m_inv3_s_inv", div(V("P_prod_mol_s"), V("V_reactor_m3")), "space-time yield"),
+            _eq("tau_hold_s", "s", div(C(1.0), V("D_dilution_s_inv")), "hydraulic residence time"),
+            _eq("washout_margin_s_inv", "s_inv", sub(V("mu_s_inv"), V("D_dilution_s_inv")), "wash-out margin = mu - D"),
+        ),
+        objectives=(
+            HybridObjectiveSpec(objective_id="max_titer", metric_var="C_prod_mol_m3", direction="MAXIMIZE", unit="mol_m_inv3"),
+            HybridObjectiveSpec(objective_id="max_throughput", metric_var="F_flow_m3_s", direction="MAXIMIZE", unit="m3_s_inv"),
+        ),
+        constraints=(
+            HybridConstraintSpec(constraint_id="washout_margin_min", metric_var="washout_margin_s_inv", comparator=">=", threshold=0.0, unit="s_inv", origin="INTERFACE"),
+            HybridConstraintSpec(constraint_id="C_prod_min_mol_m3", metric_var="C_prod_mol_m3", comparator=">=", threshold=5.0, unit="mol_m_inv3", origin="PROCESS"),
+        ),
+    )
+
+
+_TEMPLATES = {
+    HybridDomain.BIOREACTOR_TRANSPORT: _bioreactor,
+    HybridDomain.ELECTROCHEMICAL_CELL: _electrochemical,
+    HybridDomain.PHOTOREACTOR_OPTICS: _photoreactor,
+    HybridDomain.MICROFLUIDIC_SENSOR: _microfluidic,
+    HybridDomain.CONTINUOUS_FLOW_REACTOR: _continuous_flow,
+}
+
+# One-line plain-language blurb, the two hardware variables the UI exposes first, and the constraint its "limit" box edits.
+DOMAIN_BLURBS: dict[str, dict[str, Any]] = {
+    "ELECTROCHEMICAL_CELL": {"summary": "Electrode current, overpotential and ohmic loss for a bio-electrochemical cell", "vars": ["E_APPLIED_V", "T_CELL_K"], "limit": "V_cell_max_V"},
+    "BIOREACTOR_TRANSPORT": {"summary": "Oxygen transfer (kLa) and cooling-jacket area for a stirred bioreactor", "vars": ["V_reactor_m3", "X_biomass_kg_m3"], "limit": "A_jacket_max_m2"},
+    "PHOTOREACTOR_OPTICS": {"summary": "Light delivery and lighting power for a light-driven culture", "vars": ["L_depth_m", "X_biomass_kg_m3"], "limit": "PFD_surface_max"},
+    "MICROFLUIDIC_SENSOR": {"summary": "Flow, pressure drop and signal for a microfluidic biosensor chip", "vars": ["Q_flow_m3_s", "m_biomass_kg"], "limit": "dP_max_Pa"},
+    "CONTINUOUS_FLOW_REACTOR": {"summary": "Dilution rate, titer and wash-out margin of a chemostat-style reactor", "vars": ["D_dilution_s_inv", "V_reactor_m3"], "limit": "washout_margin_min"},
+}
+
+
+def domain_template(domain: HybridDomain | str) -> HybridCouplingContract:
+    """The canonical (unsealed, unverified) template for an allow-listed domain; anything else is refused."""
+    try:
+        d = HybridDomain(domain)
+    except ValueError as exc:
+        raise ValueError(f"'{domain}' is not an allow-listed hybrid domain ({', '.join(x.value for x in ALLOWLISTED_HYBRID_DOMAINS)})") from exc
+    return _TEMPLATES[d]()
+
+
+def apply_overrides(contract: HybridCouplingContract, overrides: dict[str, Any] | None) -> HybridCouplingContract:
+    """Apply user overrides by name: a hardware/prior variable (number = new default, or {lo, hi, default}), a constraint id
+    (number = new threshold) or a bridge factor name (number = new multiplier). Unknown names and out-of-box values fail closed."""
+    if not overrides:
+        return contract
+    ov = dict(overrides)
+    hardware, priors, cons, bridges = list(contract.hardware_vars), list(contract.empirical_priors), list(contract.constraints), list(contract.port_bridges)
+
+    def num(key: str, val: Any) -> float:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"override '{key}' must be a finite number")
+        return float(val)
+
+    for pool in (hardware, priors):
+        for i, hv in enumerate(pool):
+            if hv.name in ov:
+                raw = ov.pop(hv.name)
+                if isinstance(raw, dict):
+                    lo, hi, df = num(hv.name, raw.get("lo", hv.lo)), num(hv.name, raw.get("hi", hv.hi)), num(hv.name, raw.get("default", hv.default_value))
+                else:
+                    lo, hi, df = hv.lo, hv.hi, num(hv.name, raw)
+                if not (lo < hi and lo <= df <= hi):
+                    raise ValueError(f"override '{hv.name}': need lo < hi and default inside [{lo:g}, {hi:g}] (got default {df:g})")
+                pool[i] = hv.model_copy(update={"lo": lo, "hi": hi, "default_value": df})
+    for i, c in enumerate(cons):
+        if c.constraint_id in ov:
+            cons[i] = c.model_copy(update={"threshold": num(c.constraint_id, ov.pop(c.constraint_id))})
+    for i, b in enumerate(bridges):
+        fac = list(b.conversion_factors)
+        changed = False
+        for j, (fname, _m, fu) in enumerate(fac):
+            if fname in ov:
+                fac[j] = (fname, num(fname, ov.pop(fname)), fu)
+                changed = True
+        if changed:
+            bridges[i] = b.model_copy(update={"conversion_factors": tuple(fac), "proof_status": "UNVERIFIED"})
+    if ov:
+        raise ValueError(f"unknown hybrid override(s): {', '.join(sorted(ov))}")
+    return contract.model_copy(update={
+        "hardware_vars": tuple(hardware), "empirical_priors": tuple(priors), "constraints": tuple(cons), "port_bridges": tuple(bridges),
+    })
+
+
+def build_hybrid_contract(
+    domain: HybridDomain | str,
+    coupling_mode: CouplingMode | str | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> HybridCouplingContract:
+    """Template + overrides, Q^7-verified and sealed (0x40). `coupling_mode` must match the template's loop structure."""
+    c = apply_overrides(domain_template(domain), overrides)
+    if coupling_mode is not None:
+        mode = CouplingMode(coupling_mode)
+        if mode != c.coupling_mode:
+            raise ValueError(
+                f"{c.domain.value} is a {c.coupling_mode.value} domain (its equations "
+                f"{'contain a feedback loop' if c.coupling_mode == CouplingMode.BIDIRECTIONAL_FEEDBACK else 'are feed-forward'}); "
+                f"coupling_mode={mode.value} does not match"
+            )
+    return verify_contract_q7(c).sealed()
+
+
+def contract_from_dict(raw: dict[str, Any]) -> HybridCouplingContract:
+    """Parse a user-supplied contract (`--hybrid-spec`, `hybrid_contract`): schema-validated, domain allow-listed, Q^7-verified."""
+    from pydantic import ValidationError
+
+    if not isinstance(raw, dict):
+        raise ValueError("hybrid contract must be a JSON object")
+    dom = raw.get("domain")
+    try:
+        HybridDomain(dom)
+    except ValueError as exc:
+        raise PreflightRefusalError(
+            "REFUSED_UNSUITABLE",
+            f"hybrid domain {dom!r} is outside the allow-list ({', '.join(d.value for d in ALLOWLISTED_HYBRID_DOMAINS)})",
+        ) from exc
+    try:
+        c = HybridCouplingContract.model_validate({k: v for k, v in raw.items() if k != "contract_seal"})
+    except ValidationError as exc:
+        raise ValueError(f"hybrid contract is malformed: {exc.errors()[0]['loc']}: {exc.errors()[0]['msg']}") from exc
+    return verify_contract_q7(c).sealed()

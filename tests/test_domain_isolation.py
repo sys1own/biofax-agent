@@ -47,3 +47,12 @@ def test_zero_in_process_eval_exec_sympify() -> None:
                 if name in FORBIDDEN_CALLS:
                     hits.append(f"{py_file.relative_to(ROOT)}:{node.lineno} calls forbidden '{name}()'")
     assert not hits, "Forbidden dynamic execution calls:\n" + "\n".join(hits)
+
+
+def test_hybrid_domains_strictly_scoped_to_five_process_engineering_domains() -> None:
+    from biofax_agent.schemas.hybrid import ALLOWLISTED_HYBRID_DOMAINS, HybridDomain
+
+    expected = {"ELECTROCHEMICAL_CELL", "BIOREACTOR_TRANSPORT", "PHOTOREACTOR_OPTICS", "MICROFLUIDIC_SENSOR", "CONTINUOUS_FLOW_REACTOR"}
+    assert {d.value for d in HybridDomain} == expected
+    assert {d.value for d in ALLOWLISTED_HYBRID_DOMAINS} == expected
+    assert not (PKG_ROOT / "extensions").exists(), "no extension / custom profile pack mechanism may exist"

@@ -16,6 +16,8 @@ from biofax_agent.schemas.errors import (
     AuditFailedError,
     ExportLeakDetectedError,
     ExportUnsupportedError,
+    HybridSolverError,
+    HybridUnitMismatchError,
     LiveRunBlockedError,
     PreflightRefusalError,
     RunConflictError,
@@ -57,6 +59,12 @@ def create_app(
             response = await call_next(request)
         except PreflightRefusalError as exc:
             response = JSONResponse(status_code=422, content={"error": exc.code, "detail": exc.reason})
+        except HybridUnitMismatchError as exc:
+            response = JSONResponse(status_code=422, content={"error": exc.code, "detail": exc.detail, "bridge_id": exc.bridge_id,
+                                                              "hint": "Every hybrid port bridge and equation must close in exact Q^7 dimensions."})
+        except HybridSolverError as exc:
+            response = JSONResponse(status_code=422, content={"error": exc.code, "detail": exc.detail, "failure": exc.failure,
+                                                              "hint": "The coupled solve failed closed; the result is INCONCLUSIVE_UNVERIFIED."})
         except LiveRunBlockedError as exc:
             response = JSONResponse(status_code=503, content={"error": exc.code, "detail": exc.message, "hint": exc.hint})
         except AssumptionsMismatchError as exc:

@@ -7,9 +7,16 @@ from pathlib import Path
 from typing import Any
 
 from biofax_agent.data_packs.verifier import verify_data_packs_lock
+from biofax_agent.docs_writer.hybrid_docs import HYBRID_DOSSIER_RECEIPT, hybrid_dossier_seal
 from biofax_agent.docs_writer.pathway_dossier import verify_pathway_dossier
 from biofax_agent.schemas.bioir import BioIR
 from biofax_agent.schemas.errors import ArchiveAdmissionError, SealingError
+from biofax_agent.schemas.hybrid import (
+    HybridCouplingContract,
+    HybridInfeasibilityCertificate,
+    HybridParityReceipt,
+    HybridSystemIR,
+)
 from biofax_agent.service.archive_integrity import archive_dir, archive_has_content, verify_archive_dir
 from biofax_agent.storage.hash_chain import HashChain, HashChainEntry
 from biofax_agent.storage.manifest import RunManifest
@@ -72,6 +79,46 @@ def _load_ledger(pdir: Path) -> tuple[list[dict[str, Any]], tuple[Any, str] | No
     return snap["billing_chain"], (None if not lock else (lock["value"], lock["seal"])), src
 
 
+
+
+def audit_hybrid(pdir: Path, man_raw: dict[str, Any]) -> list[str]:
+    """Hybrid-only seal checks (0x40 contract, 0x41 IR, 0x42 parity, 0x44 certificate, 0x43 dossier receipt). Empty list = all good."""
+    bad: list[str] = []
+    try:
+        contract = HybridCouplingContract.model_validate(json.loads((pdir / "model" / "hybrid_contract.json").read_text(encoding="utf-8")))
+        if not (contract.compute_seal() == contract.contract_seal == man_raw.get("hybrid_contract_seal")):
+            bad.append("model/hybrid_contract.json seal (0x40) does not match run_manifest.json")
+        if contract.domain.value != man_raw.get("hybrid_domain") or contract.coupling_mode.value != man_raw.get("hybrid_coupling_mode"):
+            bad.append("hybrid domain / coupling mode in run_manifest.json does not match the sealed contract")
+    except (OSError, ValueError):
+        bad.append("model/hybrid_contract.json missing or unreadable")
+    if man_raw.get("hybrid_ir_seal"):
+        try:
+            ir = HybridSystemIR.model_validate(json.loads((pdir / "model" / "hybrid_ir.json").read_text(encoding="utf-8")))
+            if not (ir.compute_seal() == ir.hybrid_ir_seal == man_raw["hybrid_ir_seal"]):
+                bad.append("model/hybrid_ir.json seal (0x41) does not match run_manifest.json")
+        except (OSError, ValueError):
+            bad.append("model/hybrid_ir.json missing or unreadable")
+    try:
+        hy = json.loads((pdir / RESULTS_FILE).read_text(encoding="utf-8")).get("hybrid")
+    except (OSError, ValueError):
+        hy = None
+    if not isinstance(hy, dict):
+        return [*bad, "run_results.json has no hybrid block for a hybrid manifest"]
+    try:
+        if man_raw.get("hybrid_parity_seal"):
+            par = HybridParityReceipt.model_validate(hy.get("parity") or {})
+            if not (par.compute_seal() == par.seal_hex == man_raw["hybrid_parity_seal"] == hy.get("parity_seal")):
+                bad.append("hybrid parity receipt (0x42) does not match run_manifest.json")
+        if hy.get("certificate_seal"):
+            cert = HybridInfeasibilityCertificate.model_validate(hy.get("certificate") or {})
+            if cert.seal() != hy["certificate_seal"]:
+                bad.append("hybrid infeasibility certificate (0x44) seal mismatch")
+        if (man_raw.get("receipt_seals") or {}).get(HYBRID_DOSSIER_RECEIPT) != hybrid_dossier_seal(hy):
+            bad.append("hybrid dossier receipt (0x43) does not match the sealed results")
+    except (ValueError, KeyError, TypeError):
+        bad.append("hybrid receipts in run_results.json are malformed")
+    return bad
 
 
 def audit_workspace(workspace: str | Path, packs_dir: str | Path | None = None, *, check_archive: bool = True) -> dict[str, Any]:
@@ -153,6 +200,11 @@ def audit_workspace(workspace: str | Path, packs_dir: str | Path | None = None, 
             checks["bioir_seal_ok"] = False
         if not checks["bioir_seal_ok"]:
             detail.append("BioIR seal mismatch or model/bioir.json missing")
+
+    if man_raw.get("hybrid_contract_seal"):  # key exists only for hybrid runs: default-off audits are unchanged
+        hybrid_bad = audit_hybrid(pdir, man_raw)
+        checks["hybrid_ok"] = not hybrid_bad
+        detail.extend(hybrid_bad)
 
     if packs_dir is not None:
         try:

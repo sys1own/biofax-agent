@@ -24,6 +24,8 @@ from fractions import Fraction
 from typing import Any
 
 from biofax_agent.composition.gem_wiring import wire_pathway_to_chassis
+from biofax_agent.composition.hybrid_wiring import contract_from_dict
+from biofax_agent.consistency.hybrid_gate import HybridGateOutcome, run_hybrid_consistency_gates
 from biofax_agent.consistency.level2_ranges import check_level2_ranges
 from biofax_agent.consistency.level3_network import check_energy_and_thermo_cycles
 from biofax_agent.control.context_builder import EpochContextCompiler
@@ -41,7 +43,7 @@ from biofax_agent.control.llm_two_stage import (
     parse_network_proposal,
 )
 from biofax_agent.control.meta_controller import AdaptiveMetaController
-from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope
+from biofax_agent.control.preflight_scope import pack_species_terms, run_hybrid_preflight, run_preflight_scope
 from biofax_agent.data_packs.loader import DataPackLoader
 from biofax_agent.governance.budget_governor import BudgetGovernor
 from biofax_agent.governance.feedback_transducer import transduce_certificate_to_rss
@@ -67,6 +69,7 @@ from biofax_agent.schemas.certificates import (
     RefutationCertificate,
 )
 from biofax_agent.schemas.control_contracts import RepairSufficientState
+from biofax_agent.schemas.hybrid import HybridCouplingContract, InfeasibilityOrigin
 from biofax_agent.schemas.problem_map import SystemModelIR
 from biofax_agent.sim.native_runtime import (
     NativeRuntimeUnavailable,
@@ -159,8 +162,19 @@ class RunLock:
     budget_cap_usd: float
     attempt: int
     require_gain: bool = False
+    hybrid_contract: dict[str, Any] | None = None  # sealed HybridCouplingContract (hybrid mode only; default off)
 
     def as_dict(self) -> dict[str, Any]:
+        d = self._base_dict()
+        if self.hybrid_contract is not None:  # keys appear ONLY in hybrid mode: default-off locks stay byte-identical
+            d["hybrid"] = {
+                "domain": str(self.hybrid_contract.get("domain")),
+                "coupling_mode": str(self.hybrid_contract.get("coupling_mode")),
+                "contract_seal": str(self.hybrid_contract.get("contract_seal")),
+            }
+        return d
+
+    def _base_dict(self) -> dict[str, Any]:
         return {
             "project_id": self.project_id,
             "chassis_profile": self.chassis_profile,
@@ -213,6 +227,7 @@ class RunOutcome:
     stop_reason: str = ""
     assumption_approval: dict[str, Any] = field(default_factory=dict)
     global_bound: dict[str, Any] = field(default_factory=dict)
+    hybrid: dict[str, Any] | None = None  # populated only for hybrid runs (default off: stays None)
 
 
 @dataclass
@@ -224,6 +239,39 @@ class _Assembled:
     ngam: float
     gam: float
     ratio_pins: dict[tuple[str, str], tuple[float, float]]
+
+
+class _HybridTerminal(Exception):
+    """The metabolic candidate certified but the coupled process system ended the run: certified infeasibility or fail-closed."""
+
+    def __init__(self, verdict: str, payload: dict[str, Any], reason: str) -> None:
+        super().__init__(reason)
+        self.verdict = verdict
+        self.payload = payload
+        self.reason = reason
+
+
+_ORIGIN_BADGE = {
+    InfeasibilityOrigin.MODEL_INFEASIBLE.value: "MODEL",
+    InfeasibilityOrigin.PROCESS_INFEASIBLE.value: "PROCESS",
+    InfeasibilityOrigin.COUPLED_INTERFACE_INFEASIBLE.value: "INTERFACE",
+}
+_METABOLIC_SUBSTAGE_STAGES = ("Verify", "Integrate", "Simulate")
+
+
+def _jnum(v: float) -> str:
+    return repr(float(v))
+
+
+def hybrid_prior_records(contract: HybridCouplingContract) -> list[dict[str, Any]]:
+    """Empirical engineering priors needing explicit sign-off (group ENGINEERING_PRIOR); never auto-approved."""
+    return [
+        {
+            "key": f"hybrid_prior[{p.name}]", "value_jcs": _jnum(p.default_value), "source_tier": "HYBRID_EMPIRICAL_PRIOR",
+            "group": "ENGINEERING_PRIOR", "unit": p.unit, "lo": p.lo, "hi": p.hi, "description": p.description,
+        }
+        for p in contract.empirical_priors
+    ]
 
 
 class _CycleFailure(Exception):
@@ -354,17 +402,21 @@ class LiveVerificationPipeline:
         self.emit = emit
 
     # ------------------------------------------------------------------------------ event helpers
-    def _step(self, stage: str, status: str, message: str, cycle: int) -> None:
-        self.emit(
-            "step_log",
-            {
-                "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
-                "cycle": cycle,
-                "stage": stage,
-                "status": status,
-                "message": message,
-            },
-        )
+    _hybrid_run = False
+
+    def _step(self, stage: str, status: str, message: str, cycle: int, substage: str | None = None) -> None:
+        payload: dict[str, Any] = {
+            "timestamp": time.strftime("%H:%M:%S", time.gmtime()),
+            "cycle": cycle,
+            "stage": stage,
+            "status": status,
+            "message": message,
+        }
+        if self._hybrid_run:  # hybrid runs only: sub-stage metadata for the UI; default-off events are unchanged
+            sub = substage or ("MODEL VERIFY" if stage in _METABOLIC_SUBSTAGE_STAGES else None)
+            if sub:
+                payload["substage"] = sub
+        self.emit("step_log", payload)
 
     def _telemetry(self, gov: BudgetGovernor, cycle: int, lock: RunLock, meta: AdaptiveMetaController, delta_p: float) -> None:
         self.emit(
@@ -383,6 +435,14 @@ class LiveVerificationPipeline:
     def run(self, lock: RunLock, control: RunControl | None = None) -> RunOutcome:
         control = control or RunControl()
         init_seal = lock.seal()
+        self._hybrid_run = lock.hybrid_contract is not None
+        hybrid_contract: HybridCouplingContract | None = None
+        if lock.hybrid_contract is not None:
+            run_hybrid_preflight(lock.hybrid_contract)  # zero spend: domain allow-list + exact Q^7 closure
+            hybrid_contract = contract_from_dict(lock.hybrid_contract)
+            if hybrid_contract.contract_seal != lock.hybrid_contract.get("contract_seal"):
+                raise PipelineError("HYBRID_CONTRACT_SEAL_MISMATCH", "The hybrid contract does not match its recorded seal.",
+                                    "Re-create the hybrid contract; a sealed contract is never edited in place.")
         packs_seal = self.loader.lock.aggregate_blake3
         gem = self.loader.load_chassis_gem(lock.chassis_profile)
         species_index = self.loader.species_index()
@@ -398,6 +458,7 @@ class LiveVerificationPipeline:
             max_feedstock_uptake=lock.uptake_max,
             target_product_flux=lock.prod_min,
             known_terms=pack_species_terms(species_index),
+            hybrid_contract=lock.hybrid_contract,
         )
         status = native_status()
         if not status["available"]:
@@ -593,8 +654,13 @@ class LiveVerificationPipeline:
             try:
                 self._evaluate_candidate(
                     cycle, lock, res.stage_b_json, species_index, gem, gam, ngam, init_seal, packs_seal,
-                    envelope_ceiling, native_product, ledger, seen_sigs, meta, outcome, gov, control,
+                    envelope_ceiling, native_product, ledger, seen_sigs, meta, outcome, gov, control, hybrid_contract,
                 )
+            except _HybridTerminal as ht:
+                self._finish_hybrid_terminal(ht, outcome, cycle, res.total_cost_usd)
+                self.db.save_checkpoint(cycle, "TERMINAL", 0.0, {"verdict": outcome.verdict, "hybrid_status": ht.payload.get("status")})
+                self._telemetry(gov, cycle + 1, lock, meta, 0.0)
+                break
             except RunInterrupted as ri:
                 if ri.kind == "awaiting_assumptions":  # park the settled candidate; its signature is re-registered on replay
                     self.db.save_checkpoint(
@@ -606,9 +672,10 @@ class LiveVerificationPipeline:
                 cert_note = ""
                 if fail.cert is not None:
                     ledger.record(f"cert_c{cycle + 1}", fail.cert, signature=seen_sigs[-1] if seen_sigs else None)
-                    outcome.refutations.append(
-                        {"cycle": cycle + 1, "cert_type": fail.cert.cert_type, "seal": fail.cert.seal(), "detail": getattr(fail.cert, "detail", "")}
-                    )
+                    ref = {"cycle": cycle + 1, "cert_type": fail.cert.cert_type, "seal": fail.cert.seal(), "detail": getattr(fail.cert, "detail", "")}
+                    if self._hybrid_run:
+                        ref["origin"] = "MODEL"
+                    outcome.refutations.append(ref)
                     cert_note = f" [{fail.cert.cert_type} {fail.cert.seal()[:12]}]"
                     active_rss = transduce_certificate_to_rss(fail.cert) if not fail.rss.witness_support_channel else fail.rss
                 else:
@@ -654,7 +721,7 @@ class LiveVerificationPipeline:
 
         outcome.spent_usd = round(gov.spent_usd, 8)
         outcome.tokens = tokens
-        if outcome.verdict != AbsorbingVerdict.CERTIFIED_FEASIBLE.value:
+        if outcome.verdict not in (AbsorbingVerdict.CERTIFIED_FEASIBLE.value, AbsorbingVerdict.DEFINITIVE_INFEASIBILITY_CERTIFIED.value):
             outcome.exit_code = int(VERDICT_EXIT_CODE[AbsorbingVerdict.INCONCLUSIVE_UNVERIFIED])
             outcome.exploratory_notes = [
                 f"Candidate refuted at cycle {c['cycle']} ({c['stage']}): {c['reasons'][0] if c['reasons'] else ''}"
@@ -789,6 +856,7 @@ class LiveVerificationPipeline:
         outcome: RunOutcome,
         gov: BudgetGovernor,
         control: RunControl,
+        hybrid_contract: HybridCouplingContract | None = None,
     ) -> None:
         c = cycle + 1
         # ---------------------------------------------------------------- Verify (exact, offline)
@@ -1021,13 +1089,20 @@ class LiveVerificationPipeline:
 
         # --------------------------------------------------------------- empirical assumptions gate (I-04)
         inferred = [a.model_dump(mode="json") for a in table.assumptions_ledger if a.source_tier == "LLM_INFERRED"]
+        hybrid_payload: dict[str, Any] | None = None
+        if hybrid_contract is not None:
+            hybrid_payload = self._hybrid_stage(
+                cycle, lock, hybrid_contract, bioir.bioir_seal, v_prod, pareto, outcome
+            )
+            inferred = [{**a, "group": "METABOLIC_PRIOR"} for a in inferred] + hybrid_prior_records(hybrid_contract)
         if inferred:
             digest = inferred_assumptions_digest(inferred)
+            what = "assumption(s)" if hybrid_contract is not None else "LLM-inferred assumption(s)"
             if control.approve_all or digest in control.approved_digests:
                 outcome.assumption_approval = {"digest": digest, "by": "cli_flag" if control.approve_all else "user_digest"}
-                self._step("Evaluate", "completed", f"LLM-inferred assumptions approved (digest {digest[:12]})", c)
+                self._step("Evaluate", "completed", f"{what.replace('(s)', 's').capitalize()} approved (digest {digest[:12]})", c)
             else:
-                self._step("Evaluate", "warning", f"Paused: {len(inferred)} LLM-inferred assumption(s) need explicit approval (digest {digest[:12]})", c)
+                self._step("Evaluate", "warning", f"Paused: {len(inferred)} {what} need explicit approval (digest {digest[:12]})", c)
                 raise RunInterrupted("awaiting_assumptions", {"cycle": cycle, "digest": digest, "assumptions": inferred})
 
         # ------------------------------------------------------------------------ certified outcome
@@ -1048,6 +1123,9 @@ class LiveVerificationPipeline:
             "verification_receipt (0x03)": receipt, "parity_report (0x05)": parity.seal_hex,
         }
         outcome.assumptions = [a.model_dump(mode="json") for a in table.assumptions_ledger]
+        if hybrid_payload is not None:
+            outcome.hybrid = hybrid_payload
+            outcome.receipts.update(hybrid_payload["receipts"])
         feed_up = -flux.get(asm.feed_ex, 0.0)
         outcome.verified_facts = [
             f"Exact rational conservation E·S=0 (elements + charge) holds for all {n_int} internal reactions (Pass-3, BioIR seal `{bioir.bioir_seal}`).",
@@ -1076,6 +1154,121 @@ class LiveVerificationPipeline:
         self._step("Evaluate", "proof", f"CERTIFIED_FEASIBLE: {n_enforced}/{len(outcome.gates)} gates enforced and passed"
             + "".join(f" ({g['gate']} NOT_REQUIRED)" for g in outcome.gates if g["status"] == "NOT_REQUIRED")
             + f"; verification receipt {receipt[:12]}", c)
+
+    # ------------------------------------------------------------------------------------- hybrid stage
+    def _hybrid_stage(
+        self,
+        cycle: int,
+        lock: RunLock,
+        contract: HybridCouplingContract,
+        bioir_seal: str | None,
+        v_prod: float,
+        pareto: list[dict[str, float]],
+        outcome: RunOutcome,
+    ) -> dict[str, Any]:
+        """Levels 1-4 over the optional process-engineering coupling, at the certified operating point (mu_min, peak flux).
+
+        Returns the hybrid payload on PASS; raises `_HybridTerminal` for certified infeasibility or a fail-closed result.
+        """
+        c = cycle + 1
+        mu = float(lock.mu_min)
+        self._step("Integrate", "active", f"Verifying {len(contract.port_bridges)} port bridge(s) in exact Q^7 and wiring {contract.domain.value}", c, "PORT BRIDGE")
+        pts = [{"v_prod": v_prod, "mu": mu}]
+        extra = [p for p in pareto if p["mu"] >= mu - 1e-12 and p["v_prod"] > 0 and abs(p["mu"] - mu) > 1e-9]
+        if extra:
+            step = max(1, len(extra) // 3)
+            pts += [{"v_prod": p["v_prod"], "mu": p["mu"]} for p in extra[::step][:3]]
+        gate: HybridGateOutcome = run_hybrid_consistency_gates(contract, bioir_seal, v_prod, mu, pts)
+        op_point = {"v_prod": v_prod, "mu": mu}
+        by_level = {lv.level: lv for lv in gate.levels}
+        sub_for = {1: ("Integrate", "PORT BRIDGE"), 2: ("Integrate", "PORT BRIDGE"), 3: ("Simulate", "COUPLED SIM"), 4: ("Evaluate", "PROCESS CHECK")}
+        for lv in gate.levels:
+            stg, sub = sub_for[lv.level]
+            self._step(stg, "proof" if lv.passed else "warning", f"Hybrid L{lv.level} {lv.name}: {lv.detail}", c, sub)
+        if gate.status == "INFEASIBLE" and gate.certificate is not None and gate.ir is not None:
+            cert = gate.certificate
+            payload = self._hybrid_payload(contract, gate, status="INFEASIBLE")
+            payload["operating_point"] = op_point
+            payload["certificate"] = cert.model_dump(mode="json")
+            payload["certificate_seal"] = cert.seal()
+            payload["receipts"] = {**payload["receipts"], "hybrid_certificate (0x44)": cert.seal()}
+            raise _HybridTerminal(
+                AbsorbingVerdict.DEFINITIVE_INFEASIBILITY_CERTIFIED.value, payload,
+                f"{cert.origin.value}: {cert.detail}",
+            )
+        if gate.status != "PASS" or gate.ir is None:
+            payload = self._hybrid_payload(contract, gate, status="INCONCLUSIVE")
+            payload["operating_point"] = op_point
+            raise _HybridTerminal(
+                AbsorbingVerdict.INCONCLUSIVE_UNVERIFIED.value, payload,
+                gate.reason or (by_level[max(by_level)].detail if by_level else "hybrid gate inconclusive"),
+            )
+        payload = self._hybrid_payload(contract, gate, status="PASS")
+        payload["operating_point"] = op_point
+        self._step(
+            "Simulate", "proof",
+            f"Coupled process system certified: parity {gate.parity.n_points if gate.parity else 0}/32 (seal {payload['parity_seal'][:12]}); "
+            f"{len(gate.pareto.get('points', []))} joint Pareto point(s); hybrid IR {payload['ir_seal'][:12]}", c, "COUPLED SIM",
+        )
+        return payload
+
+    @staticmethod
+    def _hybrid_payload(contract: HybridCouplingContract, gate: HybridGateOutcome, status: str) -> dict[str, Any]:
+        ir = gate.ir
+        payload: dict[str, Any] = {
+            "status": status, "domain": contract.domain.value, "coupling_mode": contract.coupling_mode.value,
+            "contract": contract.model_dump(mode="json"), "contract_seal": contract.contract_seal,
+            "levels": [lv.as_dict() for lv in gate.levels], "reason": gate.reason,
+            "n_bridges": len(contract.port_bridges), "n_equations": len(contract.equations),
+            "priors": hybrid_prior_records(contract), "receipts": {"hybrid_contract (0x40)": contract.contract_seal or ""},
+        }
+        if ir is not None:
+            payload.update(
+                ir=ir.model_dump(mode="json"), ir_seal=ir.hybrid_ir_seal, n_cyclic_sccs=ir.n_cyclic_sccs,
+                tear_variables=list(ir.tear_variables), n_blocks=len(ir.scc_blocks),
+            )
+            payload["receipts"]["hybrid_system_ir (0x41)"] = ir.hybrid_ir_seal or ""
+        if gate.parity is not None:
+            payload["parity"] = gate.parity.model_dump(mode="json")
+            payload["parity_seal"] = gate.parity.seal_hex
+            payload["receipts"]["hybrid_parity (0x42)"] = gate.parity.seal_hex
+        if gate.nominal is not None:
+            payload["nominal"] = {
+                "values": {k: float(f"{v:.9g}") for k, v in gate.nominal.values.items()},
+                "constraints": gate.nominal_constraints,
+                "max_residual": gate.nominal.max_residual,
+            }
+        if status == "PASS":
+            payload["design"] = {
+                "hardware": {k: float(f"{v:.9g}") for k, v in gate.design_hardware.items()},
+                "values": {k: float(f"{v:.9g}") for k, v in gate.design_values.items()},
+                "constraints": gate.design_constraints,
+            }
+            payload["pareto"] = gate.pareto
+            sim = seal_jcs(SealTag.HYBRID_SIM_RESULT, {"design": payload["design"], "pareto": gate.pareto, "nominal": payload.get("nominal")})
+            payload["sim_result_seal"] = sim
+            payload["receipts"]["hybrid_sim_result (0x45)"] = sim
+        return payload
+
+    def _finish_hybrid_terminal(self, ht: _HybridTerminal, outcome: RunOutcome, cycle: int, cost_usd: float) -> None:
+        """Record a hybrid terminal verdict. A coupled-infeasible or inconclusive run never carries a BioIR for archive admission."""
+        outcome.verdict = ht.verdict
+        outcome.exit_code = int(VERDICT_EXIT_CODE[AbsorbingVerdict(ht.verdict)])
+        outcome.hybrid = ht.payload
+        outcome.stop_reason = ht.reason
+        cert = ht.payload.get("certificate")
+        if cert is not None:
+            outcome.refutations.append({
+                "cycle": cycle + 1, "cert_type": cert["cert_type"], "seal": ht.payload["certificate_seal"], "detail": cert["detail"],
+                "origin": _ORIGIN_BADGE.get(cert["origin"], "INTERFACE"), "origin_class": cert["origin"],
+            })
+            outcome.receipts = dict(ht.payload["receipts"])
+        outcome.cycle_log.append({
+            "cycle": cycle + 1, "status": "HYBRID_INFEASIBLE" if cert is not None else "HYBRID_INCONCLUSIVE", "stage": "Evaluate",
+            "reasons": [ht.reason[:600]], "cost_usd": round(cost_usd, 6),
+        })
+        outcome.bioir = None
+        self._step("Evaluate", "warning" if cert is None else "proof", f"Hybrid verdict {ht.verdict}: {ht.reason}", cycle + 1, "PROCESS CHECK")
 
     # ------------------------------------------------------------------------------------- helpers
     def _pareto(self, model: Any, asm: _Assembled, lock: RunLock, n: int = 8) -> list[dict[str, float]]:

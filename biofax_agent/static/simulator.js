@@ -59,6 +59,65 @@ const SimWB = (() => {
     return sim.info && sim.info.ready === true;
   }
 
+  // ------------------------------------------------------------------------------------ optional hybrid hardware setpoints
+  // Present only for a certified hybrid project (info.hybrid). A pure metabolic project never shows these controls.
+  function hybridInfo() {
+    return (sim.info && sim.info.hybrid) || null;
+  }
+
+  function renderHybridControls(info) {
+    const box = $("hybrid-probe-controls");
+    const hy = info && info.hybrid;
+    box.hidden = !hy;
+    $("hybrid-probe-fields").innerHTML = "";
+    if (!hy) return;
+    $("hybrid-probe-title").textContent = `${hy.domain} \u00B7 hardware setpoints (certified box shown)`;
+    const dflt = hy.design_hardware || {};
+    $("hybrid-probe-fields").innerHTML = (hy.hardware_vars || []).map((h) => {
+      const v = dflt[h.name] ?? h.default;
+      return `<label class="field"><span class="micro-label mono">${esc(h.name)} [${esc(h.unit)}]</span>`
+        + `<input class="mono-input hybrid-hw" type="number" step="any" data-hw="${esc(h.name)}" data-default="${esc(v)}" value="${esc(v)}" />`
+        + `<span class="box-hint mono">box ${esc(num(h.lo))} to ${esc(num(h.hi))}</span></label>`;
+    }).join("");
+  }
+
+  function resetHybridControls() {
+    document.querySelectorAll("#hybrid-probe-fields .hybrid-hw").forEach((el) => {
+      el.value = el.dataset.default;
+      el.setAttribute("aria-invalid", "false");
+    });
+  }
+
+  function readHybridHardware() {
+    const hw = {};
+    let bad = null;
+    document.querySelectorAll("#hybrid-probe-fields .hybrid-hw").forEach((el) => {
+      const raw = String(el.value).trim();
+      const v = Number(raw);
+      const ok = raw !== "" && Number.isFinite(v);
+      el.setAttribute("aria-invalid", ok ? "false" : "true");
+      if (!ok && !bad) bad = `${el.dataset.hw} must be a finite number`;
+      else hw[el.dataset.hw] = v;
+    });
+    return { hw, bad };
+  }
+
+  // Solved coupled outputs only (constraints and objectives first); hardware setpoints are inputs, not results, so they never become tiles.
+  function hybridTiles(hp, hy) {
+    const hwNames = new Set((hy.hardware_vars || []).map((h) => h.name));
+    const tiles = [];
+    for (const c of hp.constraints || []) {
+      tiles.push([`${c.constraint_id} (${c.comparator} ${num(c.threshold)})`, num(c.value, 5), c.satisfied ? "teal" : "rose"]);
+    }
+    const shown = new Set((hy.objectives || []).map((o) => o.metric_var));
+    for (const c of hy.constraints || []) shown.add(c.metric_var);
+    for (const [k, v] of Object.entries(hp.values || {})) {
+      if (hwNames.has(k) || !shown.has(k)) continue;
+      if (!(hp.constraints || []).some((c) => c.metric_var === k)) tiles.push([k, num(v, 5), "hybrid"]);
+    }
+    return tiles;
+  }
+
   function lock() {
     return (sim.info && sim.info.lock) || { uptake_max: 10, mu_min: 0.2 };
   }
@@ -179,6 +238,7 @@ const SimWB = (() => {
     sim.pendingSwitch = true;
     stopTargetWatch();
     clearPanes();
+    renderHybridControls(null);
     renderState("loading", null, null);
   }
 
@@ -208,6 +268,7 @@ const SimWB = (() => {
     sim.info = info;
     if (!info || info.ready !== true) {
       clearPanes();
+      renderHybridControls(null);
       renderState("locked", info, proj);
       return info;
     }
@@ -220,6 +281,7 @@ const SimWB = (() => {
     $("sim-native-chip").textContent = nat.available ? `cross-check: ${nat.version}` : "cross-check: native runtime unavailable";
     if (switched || !prevSeal || prevSeal !== info.manifest_seal) resetInputs();
     renderScopeBanner(info);
+    renderHybridControls(info);
     populateOverrides(info.reactions || []);
     const tb = $("sim-traj-btn");
     const trajOn = fnEnabled("trajectory");
@@ -365,6 +427,12 @@ const SimWB = (() => {
     return `<span class="domain-state ${ood ? "ood" : "ok"} mono">${ood ? "OUT_OF_CERTIFIED_DOMAIN" : "IN_CERTIFIED_DOMAIN"}</span>`;
   }
 
+  function hybridReadout(hp, hy) {
+    if (hp.solve_status === "SKIPPED") return readout([["coupled process", hp.reason || "skipped", "amber"]]);
+    if (hp.solve_status !== "OK") return readout([["coupled solve", hp.solve_status || "FAILED", "rose"]]);
+    return readout(hybridTiles(hp, hy));
+  }
+
   // ------------------------------------------------------------------------------------ point probe
   async function runProbeMode() {
     const body = { glucose_uptake: Number($("probe-glc").value), mu_min: Number($("probe-mu").value) };
@@ -383,6 +451,15 @@ const SimWB = (() => {
       }
       body.bound_overrides = { [rxn]: [lo, hi] };
     }
+    const hy = hybridInfo();
+    if (hy) {
+      const { hw, bad: hwBad } = readHybridHardware();
+      if (hwBad) {
+        $("probe-output").textContent = `PROBE INPUT: ${hwBad}.`;
+        return { ok: false, message: hwBad };
+      }
+      body.hardware = hw;
+    }
     const out = $("probe-output");
     const tk = token();
     setProcessingState(true, "Simulate", "PROBING \u00B7 ZERO-TOKEN");
@@ -398,7 +475,7 @@ const SimWB = (() => {
         ["exact residual", r.residual === null || r.residual === undefined ? "\u2014" : num(r.residual, 3)],
         ["MDF (kJ/mol)", r.mdf_kj_mol === null || r.mdf_kj_mol === undefined ? (r.mdf_status || "\u2014") : num(r.mdf_kj_mol, 5)],
         ["parity \u0394 (HiGHS vs Rust)", np.available ? num(np.max_abs_err, 3) : "n/a"],
-      ]);
+      ]) + (hy && r.hybrid ? hybridReadout(r.hybrid, hy) : "");
       state.probePoint = feasible ? { mu: r.mu_min, v_prod: r.v_prod_max } : { mu: r.mu_min, v_prod: null, infeasible: true };
       renderParetoChart(state.paretoPoints);
       reveal($("probe-readout"));
@@ -1082,6 +1159,7 @@ const SimWB = (() => {
   function init() {
     document.querySelectorAll(".sim-mode-btn").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.simMode)));
     $("sim-reset-bounds").addEventListener("click", resetToCertified);
+    $("hybrid-probe-reset").addEventListener("click", resetHybridControls);
     $("sim-new-run").addEventListener("click", startNewRunWithBounds);
     $("sw1-run").addEventListener("click", () => runSweep1d());
     $("sw2-run").addEventListener("click", runSweep2d);
@@ -1097,7 +1175,7 @@ const SimWB = (() => {
     });
   }
 
-  return { init, load, beginSwitch, slash, runProbeMode, setMode, isCertified: certified, compile, download };
+  return { init, load, resetHybridControls, beginSwitch, slash, runProbeMode, setMode, isCertified: certified, compile, download };
 })();
 
 window.SimWB = SimWB;

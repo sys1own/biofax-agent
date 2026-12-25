@@ -18,6 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from biofax_agent.composition.hybrid_wiring import DOMAIN_BLURBS, domain_template
 from biofax_agent.control.live_pipeline import RunLock, inferred_assumptions_digest  # noqa: F401
 from biofax_agent.control.llm_two_stage import PLAN_SYSTEM, ProviderError
 from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope
@@ -32,6 +33,7 @@ from biofax_agent.schemas.errors import (
     PreflightRefusalError,
     RunConflictError,
 )
+from biofax_agent.schemas.hybrid import ALLOWLISTED_HYBRID_DOMAINS, CouplingMode
 from biofax_agent.schemas.sim_archive import TARGET_LANGS
 from biofax_agent.service.archive_integrity import (
     archive_dir,
@@ -45,6 +47,14 @@ from biofax_agent.service.audit import (
     RESULTS_FILE,
     audit_workspace,
     ledger_snapshot,
+)
+from biofax_agent.service.hybrid_service import (
+    contract_from_spec,
+    contract_preview,
+    load_contract_input,
+    meta_fields,
+    run_hybrid_probe,
+    save_contract_input,
 )
 from biofax_agent.service.probe_service import run_model_probe
 from biofax_agent.service.run_manager import CERT_SCOPE_PATHWAY_ONLY, LiveConfig, RunManager
@@ -63,7 +73,9 @@ _SECRET_PATTERN = re.compile(
 )
 _UPTAKE_RE = re.compile(r"\(\s*([0-9]*\.?[0-9]+)\s*mmol")
 SEALED_BUNDLE_FILES = ("PATHWAY_DOSSIER.md", "run_manifest.json", BIOIR_FILE, RESULTS_FILE)
+HYBRID_SEALED_BUNDLE_FILES = ("model/hybrid_contract.json", "model/hybrid_ir.json")  # shipped byte-exact only for hybrid runs
 TEXT_BUNDLE_FILES = ("METABOLIC_SPEC.md", "PROGRESS_LOG.md")
+HYBRID_TEXT_BUNDLE_FILES = ("HYBRID_TECH_SPEC.md",)
 DEFAULT_UPTAKE = 10.0
 DEFAULT_MU_MIN = 0.2
 PLAN_BUDGET_USD = 0.05
@@ -185,10 +197,26 @@ class ProjectService:
             "max_run_usd": self.max_run_usd,
             "live": self.live.readiness(),
             "exports": {"sbml": True, "bundle": True, **{lang: self.sim_target_exportable(lang) for lang in TARGET_LANGS}},
+            "hybrid": {
+                "default": False,
+                "domains": [self._domain_capability(d) for d in (x.value for x in ALLOWLISTED_HYBRID_DOMAINS)],
+                "coupling_modes": [m.value for m in CouplingMode],
+            },
             "simulator_archive": {
                 "schema": "biofax.sim_archive.v1", "auto_compile": self.sim.auto_compile,
                 "targets": {k: bool(v.get("available")) for k, v in toolchains().items()},
             },
+        }
+
+    @staticmethod
+    def _domain_capability(domain: str) -> dict[str, Any]:
+        tpl = domain_template(domain)
+        blurb = DOMAIN_BLURBS[domain]
+        lim = next(c for c in tpl.constraints if c.constraint_id == blurb["limit"])
+        return {
+            "domain": domain, "summary": blurb["summary"], "vars": blurb["vars"], "limit": blurb["limit"], "limit_default": lim.threshold,
+            "limit_unit": lim.unit, "limit_comparator": lim.comparator, "coupling_mode": tpl.coupling_mode.value,
+            "objectives": [o.objective_id for o in tpl.objectives],
         }
 
     def list_packs(self) -> dict[str, Any]:
@@ -267,6 +295,8 @@ class ProjectService:
         meta["dossier_md"] = read("PATHWAY_DOSSIER.md")
         meta["metabolic_spec_md"] = read("METABOLIC_SPEC.md")
         meta["progress_log_md"] = read("PROGRESS_LOG.md")
+        if meta.get("hybrid_mode"):  # hybrid projects only: the unsealed engineering note rides along
+            meta["hybrid_tech_spec_md"] = read("HYBRID_TECH_SPEC.md")
         res_p = pdir / "run_results.json"
         corrupt: str | None = None
         if res_p.exists():
@@ -277,6 +307,10 @@ class ProjectService:
                 meta["results"] = {
                     k: r.get(k) for k in ("verdict", "cycles", "spent_usd", "cap_usd", "tokens", "product_flux", "mdf", "parity", "gates")
                 }
+                if "hybrid" in r:  # keys present ONLY for hybrid runs
+                    meta["results"]["hybrid"] = r["hybrid"]
+                    meta["results"]["refutations"] = r.get("refutations", [])
+                    meta["results"]["cycle_log"] = r.get("cycle_log", [])
             except (ValueError, OSError) as exc:  # corruption is tamper evidence: open the project (HTTP 200) and say so, trust stays closed
                 corrupt = f"run_results.json is unreadable ({type(exc).__name__}: {exc})"
                 meta["results"] = None
@@ -303,10 +337,15 @@ class ProjectService:
         run_preflight_scope(chassis_profile=chassis_profile, directive=directive, known_terms=self._known_terms())
         mu_min = _num(spec, "mu_min", self.chassis_capabilities().get(chassis_profile, {}).get("default_mu_min") or 0.0, 0.0, 10.0)
         self.require_growth_model(chassis_profile, mu_min)
+        contract = contract_from_spec(spec)  # None unless hybrid_mode is explicitly true; refuses out-of-scope / unit-mismatched contracts
         plan_digest = spec.get("assumptions_digest")
         if plan_digest:
-            if not isinstance(plan_digest, str) or not (self.projects_dir / ".plans" / f"{plan_digest[:32]}.json").exists():
+            plan_file = self.projects_dir / ".plans" / f"{plan_digest[:32]}.json" if isinstance(plan_digest, str) else None
+            if plan_file is None or not plan_file.exists():
                 raise AssumptionsMismatchError("assumptions_digest does not match any ledger issued by /plan on this server")
+            planned_seal = json.loads(plan_file.read_text(encoding="utf-8")).get("hybrid_contract_seal")
+            if planned_seal != (contract.contract_seal if contract is not None else None):
+                raise AssumptionsMismatchError("the hybrid coupling contract differs from the one reviewed in /plan; re-plan and approve it")
         pid = f"proj_{int(time.time() * 1000) % 10_000_000}_{uuid.uuid4().hex[:6]}"
         pdir = self._project_dir(pid)
         pdir.mkdir(parents=True, exist_ok=True)
@@ -328,6 +367,9 @@ class ProjectService:
             "run_count": 0,
             "pareto_points": [],
         }
+        if contract is not None:
+            meta.update(meta_fields(contract))
+            save_contract_input(pdir, contract)
         self._meta_path(pid).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         return meta
 
@@ -373,6 +415,7 @@ class ProjectService:
             max_feedstock_uptake=req.get("max_feedstock_uptake"),
             target_product_flux=req.get("target_product_flux"),
         )
+        contract = contract_from_spec(req)  # hybrid preflight is free: out-of-scope domain / Q^7 mismatch refuses BEFORE the planner call
         budget = min(_num(req, "budget_cap_usd", 0.75, 0.01, 1000.0), self.max_run_usd)
         loader = self.live.loader()
         gem = loader.load_chassis_gem(chassis)
@@ -387,9 +430,20 @@ class ProjectService:
                 f"Sealed species vocabulary (use ONLY these symbols): {vocab}\n"
                 'Return JSON: {"feedstock": symbol, "target_product": symbol, "aeration_regime": '
                 '"anaerobic_batch"|"aerobic_batch"|"microaerobic", "feedstock_uptake_max": number (mmol/gDW/h), '
-                '"mu_min": number (1/h), "min_product_flux": number (mmol/gDW/h), "notes": short string}'
+                '"mu_min": number (1/h), "min_product_flux": number (mmol/gDW/h), "notes": short string'
+                + (', "hybrid_overrides": {name: number}}' if contract is not None else "}")
             )
-            data, usage = provider.fast_json(system=PLAN_SYSTEM, user=user, cycle=0, role="PLAN", max_tokens=600)
+            if contract is not None:
+                pv = contract_preview(contract)
+                names = "; ".join(
+                    f"{h['name']} [{h['unit']}] default {h['default']:g} range {h['lo']:g}..{h['hi']:g}" for h in pv["hardware_vars"]
+                ) + "; " + "; ".join(f"{c['constraint_id']} [{c['unit']}] {c['comparator']} {c['threshold']:g}" for c in pv["constraints"])
+                user += (
+                    f"\nHybrid process-engineering coupling is ON: domain {pv['domain']} ({pv['summary']}), mode {pv['coupling_mode']}. "
+                    f"Overridable names: {names}. Put a name in hybrid_overrides ONLY when the modelling goal explicitly states that value "
+                    "(a hardware size/limit); use the listed name and SI units, otherwise return {}."
+                )
+            data, usage = provider.fast_json(system=PLAN_SYSTEM, user=user, cycle=0, role="PLAN", max_tokens=800 if contract is not None else 600)
             spent = db.billing_total_usd()
         except ProviderError as exc:
             raise LiveRunBlockedError(exc.code, exc.message, exc.hint) from exc
@@ -431,11 +485,22 @@ class ProjectService:
             {"key": "delta_g0_prime_kj_mol", "value": "per-reaction values proposed during the run", "source_tier": "LLM_INFERRED"},
         ]
         names = lambda s: (idx[s].get("names") or [s])[0]  # noqa: E731
+        hybrid_block: dict[str, Any] = {}
+        if contract is not None:
+            contract, applied, notes = self._merge_planner_overrides(req, contract, data.get("hybrid_overrides"))
+            pv = contract_preview(contract)
+            ledger += [{"key": p["key"], "value": p["value_jcs"], "source_tier": p["source_tier"], "group": p["group"]} for p in pv["engineering_priors"]]
+            ledger.append({"key": "hybrid_contract_seal", "value": str(contract.contract_seal), "source_tier": "USER_LOCKED"})
+            hybrid_block = {"hybrid": pv, "hybrid_overrides": applied, "hybrid_override_notes": notes}
         digest = seal_jcs(SealTag.RUN_MANIFEST, {"kind": "plan_assumptions", "chassis": chassis, "ledger": ledger})
         plans = self.projects_dir / ".plans"
         plans.mkdir(exist_ok=True)
-        (plans / f"{digest[:32]}.json").write_text(json.dumps({"digest": digest, "chassis": chassis, "ledger": ledger}, indent=2) + "\n", encoding="utf-8")
+        plan_rec: dict[str, Any] = {"digest": digest, "chassis": chassis, "ledger": ledger}
+        if contract is not None:
+            plan_rec["hybrid_contract_seal"] = contract.contract_seal
+        (plans / f"{digest[:32]}.json").write_text(json.dumps(plan_rec, indent=2) + "\n", encoding="utf-8")
         return {
+            **hybrid_block,
             "status": "PLAN_READY",
             "assumptions_digest": digest,
             "requires_assumption_approval": True,
@@ -455,6 +520,35 @@ class ProjectService:
             "planner_cost_usd": spent,
             "planner_tokens": {"prompt": usage.prompt_tokens, "completion": usage.completion_tokens},
         }
+
+    @staticmethod
+    def _merge_planner_overrides(
+        req: dict[str, Any], contract: Any, proposed: Any
+    ) -> tuple[Any, dict[str, Any], list[str]]:
+        """Fold the planner's `hybrid_overrides` into the user's: the user's explicit values win, and each proposed override is validated
+        on its own (unknown names, non-numbers and out-of-box values are dropped with a note, never trusted or silently clamped)."""
+        from biofax_agent.composition.hybrid_wiring import apply_overrides, build_hybrid_contract
+
+        if req.get("hybrid_contract") is not None:  # a user-supplied contract is authoritative: the planner may not edit it
+            return contract, {}, ["planner overrides ignored: a custom hybrid_contract was supplied"]
+        user_ov = dict(req.get("hybrid_overrides") or {})
+        applied: dict[str, Any] = dict(user_ov)
+        notes: list[str] = []
+        if isinstance(proposed, dict):
+            base = domain_template(contract.domain)
+            for name, val in proposed.items():
+                if name in user_ov:
+                    continue
+                try:
+                    apply_overrides(base, {name: val})
+                except ValueError as exc:
+                    notes.append(f"planner override '{name}' rejected: {exc}")
+                    continue
+                applied[str(name)] = val
+        elif proposed not in (None, {}):
+            notes.append("planner hybrid_overrides was not an object; ignored")
+        merged = build_hybrid_contract(contract.domain, contract.coupling_mode, applied or None)
+        return merged, applied, notes
 
     # ------------------------------------------------------------------------------------ run
     def start_run(
@@ -481,7 +575,9 @@ class ProjectService:
                 raise ValueError("assumptions_digest is required: this project was planned with a reviewed assumptions ledger")
             if assumptions_digest != planned:
                 raise AssumptionsMismatchError("assumptions_digest does not match the ledger issued for this project's plan")
-        run_preflight_scope(chassis_profile=meta["chassis_profile"], directive=meta["directive"], known_terms=self._known_terms())
+        hybrid_input = load_contract_input(self._project_dir(project_id)) if meta.get("hybrid_mode") else None
+        run_preflight_scope(chassis_profile=meta["chassis_profile"], directive=meta["directive"], known_terms=self._known_terms(),
+                            hybrid_contract=hybrid_input)
         ready = self.live.readiness()
         if not ready["ready"]:
             r = ready["reasons"][0]
@@ -502,6 +598,7 @@ class ProjectService:
             max_feedstock_uptake=parse_uptake(meta["feedstock"]),
             target_product_flux=float(meta.get("prod_min", 1.0)),
             known_terms=pack_species_terms(idx),
+            hybrid_contract=hybrid_input,
         )
         if self.runs.active_run(project_id) is not None:
             raise RunConflictError(f"A run is already in progress for {project_id}")
@@ -519,6 +616,7 @@ class ProjectService:
             max_cycles=int(meta.get("max_cycles", 4)),
             budget_cap_usd=float(budget_cap_usd),
             attempt=attempt,
+            hybrid_contract=hybrid_input,
         )
         run_id = f"run_{lock.seal()[:12]}"
         try:
@@ -586,7 +684,14 @@ class ProjectService:
             exploratory_notes=res.get("exploratory_notes") or ["No verified candidate: refine the directive or raise the budget and retry."],
             findings=spec_findings(res),
         )
-        return {"path": out.name, "sealed": False, "content": out.read_text(encoding="utf-8")}
+        resp: dict[str, Any] = {"path": out.name, "sealed": False, "content": out.read_text(encoding="utf-8")}
+        if meta.get("hybrid_mode") and res.get("hybrid"):  # hybrid projects: also re-render the unsealed HYBRID_TECH_SPEC.md (never an audit input)
+            from biofax_agent.docs_writer.hybrid_docs import write_hybrid_tech_spec
+
+            hp = write_hybrid_tech_spec(self._project_dir(project_id), res["run_id"], res["hybrid"],
+                                        (res["hybrid"].get("operating_point") or {}).get("v_prod"), (res.get("lock") or {}).get("mu_min"))
+            resp["hybrid_tech_spec"] = {"path": hp.name, "sealed": False, "content": hp.read_text(encoding="utf-8")}
+        return resp
 
     def audit_project(self, project_id: str) -> dict[str, Any]:
         if self._meta_path(project_id).exists() is False:
@@ -596,8 +701,22 @@ class ProjectService:
     def probe_project(self, project_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if self._meta_path(project_id).exists() is False:
             raise FileNotFoundError(f"Project not found: {project_id}")
+        params = dict(params)
+        hardware = params.pop("hardware", None)
         bioir, lock = self._bioir(project_id)
-        return run_model_probe(bioir.model_dump(mode="json"), lock, params)
+        out = run_model_probe(bioir.model_dump(mode="json"), lock, params)
+        pdir = self._project_dir(project_id)
+        ir_p = pdir / "model" / "hybrid_ir.json"
+        if ir_p.exists():  # hybrid project: couple the freshly re-solved metabolic point to the hardware setpoints (still zero tokens)
+            if hardware is not None and not isinstance(hardware, dict):
+                raise ValueError("BAD_ARGUMENT: 'hardware' must be an object of {name: number}")
+            if out.get("v_prod_max") is None:
+                out["hybrid"] = {"solve_status": "SKIPPED", "reason": f"metabolic model is {out.get('fba_status')} at this operating point", "llm_tokens_used": 0}
+            else:
+                out["hybrid"] = run_hybrid_probe(json.loads(ir_p.read_text(encoding="utf-8")), float(out["v_prod_max"]), float(out["mu_min"]), hardware)
+        elif hardware is not None:
+            raise ValueError("BAD_ARGUMENT: this project is not a hybrid project; 'hardware' setpoints do not apply")
+        return out
 
     # ------------------------------------------------------------------------ verified simulator archive
     def _seal_simulator(self, project_id: str) -> dict[str, Any]:
@@ -696,7 +815,10 @@ class ProjectService:
         snapshot = json.dumps(ledger_snapshot(pdir / "state.db"), indent=2, sort_keys=True) + "\n"
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for fname in SEALED_BUNDLE_FILES:
+            hybrid_run = (pdir / "model" / "hybrid_contract.json").exists()
+            for fname in (*SEALED_BUNDLE_FILES, *(HYBRID_SEALED_BUNDLE_FILES if hybrid_run else ())):
+                if fname.endswith("hybrid_ir.json") and not (pdir / fname).exists():
+                    continue
                 data = (pdir / fname).read_bytes()
                 if _SECRET_PATTERN.search(data.decode("utf-8", "replace")):
                     raise ValueError(f"LEAK_DETECTED: sealed file {fname} contains a host path or credential pattern; bundle refused")
@@ -704,7 +826,7 @@ class ProjectService:
             if _SECRET_PATTERN.search(snapshot):
                 raise ValueError(f"LEAK_DETECTED: {LEDGER_SNAPSHOT_FILE} contains a host path or credential pattern; bundle refused")
             zf.writestr(LEDGER_SNAPSHOT_FILE, snapshot)
-            for fname in TEXT_BUNDLE_FILES:
+            for fname in (*TEXT_BUNDLE_FILES, *(HYBRID_TEXT_BUNDLE_FILES if hybrid_run else ())):
                 fp = pdir / fname
                 if fp.exists():
                     zf.writestr(fname, _sanitize_text(fp.read_text(encoding="utf-8")))
@@ -753,7 +875,12 @@ class ProjectService:
             lock_rec = db.get_metadata("init_lock")
         if cp is None or lock_rec is None or cp["mode"] == "CERTIFY" or "resume_state" not in cp["payload"]:
             raise RunConflictError("NOTHING_TO_RESUME: no resumable checkpoint (the run finished, or never reached a checkpoint)")
-        lock = RunLock(**lock_rec[0])
+        lock_dict = dict(lock_rec[0])
+        hybrid_stub = lock_dict.pop("hybrid", None)  # hybrid runs record only a summary in INIT_LOCK; the contract itself is on disk
+        hybrid_input = load_contract_input(self._project_dir(project_id)) if hybrid_stub is not None else None
+        if hybrid_stub is not None and (hybrid_input is None or hybrid_input.get("contract_seal") != hybrid_stub.get("contract_seal")):
+            raise RunConflictError("HYBRID_CONTRACT_MISMATCH: the stored hybrid contract no longer matches this run's INIT_LOCK; start a new run")
+        lock = RunLock(**lock_dict, hybrid_contract=hybrid_input)
         n = int(meta.get("resume_count", 0)) + 1
         run_id = f"run_{lock.seal()[:12]}_r{n}"
         self._update_meta(project_id, lambda m: m.update(resume_count=n, run_ids=[*m.get("run_ids", []), run_id]))
@@ -844,9 +971,12 @@ class ProjectService:
     def _iterate_project(self, parent: dict[str, Any], directive: str, name: str) -> dict[str, Any]:
         """Linked child revision: inherits the parent's locked requirements and its refutation knowledge."""
         directive = directive or str(parent["directive"])
+        child_spec = {k: parent[k] for k in ("aeration_regime", "feedstock", "target_product", "mu_min", "prod_min", "max_cycles") if k in parent}
+        if parent.get("hybrid_mode"):  # a hybrid parent's revision keeps its coupling contract
+            child_spec.update(hybrid_mode=True, hybrid_contract=load_contract_input(self._project_dir(parent["project_id"])))
         child = self.create_project(
             name=name or f"{parent['name']} (rev)", chassis_profile=parent["chassis_profile"], directive=directive,
-            spec={k: parent[k] for k in ("aeration_regime", "feedstock", "target_product", "mu_min", "prod_min", "max_cycles") if k in parent},
+            spec=child_spec,
         )
         cdir, pdir = self._project_dir(child["project_id"]), self._project_dir(parent["project_id"])
         inherited: dict[str, Any] = {"parent_project_id": parent["project_id"], "refutations": [], "seen_signatures": [], "parent_init_lock_seal": None}

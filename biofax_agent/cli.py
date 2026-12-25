@@ -16,6 +16,12 @@ from biofax_agent.docs_writer.metabolic_spec import write_metabolic_spec
 from biofax_agent.schemas.errors import PreflightRefusalError
 from biofax_agent.schemas.exit_codes import BiofaxExitCode
 from biofax_agent.service.audit import audit_workspace
+from biofax_agent.service.hybrid_service import (
+    HYBRID_INPUT_FILE,
+    contract_from_spec,
+    load_contract_input,
+    save_contract_input,
+)
 from biofax_agent.service.run_manager import LiveConfig, archive_previous_run
 from biofax_agent.service.validation import validate_directive
 from biofax_agent.sim.native_runtime import set_cargo_target_dir
@@ -49,7 +55,17 @@ def _live_config(provider: str | None, pricing: Path | None, packs: Path | None)
 @click.option("--cargo-target-dir", type=click.Path(path_type=Path), default=None, help="Cargo target directory holding {release,debug}/biofax_sim_cli (default: $BIOFAX_CARGO_TARGET_DIR, $CARGO_TARGET_DIR, ./target).")
 @click.option("--accept-inferred-assumptions", is_flag=True, default=False,
               help="Explicitly approve the LLM-inferred assumptions (e.g. per-reaction dG0') this run introduces. Without it the run pauses "
-                   "at a checkpoint and prints the assumptions digest; continue with `biofax resume --approve-assumptions DIGEST`.")
+                   "at a checkpoint and prints the assumptions digest; continue with `biofax resume --approve-assumptions DIGEST`. "
+                   "In a hybrid run this also signs off the engineering priors.")
+@click.option("--hybrid-domain", default=None,
+              help="Opt in to the optional hybrid coupled-modeling mode for one of: ELECTROCHEMICAL_CELL, BIOREACTOR_TRANSPORT, "
+                   "PHOTOREACTOR_OPTICS, MICROFLUIDIC_SENSOR, CONTINUOUS_FLOW_REACTOR. Off by default.")
+@click.option("--hybrid-mode", "hybrid_coupling_mode", default=None,
+              type=click.Choice(["DOWNSTREAM_SIZING", "BIDIRECTIONAL_FEEDBACK"]),
+              help="Coupling mode of the hybrid domain (must match the domain's equation structure). Requires --hybrid-domain.")
+@click.option("--hybrid-spec", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
+              help="JSON file with hybrid overrides ({name: number}, e.g. a hardware limit) or a complete hybrid coupling contract. "
+                   "Requires --hybrid-domain unless it is a complete contract.")
 def run(
     workspace: Path,
     chassis_profile: str,
@@ -67,11 +83,14 @@ def run(
     packs: Path | None,
     cargo_target_dir: Path | None,
     accept_inferred_assumptions: bool,
+    hybrid_domain: str | None,
+    hybrid_coupling_mode: str | None,
+    hybrid_spec: Path | None,
 ) -> None:
     """Run the real live CEGIS pipeline (LLM proposals + deterministic verification) in WORKSPACE.
 
     Fails closed (exit 1, nothing written) when the provider key, pricing, packs or native runtime are unavailable.
-    Exit code is derived from the verdict (0 certified).
+    Exit code is derived from the verdict (0 certified, 2 certified infeasible, 3 refused, 6 tamper, 1 otherwise).
     """
     from biofax_agent.control.live_pipeline import (
         LiveVerificationPipeline,
@@ -84,6 +103,16 @@ def run(
     from biofax_agent.service.run_manager import write_artifacts
 
     set_cargo_target_dir(cargo_target_dir)
+    hybrid_contract: dict | None = None
+    if hybrid_domain or hybrid_spec or hybrid_coupling_mode:
+        try:
+            hybrid_contract = _hybrid_contract_from_cli(hybrid_domain, hybrid_coupling_mode, hybrid_spec)
+        except PreflightRefusalError as exc:
+            click.echo(f"PREFLIGHT REFUSED: {exc}", err=True)
+            sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
+        except ValueError as exc:
+            click.echo(f"INVALID INPUT: {exc}", err=True)
+            sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
     live = _live_config(provider, pricing, packs)
     try:
         _, directive = validate_directive(None, directive)
@@ -95,7 +124,7 @@ def run(
             terms = pack_species_terms(live.loader().species_index())
         except Exception:  # noqa: BLE001 - pack problems are reported by readiness() below
             terms = None
-        run_preflight_scope(chassis_profile=chassis_profile, directive=directive, known_terms=terms)
+        run_preflight_scope(chassis_profile=chassis_profile, directive=directive, known_terms=terms, hybrid_contract=hybrid_contract)
     except PreflightRefusalError as exc:
         click.echo(f"PREFLIGHT REFUSED: {exc}", err=True)
         sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
@@ -114,13 +143,15 @@ def run(
     lock = RunLock(
         project_id=workspace.name, chassis_profile=chassis_profile, directive=directive, feedstock=feed, product=prod,
         uptake_max=uptake, mu_min=mu_min, prod_min=prod_min, aeration=aeration, max_cycles=max_cycles,
-        budget_cap_usd=budget, attempt=int(time.time()),
+        budget_cap_usd=budget, attempt=int(time.time()), hybrid_contract=hybrid_contract,
     )
     run_id = f"run_{lock.seal()[:12]}"
+    if hybrid_contract is not None:  # the contract itself lives beside the workspace so `biofax resume` can rebuild the lock
+        from biofax_agent.schemas.hybrid import HybridCouplingContract
 
-    def emit(kind: str, data: dict) -> None:
-        if kind == "step_log":
-            click.echo(f"[{data['stage']:<10}] {data['status']:<9} {data['message']}")
+        save_contract_input(workspace, HybridCouplingContract.model_validate(hybrid_contract))
+
+    emit = _cli_emit
 
     stop = _install_stop_handler()
     try:
@@ -141,6 +172,41 @@ def run(
         f"dossier_seal={art['dossier_seal']}"
     )
     sys.exit(outcome.exit_code)
+
+
+def _cli_emit(kind: str, data: dict) -> None:
+    if kind == "step_log":
+        sub = f" ({data['substage']})" if data.get("substage") else ""
+        click.echo(f"[{data['stage']:<10}] {data['status']:<9} {data['message']}{sub}")
+
+
+def _hybrid_contract_from_cli(domain: str | None, coupling_mode: str | None, spec_path: Path | None) -> dict:
+    """Build the sealed hybrid contract dict from the CLI flags (zero spend). Raises PreflightRefusalError / ValueError."""
+    spec: dict = {"hybrid_mode": True}
+    if spec_path is not None:
+        try:
+            raw = json.loads(spec_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"--hybrid-spec is not readable JSON: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise ValueError("--hybrid-spec must contain a JSON object")
+        if "equations" in raw or "port_bridges" in raw:
+            spec["hybrid_contract"] = raw
+        else:
+            spec["hybrid_overrides"] = raw.get("overrides", raw.get("hybrid_overrides", raw))
+            domain = domain or raw.get("domain") or raw.get("hybrid_domain")
+            coupling_mode = coupling_mode or raw.get("coupling_mode") or raw.get("hybrid_coupling_mode")
+            if isinstance(spec["hybrid_overrides"], dict):
+                spec["hybrid_overrides"] = {k: v for k, v in spec["hybrid_overrides"].items() if k not in ("domain", "hybrid_domain", "coupling_mode", "hybrid_coupling_mode", "overrides", "hybrid_overrides")}
+    if domain:
+        spec["hybrid_domain"] = domain
+    if coupling_mode:
+        spec["hybrid_coupling_mode"] = coupling_mode
+    if "hybrid_contract" not in spec and not domain:
+        raise ValueError("hybrid options need --hybrid-domain (or a complete contract in --hybrid-spec)")
+    contract = contract_from_spec(spec)
+    assert contract is not None
+    return contract.model_dump(mode="json")
 
 
 def _require_workspace_db(workspace: Path) -> None:
@@ -175,7 +241,8 @@ def _report_interrupted(ri: object, workspace: Path) -> None:
     if kind == "awaiting_assumptions":
         click.echo("PAUSED: AWAITING ASSUMPTIONS - this run introduced LLM-inferred assumptions that need your explicit approval:", err=True)
         for a in payload.get("assumptions", []):
-            click.echo(f"  - {a['key']} = {a['value_jcs']}  [{a['source_tier']}]", err=True)
+            grp = f" ({a['group']})" if a.get("group") else ""
+            click.echo(f"  - {a['key']} = {a['value_jcs']}  [{a['source_tier']}]{grp}", err=True)
         click.echo(
             f"assumptions_digest={payload['digest']}\n"
             f"Approve and finish with: biofax resume --workspace {workspace} --approve-assumptions {payload['digest']}",
@@ -234,13 +301,16 @@ def resume(
         for r in ready["reasons"]:
             click.echo(f"BLOCKED {r['code']}: {r['message']}\n  hint: {r['hint']}", err=True)
         sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
-    lock = RunLock(**lock_rec[0])
+    lock_dict = dict(lock_rec[0])
+    hybrid_stub = lock_dict.pop("hybrid", None)
+    hybrid_input = load_contract_input(workspace) if hybrid_stub is not None else None
+    if hybrid_stub is not None and (hybrid_input is None or hybrid_input.get("contract_seal") != hybrid_stub.get("contract_seal")):
+        click.echo(f"HYBRID CONTRACT MISMATCH: {HYBRID_INPUT_FILE} is missing or no longer matches this run's INIT_LOCK", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    lock = RunLock(**lock_dict, hybrid_contract=hybrid_input)
     run_id = f"run_{lock.seal()[:12]}_r{int(time.time())}"
     loader = live.loader()
-
-    def emit(kind: str, data: dict) -> None:
-        if kind == "step_log":
-            click.echo(f"[{data['stage']:<10}] {data['status']:<9} {data['message']}")
+    emit = _cli_emit
 
     stop = _install_stop_handler()
     ctl = RunControl(
@@ -297,7 +367,7 @@ def simulate(chassis_profile: str) -> None:
 @main.command()
 @click.option("--workspace", type=click.Path(path_type=Path), required=True)
 def spec(workspace: Path) -> None:
-    """Re-render the unsealed METABOLIC_SPEC.md from the workspace's real run results."""
+    """Re-render the unsealed METABOLIC_SPEC.md (and HYBRID_TECH_SPEC.md for hybrid runs) from the workspace's real run results."""
     from biofax_agent.service.run_manager import spec_findings
 
     rp = workspace / "run_results.json"
@@ -313,6 +383,11 @@ def spec(workspace: Path) -> None:
         findings=spec_findings(res),
     )
     click.echo(f"Wrote unsealed {out}")
+    if res.get("hybrid"):  # hybrid runs only: also the unsealed HYBRID_TECH_SPEC.md (never an audit input)
+        from biofax_agent.docs_writer.hybrid_docs import write_hybrid_tech_spec
+
+        hp = write_hybrid_tech_spec(workspace, res["run_id"], res["hybrid"], (res["hybrid"].get("operating_point") or {}).get("v_prod"), res["lock"].get("mu_min"))
+        click.echo(f"Wrote unsealed {hp}")
 
 
 @main.command("export-sim")
