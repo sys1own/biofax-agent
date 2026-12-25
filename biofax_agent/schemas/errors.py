@@ -76,3 +76,45 @@ class AssumptionsMismatchError(RuntimeError):
     def __init__(self, detail: str) -> None:
         super().__init__(detail)
         self.detail = detail
+
+
+class ArchiveAdmissionError(BiofaxError):
+    """A project is not admissible to the verified simulator archive (HTTP 422): not certified, tampered or incomplete."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+        self.detail = detail
+
+
+class SimArchetypeUnsupportedError(BiofaxError):
+    """The active archetypes cannot be emitted for the requested target; fail-closed, never an approximation (HTTP 422)."""
+
+    code = "SIM_ARCHETYPE_UNSUPPORTED"
+
+    def __init__(self, detail: str, target: str = "", archetypes: tuple[str, ...] = ()) -> None:
+        super().__init__(f"{self.code}: {detail}")
+        self.detail = detail
+        self.target = target
+        self.archetypes = archetypes
+
+
+class SimBuildTimeoutError(BiofaxError):
+    """A simulator build or parity subprocess exceeded its wall-clock budget and its process group was killed (HTTP 504)."""
+
+    code = "SIM_BUILD_TIMEOUT"
+
+    def __init__(self, detail: str, timeout_s: float = 0.0) -> None:
+        super().__init__(f"{self.code}: {detail}")
+        self.detail = detail
+        self.timeout_s = timeout_s
+
+
+class ExportLeakDetectedError(BiofaxError):
+    """An archive member contains a host path, credential pattern or symlink; the tainted archive is deleted (HTTP 409)."""
+
+    code = "EXPORT_LEAK_DETECTED"
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(f"{self.code}: {detail}")
+        self.detail = detail

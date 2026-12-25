@@ -65,6 +65,19 @@ CREATE TABLE IF NOT EXISTS billing_chain (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sim_compile_jobs (
+    job_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    target_lang TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    status TEXT NOT NULL,          -- QUEUED | COMPILING | PARITY_CHECKING | READY | FAILED | TIMEOUT | UNSUPPORTED_TOOLCHAIN | INTERRUPTED
+    payload_jcs TEXT NOT NULL,
+    seal_hex TEXT NOT NULL,        -- BLAKE3 tag 0x33
+    started_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS checkpoints (
     cycle INTEGER PRIMARY KEY,
     mode TEXT NOT NULL,
@@ -268,3 +281,64 @@ class StateDB:
         d = dict(row)
         d["payload"] = json.loads(d["payload_jcs"])
         return d
+
+    # ------------------------------------------------------------------ simulator compile jobs (0x33)
+    def upsert_sim_compile_job(
+        self,
+        job_id: str,
+        project_id: str,
+        run_id: str,
+        target_lang: str,
+        content_digest: str,
+        status: str,
+        payload: dict[str, Any] | None = None,
+        started_at: float | None = None,
+    ) -> str:
+        """Crash-safe job row; the seal is BLAKE3(0x33 || "{job_id}|{status}|{content_digest}|{payload_jcs}")."""
+        jcs = canonical_jcs_bytes(payload or {}).decode("utf-8")
+        seal = seal_bytes(SealTag.SIM_BUILD_JOB, f"{job_id}|{status}|{content_digest}|{jcs}".encode("utf-8"))
+        now = time.time()
+        prev = self._conn.execute("SELECT started_at FROM sim_compile_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        started = float(prev["started_at"]) if prev is not None else (started_at if started_at is not None else now)
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO sim_compile_jobs
+            (job_id, project_id, run_id, target_lang, content_digest, status, payload_jcs, seal_hex, started_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (job_id, project_id, run_id, target_lang, content_digest, status, jcs, seal, started, now),
+        )
+        self._conn.commit()
+        return seal
+
+    def list_sim_compile_jobs(self, project_id: str | None = None) -> list[dict[str, Any]]:
+        if project_id is None:
+            rows = self._conn.execute("SELECT * FROM sim_compile_jobs ORDER BY started_at ASC, job_id ASC").fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM sim_compile_jobs WHERE project_id = ? ORDER BY started_at ASC, job_id ASC", (project_id,)
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["payload"] = json.loads(d["payload_jcs"])
+            d["seal_ok"] = seal_bytes(
+                SealTag.SIM_BUILD_JOB, f"{d['job_id']}|{d['status']}|{d['content_digest']}|{d['payload_jcs']}".encode("utf-8")
+            ) == d["seal_hex"]
+            out.append(d)
+        return out
+
+    def recover_interrupted_sim_jobs(self) -> list[str]:
+        """Mark rows left QUEUED/COMPILING/PARITY_CHECKING by an abrupt process kill as INTERRUPTED (safe to retry)."""
+        stale = self._conn.execute(
+            "SELECT * FROM sim_compile_jobs WHERE status IN ('QUEUED', 'COMPILING', 'PARITY_CHECKING')"
+        ).fetchall()
+        recovered: list[str] = []
+        for r in stale:
+            payload = json.loads(r["payload_jcs"])
+            payload.update(error_code="BUILD_INTERRUPTED", previous_status=r["status"])
+            self.upsert_sim_compile_job(
+                r["job_id"], r["project_id"], r["run_id"], r["target_lang"], r["content_digest"], "INTERRUPTED", payload
+            )
+            recovered.append(str(r["job_id"]))
+        return recovered
