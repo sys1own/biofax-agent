@@ -1,4 +1,4 @@
-## <img src="biofax_agent/static/biofax-emblem.svg" width="48" alt="Biofax-Agent Emblem"> Biofax-Agent: 
+## <img src="biofax_agent/static/biofax-emblem.svg" width="48" alt="Biofax-Agent Emblem"> Biofax-Agent
 # In-Silico Formal Verification and Simulation Workspace for Metabolic Networks
 
 Biofax-Agent is a local, offline-first workspace that uses an AI assistant to propose metabolic pathway designs and a completely separate, checksum-locked mathematical engine to verify every proposal against conservation laws, thermodynamics, and cellular resource limits. It exists because AI systems are good at suggesting biochemical routes and bad at proving they are physically possible, so the proposing and the proving are kept strictly apart.
