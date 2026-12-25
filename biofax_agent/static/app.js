@@ -477,13 +477,6 @@ async function loadCapabilities() {
   const caps = await api("/api/v1/capabilities");
   state.caps = caps;
   renderLiveReadiness(caps.live);
-  for (const [id, key] of [["export-sim-rs-btn", "rust"], ["export-sim-cpp-btn", "cpp20"]]) {
-    const btn = document.getElementById(id);
-    if (btn && caps.exports && caps.exports[key] === false) {
-      btn.disabled = true;
-      btn.title = "Not implemented in this release (fail-closed): use the Python simulator or SBML export.";
-    }
-  }
   const sel = document.getElementById("chassis-select");
   sel.innerHTML = caps.chassis_profiles
     .map((p) => `<option value="${p}">${p}</option>`)
@@ -541,6 +534,13 @@ async function refreshProjects() {
       scope.title = "The pathway block is certified; the host chassis is represented by its sealed energy/cofactor pack only (genome-scale presence unchecked).";
       meta.appendChild(scope);
     }
+    if (p.simulator && p.simulator.ready === true) {
+      const sp = document.createElement("span");
+      sp.className = "sim-pill mono";
+      sp.textContent = "SIM READY";
+      sp.title = `Verified simulator archive blake3:${String(p.simulator.manifest_seal || "").slice(0, 12)} \u00B7 ${(p.simulator.functions_enabled || []).length} functions enabled`;
+      meta.appendChild(sp);
+    }
     li.appendChild(meta);
 
     const trashBtn = document.createElement("button");
@@ -588,6 +588,7 @@ async function selectProject(projectId, opts = {}) {
     clearLiveLogs();
     subscribeRunEvents(proj.active_run_id, projectId);
   }
+  if (window.SimWB) await SimWB.load(projectId, proj);
   await runAudit();
   await refreshProjects();
 }
@@ -706,7 +707,7 @@ async function handleSlashCommand(raw) {
     out.textContent = "Switched to Progress & Tree Log.";
   } else if (cmd === "/pareto") {
     switchTab("pareto");
-    out.textContent = "Switched to Pareto & Probe.";
+    out.textContent = "Switched to Simulator Workbench.";
   } else if (cmd === "/probe") {
     switchTab("pareto");
     const parsed = parseProbeArgs(args);
@@ -716,6 +717,8 @@ async function handleSlashCommand(raw) {
     }
     const res = await runProbe(args.length ? parsed.params : null);
     out.textContent = res.ok ? `Probe OK (zero tokens): ${res.message}` : `PROBE FAILED: ${res.message}`;
+  } else if (cmd === "/sim") {
+    out.textContent = window.SimWB ? await SimWB.slash(args) : "SIM: simulator workbench unavailable.";
   } else if (cmd === "/export") {
     switchTab("audit");
     const mode = (args[0] || "bundle").toLowerCase();
@@ -731,14 +734,16 @@ async function handleSlashCommand(raw) {
     }
     const simLang = (path.split("lang=")[1] || "").toLowerCase();
     if (simLang && state.caps && state.caps.exports && state.caps.exports[simLang] === false) {
-      // advertised as unsupported by /capabilities: refuse locally instead of provoking a 501
-      out.textContent = `EXPORT UNSUPPORTED: a standalone ${simLang} simulator is not implemented in this release (fail-closed); use \`/export sim\` (python) or \`/export sbml\`.`;
+      // the single-file export has no rust/cpp20 form: the compiled, parity-gated zips live in the Simulator Workbench
+      switchTab("pareto");
+      if (window.SimWB) SimWB.setMode("export");
+      out.textContent = `Standalone ${simLang} simulators are compiled and parity-checked zips: use \`/sim compile ${simLang}\`, then Download .zip in Simulator Workbench \u2192 Export & Build.`;
       return;
     }
     await downloadExport(path, name);
     out.textContent = document.getElementById("audit-output").textContent;
   } else {
-    out.textContent = `Unknown slash command: ${cmd || "(empty)"}. Try /status /audit /dossier /spec /log /pareto /probe /export`;
+    out.textContent = `Unknown slash command: ${cmd || "(empty)"}. Try /status /audit /dossier /spec /log /pareto /probe /export /sim`;
   }
 }
 
@@ -1102,7 +1107,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  document.getElementById("run-probe-btn").addEventListener("click", runProbe);
+  document.getElementById("run-probe-btn").addEventListener("click", () => (window.SimWB && SimWB.isCertified() ? SimWB.runProbeMode() : runProbe(null)));
   document.getElementById("run-audit-btn").addEventListener("click", runAudit);
   document.getElementById("slash-run-btn").addEventListener("click", () => {
     handleSlashCommand(document.getElementById("slash-input").value);
@@ -1114,6 +1119,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("export-sbml-btn").addEventListener("click", () => downloadExport("export/sbml", "model.sbml.xml"));
   document.getElementById("export-bundle-btn").addEventListener("click", () => downloadExport("export/bundle", "bundle.zip"));
   document.getElementById("export-sim-py-btn").addEventListener("click", () => downloadExport("export/sim?lang=python", "simulator.py"));
-  document.getElementById("export-sim-rs-btn").addEventListener("click", () => downloadExport("export/sim?lang=rust", "simulator.rs"));
-  document.getElementById("export-sim-cpp-btn").addEventListener("click", () => downloadExport("export/sim?lang=cpp20", "simulator.cpp"));
+  for (const [id, lang] of [["export-sim-rs-btn", "rust"], ["export-sim-cpp-btn", "cpp20"]]) {
+    document.getElementById(id).addEventListener("click", () => handleSlashCommand(`/export sim ${lang}`));
+  }
 });

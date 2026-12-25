@@ -25,7 +25,7 @@ def _non_finite(obj: Any) -> int:
 
 def compare_batches(expected: dict[str, Any], actual: dict[str, Any], tol: float = FLUX_TOL, traj_tol: float = TRAJ_TOL) -> dict[str, Any]:
     st = {"status_match": 0, "status_total": 0, "domain_match": 0, "domain_total": 0, "max_abs_err": 0.0, "mdf_max_abs_err": 0.0,
-          "traj_max_abs_err": 0.0, "non_finite": _non_finite(actual), "n_probe": 0, "n_in_domain": 0, "n_out_of_domain": 0,
+          "traj_max_abs_err": 0.0, "ecm_max_abs_err": 0.0, "n_ecm": 0, "non_finite": _non_finite(actual), "n_probe": 0, "n_in_domain": 0, "n_out_of_domain": 0,
           "n_sweep_points": 0, "n_bound_scan_cells": 0, "n_trajectory": 0, "errors": [], "functions": []}
 
     def status(a: Any, b: Any) -> None:
@@ -58,6 +58,12 @@ def compare_batches(expected: dict[str, Any], actual: dict[str, Any], tol: float
             status(er_["fba_status"], ar_["fba_status"])
             delta(er_.get("v_prod_max"), ar_.get("v_prod_max"))
             delta(er_.get("mdf_kj_mol"), ar_.get("mdf_kj_mol"), "mdf_max_abs_err")
+            if isinstance(er_.get("ecm"), dict):
+                ee, ae = er_["ecm"], ar_.get("ecm") or {}
+                st["n_ecm"] += 1
+                status((ee.get("status"), ee.get("reason")), (ae.get("status"), ae.get("reason")))
+                for key in ("total_enzyme_mass_g_gdw", "total_osm_M", "min_driving_force_kj_mol"):
+                    delta(ee.get(key), ae.get(key), "ecm_max_abs_err")
         elif fn in ("sweep_1d", "pareto_query"):
             for pe, pa in zip(er_["points"], ar_["points"]):
                 st["n_sweep_points"] += 1
@@ -89,6 +95,6 @@ def compare_batches(expected: dict[str, Any], actual: dict[str, Any], tol: float
             delta(er_["min_rho_conv"], ar_["min_rho_conv"], "traj_max_abs_err")
     st["passed"] = bool(
         not st["errors"] and st["non_finite"] == 0 and st["status_match"] == st["status_total"] and st["domain_match"] == st["domain_total"]
-        and st["max_abs_err"] <= tol and st["traj_max_abs_err"] <= traj_tol and st["status_total"] > 0
+        and st["max_abs_err"] <= tol and st["ecm_max_abs_err"] <= tol and st["traj_max_abs_err"] <= traj_tol and st["status_total"] > 0
     )
     return st

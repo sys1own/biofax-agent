@@ -202,6 +202,8 @@ def run_multi_function_parity_gate(
     return SimParityReceipt(
         target_lang=target_lang, n_probe_points=st["n_probe"], n_in_domain=st["n_in_domain"], n_out_of_domain=st["n_out_of_domain"],
         n_sweep_points=st["n_sweep_points"], n_bound_scan_cells=st["n_bound_scan_cells"], max_abs_err=float(st["max_abs_err"]),
+        trajectory_max_abs_err=float(st["traj_max_abs_err"]), ecm_max_abs_err=float(st["ecm_max_abs_err"]), n_trajectory=st["n_trajectory"],
+        n_ecm=st["n_ecm"], mdf_max_abs_err=float(st["mdf_max_abs_err"]),
         status_match=st["status_match"], status_total=st["status_total"], domain_match=st["domain_match"], domain_total=st["domain_total"],
         non_finite_count=st["non_finite"], tolerance=parity_compare.FLUX_TOL, passed=bool(st["passed"]), functions_checked=list(st["functions"]),
     ).sealed()

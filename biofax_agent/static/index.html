@@ -12,6 +12,7 @@
   <script defer src="/vendor/katex/katex.min.js"></script>
   <script defer src="/vendor/marked.min.js"></script>
   <script defer src="/app.js"></script>
+  <script defer src="/simulator.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -169,7 +170,7 @@
       <div class="card slash-card">
         <div class="slash-bar">
           <span class="slash-prefix mono">/</span>
-          <input id="slash-input" class="mono-input" type="text" placeholder="/status  /audit  /dossier  /spec  /log  /pareto  /probe  /export" />
+          <input id="slash-input" class="mono-input" type="text" placeholder="/status  /audit  /dossier  /spec  /log  /pareto  /probe  /export  /sim status|compile|sweep|scan" />
           <span class="zero-token-badge">Zero-token</span>
           <button id="slash-run-btn" type="button" class="btn-ghost">Run</button>
         </div>
@@ -186,7 +187,7 @@
             <span class="tab-dot dot-amber"></span>Metabolic Spec
           </button>
           <button class="tab" data-tab="log" role="tab">Progress &amp; Tree Log</button>
-          <button class="tab" data-tab="pareto" role="tab">Pareto &amp; Probe</button>
+          <button class="tab" data-tab="pareto" role="tab"><span class="tab-dot dot-teal"></span>Simulator Workbench</button>
           <button class="tab" data-tab="audit" role="tab">Audit &amp; Export</button>
         </nav>
 
@@ -221,29 +222,143 @@
         </div>
 
         <div id="tab-pareto" class="tab-panel">
-          <div class="pareto-grid">
-            <div class="pareto-plot-wrap">
+          <div id="sim-locked" class="sim-locked" role="status" hidden>
+            <span id="sim-locked-pill" class="sim-locked-pill mono">NO SIMULATOR</span>
+            <strong id="sim-locked-title">Select a certified project</strong>
+            <p id="sim-locked-detail">A verified simulator is archived only for certified feasible runs that pass the offline BLAKE3 audit.</p>
+          </div>
+          <div id="sim-wb">
+            <div class="sim-head">
+              <div class="pill-group">
+                <span class="seal-pill">SEALED &middot; BLAKE3 0x30</span>
+                <span id="sim-seal-chip" class="hash-chip mono">awaiting archive</span>
+                <span id="sim-domain-chip" class="domain-chip mono">certified domain</span>
+              </div>
+              <span id="sim-native-chip" class="micro-label mono"></span>
+            </div>
+            <nav id="sim-modes" class="sim-modes" role="tablist" aria-label="Simulator mode">
+              <button type="button" class="sim-mode-btn active" data-sim-mode="probe">Point Probe</button>
+              <button type="button" class="sim-mode-btn" data-sim-mode="sweep1d">1D Sweep</button>
+              <button type="button" class="sim-mode-btn" data-sim-mode="sweep2d">2D Sweep</button>
+              <button type="button" class="sim-mode-btn" data-sim-mode="scan">Bound Scan</button>
+              <button type="button" class="sim-mode-btn" data-sim-mode="sens">Sensitivity</button>
+              <button type="button" class="sim-mode-btn" data-sim-mode="traj" id="sim-traj-btn">Trajectory</button>
+              <button type="button" class="sim-mode-btn" data-sim-mode="export">Export &amp; Build</button>
+            </nav>
+            <div id="sim-guardrail" class="guardrail" role="alert" hidden>
+              <div class="guardrail-head">
+                <span class="guardrail-pill mono">OUT_OF_CERTIFIED_DOMAIN</span>
+                <strong>Answered, but outside the sealed INIT_LOCK region &mdash; not covered by the certificate.</strong>
+              </div>
+              <ul id="sim-guardrail-list" class="guardrail-list mono"></ul>
+              <div class="btn-row">
+                <button id="sim-reset-bounds" type="button" class="btn-ghost btn-sm">Reset to Certified Bounds</button>
+                <button id="sim-new-run" type="button" class="btn-ghost btn-sm guardrail-cta">Start New Verification Run with These Bounds</button>
+              </div>
+            </div>
+
+            <section id="sim-mode-probe" class="sim-mode active">
+              <div class="pareto-grid">
+                <div class="pareto-plot-wrap">
+                  <div class="panel-head">
+                    <span class="micro-label">Growth-Coupled Pareto Frontier (<span class="no-upper">&mu;</span> vs <span class="no-upper">v</span><sub>prod</sub>)</span>
+                    <span class="micro-label mono">NSGA-II / Exact LP</span>
+                  </div>
+                  <svg id="pareto-chart" viewBox="0 0 460 240" width="460" height="240" class="pareto-svg"></svg>
+                </div>
+                <div class="probe-panel">
+                  <span class="micro-label">Zero-Token Point Probe</span>
+                  <div class="probe-controls">
+                    <label class="field">
+                      <span class="micro-label">Glucose Uptake (mmol/gDW/h)</span>
+                      <input id="probe-glc" class="mono-input" type="number" value="10.0" step="1" />
+                    </label>
+                    <label class="field">
+                      <span class="micro-label"><span class="no-upper">&mu;</span><sub>min</sub> (h<sup>&minus;1</sup>)</span>
+                      <input id="probe-mu" class="mono-input" type="number" value="0.2" step="0.05" />
+                    </label>
+                    <div class="override-row">
+                      <label class="field">
+                        <span class="micro-label">Bound override (optional)</span>
+                        <select id="probe-ov-rxn" class="mono-select"><option value="">none</option></select>
+                      </label>
+                      <label class="field"><span class="micro-label">lb</span><input id="probe-ov-lo" class="mono-input" type="number" step="1" placeholder="lb" /></label>
+                      <label class="field"><span class="micro-label">ub</span><input id="probe-ov-hi" class="mono-input" type="number" step="1" placeholder="ub" /></label>
+                    </div>
+                    <button id="run-probe-btn" type="button" class="primary">Zero-Token Probe</button>
+                  </div>
+                  <div id="probe-readout" class="readout-grid"></div>
+                  <pre id="probe-output" class="slash-output mono"></pre>
+                </div>
+              </div>
+            </section>
+
+            <section id="sim-mode-sweep1d" class="sim-mode">
+              <div class="sim-controls">
+                <label class="field"><span class="micro-label">Axis</span>
+                  <select id="sw1-axis" class="mono-select"><option value="glucose_uptake">glucose_uptake</option><option value="mu_min">mu_min</option></select></label>
+                <label class="field"><span class="micro-label">Start</span><input id="sw1-start" class="mono-input" type="number" step="any" value="0" /></label>
+                <label class="field"><span class="micro-label">Stop</span><input id="sw1-stop" class="mono-input" type="number" step="any" value="14" /></label>
+                <label class="field"><span class="micro-label">Steps</span><input id="sw1-steps" class="mono-input" type="number" step="1" min="2" max="201" value="15" /></label>
+                <button id="sw1-run" type="button" class="primary">Run 1D Sweep</button>
+              </div>
+              <div id="sw1-result" class="sim-result"></div>
+            </section>
+
+            <section id="sim-mode-sweep2d" class="sim-mode">
+              <div class="sim-controls">
+                <label class="field"><span class="micro-label">X axis</span>
+                  <select id="sw2-xaxis" class="mono-select"><option value="glucose_uptake">glucose_uptake</option><option value="mu_min">mu_min</option></select></label>
+                <label class="field"><span class="micro-label">X start</span><input id="sw2-xstart" class="mono-input" type="number" step="any" value="0" /></label>
+                <label class="field"><span class="micro-label">X stop</span><input id="sw2-xstop" class="mono-input" type="number" step="any" value="14" /></label>
+                <label class="field"><span class="micro-label">X steps</span><input id="sw2-xsteps" class="mono-input" type="number" step="1" min="2" max="41" value="8" /></label>
+                <label class="field"><span class="micro-label">Y axis</span>
+                  <select id="sw2-yaxis" class="mono-select"><option value="mu_min" selected>mu_min</option><option value="glucose_uptake">glucose_uptake</option></select></label>
+                <label class="field"><span class="micro-label">Y start</span><input id="sw2-ystart" class="mono-input" type="number" step="any" value="0" /></label>
+                <label class="field"><span class="micro-label">Y stop</span><input id="sw2-ystop" class="mono-input" type="number" step="any" value="0.4" /></label>
+                <label class="field"><span class="micro-label">Y steps</span><input id="sw2-ysteps" class="mono-input" type="number" step="1" min="2" max="41" value="6" /></label>
+                <button id="sw2-run" type="button" class="primary">Run 2D Sweep</button>
+              </div>
+              <div id="sw2-result" class="sim-result"></div>
+            </section>
+
+            <section id="sim-mode-scan" class="sim-mode">
+              <div class="sim-controls">
+                <label class="field"><span class="micro-label">Capacity levels (fractions of reference flux)</span>
+                  <input id="scan-levels" class="mono-input" type="text" value="0, 0.25, 0.5" /></label>
+                <button id="scan-run" type="button" class="primary">Run Bound Scan</button>
+              </div>
+              <div id="scan-result" class="sim-result"></div>
+            </section>
+
+            <section id="sim-mode-sens" class="sim-mode">
+              <div class="sim-controls">
+                <label class="field"><span class="micro-label">Glucose uptake</span><input id="sens-glc" class="mono-input" type="number" step="any" value="10" /></label>
+                <label class="field"><span class="micro-label"><span class="no-upper">&mu;</span><sub>min</sub></span><input id="sens-mu" class="mono-input" type="number" step="any" value="0.2" /></label>
+                <button id="sens-run" type="button" class="primary">Run Sensitivity</button>
+              </div>
+              <div id="sens-result" class="sim-result"></div>
+            </section>
+
+            <section id="sim-mode-traj" class="sim-mode">
+              <div class="sim-controls">
+                <span id="traj-live" class="live-badge mono" hidden>LIVE &middot; MPRK22(1.0)</span>
+                <label class="field"><span class="micro-label">t_end (h)</span><input id="traj-tend" class="mono-input" type="number" step="any" value="0.002" /></label>
+                <label class="field"><span class="micro-label">Steps</span><input id="traj-steps" class="mono-input" type="number" step="1" value="200" /></label>
+                <label class="field"><span class="micro-label">Perturbation</span><input id="traj-pert" class="mono-input" type="number" step="any" value="0.5" /></label>
+                <button id="traj-run" type="button" class="primary">Run Trajectory</button>
+              </div>
+              <div id="traj-disabled" class="sim-disabled" hidden></div>
+              <div id="traj-result" class="sim-result"></div>
+            </section>
+
+            <section id="sim-mode-export" class="sim-mode">
               <div class="panel-head">
-                <span class="micro-label">Growth-Coupled Pareto Frontier (<span class="no-upper">&mu;</span> vs <span class="no-upper">v</span><sub>prod</sub>)</span>
-                <span class="micro-label mono">NSGA-II / Exact LP</span>
+                <span class="micro-label">Polyglot Standalone Simulators &mdash; compiled, 32-point parity-gated, leak-scanned</span>
+                <button id="sim-refresh-targets" type="button" class="btn-ghost btn-xs">Refresh</button>
               </div>
-              <svg id="pareto-chart" viewBox="0 0 460 240" width="460" height="240" class="pareto-svg"></svg>
-            </div>
-            <div class="probe-panel">
-              <span class="micro-label">Zero-Token Point Probe</span>
-              <div class="probe-controls">
-                <label class="field">
-                  <span class="micro-label">Glucose Uptake (mmol/gDW/h)</span>
-                  <input id="probe-glc" class="mono-input" type="number" value="10.0" step="1" />
-                </label>
-                <label class="field">
-                  <span class="micro-label"><span class="no-upper">&mu;</span><sub>min</sub> (h<sup>&minus;1</sup>)</span>
-                  <input id="probe-mu" class="mono-input" type="number" value="0.2" step="0.05" />
-                </label>
-                <button id="run-probe-btn" type="button" class="primary">Zero-Token Probe</button>
-              </div>
-              <pre id="probe-output" class="slash-output mono"></pre>
-            </div>
+              <div id="sim-targets" class="target-grid"></div>
+            </section>
           </div>
         </div>
 
@@ -267,11 +382,11 @@
             </button>
             <button id="export-sim-rs-btn" type="button" class="export-card">
               <strong>Standalone Sim (Rust)</strong>
-              <span>Not implemented (disabled)</span>
+              <span>Compiled &amp; parity-gated zip (Workbench)</span>
             </button>
             <button id="export-sim-cpp-btn" type="button" class="export-card">
               <strong>Standalone Sim (C++20)</strong>
-              <span>Not implemented (disabled)</span>
+              <span>Compiled &amp; parity-gated zip (Workbench)</span>
             </button>
           </div>
           <pre id="audit-output" class="slash-output mono"></pre>

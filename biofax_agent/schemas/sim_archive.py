@@ -82,6 +82,11 @@ class SimParityReceipt(BaseModel):
     n_sweep_points: int
     n_bound_scan_cells: int
     max_abs_err: float
+    trajectory_max_abs_err: float = 0.0  # ODE_PDE: MPRK22(1.0) final pools / rho_conv vs the oracle (tolerance 1e-6)
+    ecm_max_abs_err: float = 0.0  # CONVEX_ECM_ALLOCATION: enzyme mass / osmotic / driving-force vs the oracle
+    n_trajectory: int = 0
+    n_ecm: int = 0
+    mdf_max_abs_err: float = 0.0  # informational only (LP vertices may differ across solvers); never gates parity
     status_match: int
     status_total: int
     domain_match: int
