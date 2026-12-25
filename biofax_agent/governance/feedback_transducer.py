@@ -12,10 +12,39 @@ from biofax_agent.schemas.certificates import (
     Z3MusCertificate,
 )
 from biofax_agent.schemas.control_contracts import RepairSufficientState
+from biofax_agent.schemas.math_ops import MATH_OP_REGISTRY, UnsupportedMathWitness
+
+# Non-smooth / non-algebraic constructs and the archetype whose exact machinery can express them (CEGIS reformulation hints).
+_ARCHETYPE_HINTS: dict[str, str] = {
+    "step_fn": "MILP_THERMO_LOOPLESS", "heaviside": "MILP_THERMO_LOOPLESS", "sign": "MILP_THERMO_LOOPLESS", "floor": "MILP_THERMO_LOOPLESS",
+    "ceil": "MILP_THERMO_LOOPLESS", "integral": "ODE_PDE", "quad": "ODE_PDE", "laplacian": "ODE_PDE", "diff": "ODE_PDE", "ode": "ODE_PDE",
+}
+_REASON_MOVES: dict[str, list[str]] = {
+    "UNKNOWN_OPERATOR": ["rewrite_with_registry_operators_only", "approximate_with_chebyshev_envelope"],
+    "ARITY_MISMATCH": ["fix_operator_arity", "fold_nary_into_binary_add_or_mul"],
+    "MALFORMED_NODE": ["emit_well_formed_ast_node_with_op_and_args"],
+    "AST_TOO_DEEP": ["factor_subexpressions_into_named_intermediate_variables"],
+}
 
 
-def transduce_certificate_to_rss(cert: RefutationCertificate) -> RepairSufficientState:
-    """Compile a raw solver RefutationCertificate into a typed 5-channel RSS."""
+def transduce_unsupported_math_witness(w: UnsupportedMathWitness) -> RepairSufficientState:
+    """A formulation defect (not a refutation): route the proposer to a CEGIS *reformulation* with lowering hints."""
+    moves = list(_REASON_MOVES.get(w.reason_code, ["rewrite_with_registry_operators_only"]))
+    arch = _ARCHETYPE_HINTS.get(w.op.lower())
+    moves.append(f"suggested_archetype:{arch}" if arch else "lower_to_chebyshev_envelope")
+    return RepairSufficientState(
+        verdict_channel="NUMERICAL_OR_FORMULATION",
+        violated_invariant_channel=f"MATH_FORMULATION_{w.reason_code}",
+        witness_support_channel=[w.expression_path, w.op],
+        quantitative_gap_channel={"registered_ops": float(len(MATH_OP_REGISTRY))},
+        allowed_repair_moves_channel=moves,
+    )
+
+
+def transduce_certificate_to_rss(cert: RefutationCertificate | UnsupportedMathWitness) -> RepairSufficientState:
+    """Compile a raw solver RefutationCertificate (or an UnsupportedMathWitness) into a typed 5-channel RSS."""
+    if isinstance(cert, UnsupportedMathWitness):
+        return transduce_unsupported_math_witness(cert)
     if isinstance(cert, StoichiometricImbalanceWitness):
         gaps = {k: num / den for k, (num, den) in cert.deficits.items()}
         moves = ["add_missing_proton_or_cofactor", "separate_MNXM1_and_MNXM01_roles"]

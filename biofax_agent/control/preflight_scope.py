@@ -18,6 +18,7 @@ from biofax_agent.composition.hybrid_wiring import contract_from_dict
 from biofax_agent.schemas.bioir import ALLOWLISTED_CHASSIS_PROFILES
 from biofax_agent.schemas.errors import HybridUnitMismatchError, PreflightRefusalError
 from biofax_agent.schemas.hybrid import ALLOWLISTED_HYBRID_DOMAINS, HybridDomain
+from biofax_agent.schemas.math_ops import UnsupportedMathWitness, check_ast_supported
 
 _NON_MODELING_KEYWORDS = (
     "wet-lab protocol",
@@ -127,3 +128,11 @@ def run_hybrid_preflight(hybrid_contract: dict[str, Any]) -> None:
         raise PreflightRefusalError("REFUSED_IMPOSSIBLE", f"{exc.code}: {exc.detail}") from exc
     except ValueError as exc:
         raise PreflightRefusalError("REFUSED_UNSUITABLE", f"hybrid contract rejected: {exc}") from exc
+
+
+def preflight_check_math_ast(ast: Any) -> UnsupportedMathWitness | None:
+    """Zero-spend structural check of a proposed math AST: the first unknown operator / arity mismatch as a witness, else None.
+
+    The caller routes a witness to a CEGIS reformulation (`transduce_unsupported_math_witness`) before any solver call is paid for.
+    """
+    return check_ast_supported(ast)

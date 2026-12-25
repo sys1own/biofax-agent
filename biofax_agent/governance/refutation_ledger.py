@@ -32,6 +32,9 @@ class RefutationLedger:
         category: str = "REFUTED_REGION",
         signature: str | None = None,
     ) -> str:
+        if getattr(cert, "cert_type", None) == "UNSUPPORTED_MATH_WITNESS":
+            # A formulation defect says nothing about the design space: banning a region on it would poison later cycles.
+            raise ValueError("FORMULATION_WITNESS_NOT_REFUTATION: an UnsupportedMathWitness is routed to reformulation, never recorded")
         tag = _CERT_TAG[cert.cert_type]
         seal = self.db.record_refutation(
             cert_id=cert_id,

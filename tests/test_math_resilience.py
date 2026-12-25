@@ -8,12 +8,15 @@ M7 UnsupportedMathWitness routing  M8 clean-room sim_{python,cpp20,rust}.zip bui
 
 from __future__ import annotations
 
+import importlib.util
+import inspect
 import json
 import math
 import os
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -21,22 +24,31 @@ from typing import Any
 import pytest
 
 from biofax_agent.composition import hybrid_wiring as hw
+from biofax_agent.control.preflight_scope import preflight_check_math_ast
+from biofax_agent.governance.feedback_transducer import transduce_certificate_to_rss
+from biofax_agent.governance.refutation_ledger import RefutationLedger
 from biofax_agent.hypo_verify.ir.unit_algebra import UNIT_REGISTRY
+from biofax_agent.sandbox.arb_worker import ARB_LIMITS, arb_certify, run_ladder
+from biofax_agent.sandbox.limits import ResourceLimits
 from biofax_agent.schemas.errors import HybridUnitMismatchError
 from biofax_agent.schemas.math_ops import (
     BRANCH_POINT_F64,
     LAMBERT_W0_INVERSION_SPEC,
     MATH_OP_REGISTRY,
     NEW_PRIMITIVES,
+    ArbEvalRequest,
     AstEvalError,
     MathDomainError,
     MathErrorCode,
+    MathEscalationInconclusive,
     UnitRule,
+    UnsupportedMathWitness,
     check_ast_supported,
 )
 from biofax_agent.sim import portable_math as pm
 from biofax_agent.sim.native_runtime import locate_runtime_binary
 from biofax_agent.storage.sealing import SealTag
+from biofax_agent.storage.state_db import StateDB
 
 REPO = Path(__file__).resolve().parent.parent
 HAVE_CARGO = shutil.which("cargo") is not None
@@ -300,6 +312,167 @@ def test_m4_residual_check_fails_closed_and_branch_point_escalates(monkeypatch: 
     with pytest.raises(pm.MathEvalError) as ei:
         pm.lambert_w0(1.0)
     assert ei.value.code == "PrecisionCollapse" and "verify-by-inversion" in ei.value.detail
+
+
+# ---------------------------------------------------------------------------------------------------- M5 / M6 / M7
+def A(op: str, *args: dict[str, Any]) -> dict[str, Any]:
+    return {"op": op, "args": list(args)}
+
+
+def V(name: str) -> dict[str, Any]:
+    return {"op": "var", "name": name}
+
+
+HAVE_FLINT = importlib.util.find_spec("flint") is not None
+needs_flint = pytest.mark.skipif(not HAVE_FLINT, reason="python-flint is not installed (M6 covers that case explicitly)")
+
+
+def _worker_pids() -> list[int]:
+    out: list[int] = []
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                if b"biofax_agent.sandbox.arb_worker" in (d / "cmdline").read_bytes():
+                    out.append(int(d.name))
+            except OSError:
+                continue
+    return out
+
+
+@needs_flint
+def test_m5_arb_ladder_certifies_what_f64_cannot_and_costs_nothing_otherwise() -> None:
+    env = {"e": 1e-20}
+    # an untriggered evaluation never spawns anything (0 ms Arb overhead)
+    before = set(_worker_pids())
+    assert hw.eval_ast_safe(A("add", C(1.0), C(2.0)), {}, escalate_to_arb=True) == 3.0
+    assert set(_worker_pids()) == before
+    # Overflow in exp(800) is escalatable: ln(exp(800)) is certified to be 800
+    assert hw.eval_ast_safe(A("ln", A("exp", C(800.0))), {}, escalate_to_arb=True) == 800.0
+    # catastrophic cancellation: f64 says 0, the ball oracle recovers 1e-20
+    cancel = A("sub", A("add", C(1.0), V("e")), C(1.0))
+    assert hw.eval_ast_safe(cancel, env) == 0.0
+    assert hw.eval_ast_safe(cancel, env, escalate_to_arb=True) == 1e-20
+    # branch-point proximity |z + 1/e| <= 1e-6 is a typed f64 failure; the oracle certifies W0 there
+    z = BRANCH_POINT_F64 + 1e-7
+    with pytest.raises(MathDomainError) as ei:
+        hw.eval_ast_safe(A("lambert_w0", V("z")), {"z": z})
+    assert ei.value.code == MathErrorCode.PRECISION_COLLAPSE and ei.value.escalatable
+    w = hw.eval_ast_safe(A("lambert_w0", V("z")), {"z": z}, escalate_to_arb=True)
+    assert abs(w * math.exp(w) - z) <= 1e-13 + 1e-12 * abs(z) and -1.0 < w < -0.99
+    # non-escalatable failures are never sent to the oracle
+    with pytest.raises(MathDomainError) as ed:
+        hw.eval_ast_safe(A("div", C(1.0), C(0.0)), {}, escalate_to_arb=True)
+    assert ed.value.code == MathErrorCode.DIVISION_BY_ZERO and not ed.value.escalatable
+
+
+@needs_flint
+def test_m5_ladder_modes_are_sealed_under_the_arb_receipt_tag() -> None:
+    cancel = A("sub", A("add", C(1.0), V("e")), C(1.0))
+    r = arb_certify(ArbEvalRequest(ast=cancel, env={"e": 1e-20}, mode="sign"))
+    assert r.status == "CERTIFIED" and r.precision_bits == 256 and [t["bits"] for t in r.ladder_trace] == [64, 256]
+    assert r.contains_zero is False and r.mid_f64 == 1e-20
+    assert r.receipt_seal == r.compute_seal() and r.request_digest
+    # a residual that is identically zero within tolerance is certified by inclusion; a violated one is not
+    w = A("lambert_w0", V("z"))
+    resid = A("sub", A("mul", w, A("exp", w)), V("z"))
+    ok = arb_certify(ArbEvalRequest(ast=resid, env={"z": 2.5}, mode="residual_inclusion"))
+    assert ok.status == "CERTIFIED" and ok.contains_zero is True
+    bad = arb_certify(ArbEvalRequest(ast=A("sub", C(1.0), C(0.5)), mode="residual_inclusion"))
+    assert bad.status == "INCONCLUSIVE_UNVERIFIED" and bad.reason_code == "ARB_RESIDUAL_VIOLATED"
+    # definite domain violations never climb the ladder
+    dom = arb_certify(ArbEvalRequest(ast=A("ln", C(-1.0)), mode="value"))
+    assert dom.reason_code == "ARB_DOMAIN_VIOLATION" and len(dom.ladder_trace) == 1
+    # the three tags are distinct and the receipt tag is 0x25
+    assert SealTag.ARB_BALL_RECEIPT == 0x25 and ok.receipt_seal != bad.receipt_seal
+
+
+@needs_flint
+def test_m5_exhausted_ladder_fails_closed() -> None:
+    # (1 + 1e-400-ish) cancellation below even 1024 bits of an f64 pair cannot be resolved by a 64..64 ladder
+    tiny = A("sub", A("add", C(1.0), C(1e-300)), C(1.0))
+    r = arb_certify(ArbEvalRequest(ast=tiny, mode="sign", ladder=(64,)))
+    assert r.status == "INCONCLUSIVE_UNVERIFIED" and r.reason_code == "ARB_PRECISION_EXHAUSTED"
+    with pytest.raises(MathEscalationInconclusive) as ei:
+        hw.eval_ast_safe(A("exp", C(800.0)), {}, escalate_to_arb=True)
+    assert ei.value.reason_code == "ARB_NOT_REPRESENTABLE"
+
+
+def test_m6_missing_python_flint_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "shadow" / "flint"
+    fake.mkdir(parents=True)
+    (fake / "__init__.py").write_text("raise ImportError('python-flint is not installed')\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(fake.parent), os.environ.get("PYTHONPATH", "")])))
+    r = arb_certify(ArbEvalRequest(ast=A("ln", A("exp", C(800.0))), mode="value"))
+    assert r.status == "INCONCLUSIVE_UNVERIFIED" and r.reason_code == "ARB_WORKER_UNAVAILABLE" and r.receipt_seal == r.compute_seal()
+    with pytest.raises(MathEscalationInconclusive) as ei:
+        hw.eval_ast_safe(A("ln", A("exp", C(800.0))), {}, escalate_to_arb=True)
+    assert ei.value.reason_code == "ARB_WORKER_UNAVAILABLE"
+    # in-process too: a broken wheel is the same typed outcome
+    class Broken:
+        def __getattr__(self, name: str) -> Any:
+            raise ImportError(name)
+
+    monkeypatch.setitem(sys.modules, "flint", None)
+    assert run_ladder(ArbEvalRequest(ast=C(1.0))).reason_code == "ARB_WORKER_UNAVAILABLE"
+
+
+def test_m6_forced_subprocess_timeout_kills_the_whole_group_with_no_orphans() -> None:
+    before = set(_worker_pids())
+    t0 = time.monotonic()
+    r = arb_certify(ArbEvalRequest(ast=A("exp", C(1.0))), limits=ResourceLimits(cpu_seconds=10, wall_seconds=0.02, max_open_files=128, address_space_mb=2048))
+    assert time.monotonic() - t0 < 5.0
+    assert r.status == "INCONCLUSIVE_UNVERIFIED" and r.reason_code == "ARB_TIMEOUT" and r.receipt_seal == r.compute_seal()
+    deadline = time.monotonic() + 3.0
+    while set(_worker_pids()) - before and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not (set(_worker_pids()) - before), "orphan arb_worker process survived the SIGKILL"
+
+
+def test_m6_worker_limits_match_the_contract_and_runner_leads_its_own_session() -> None:
+    assert (ARB_LIMITS.cpu_seconds, ARB_LIMITS.wall_seconds, ARB_LIMITS.address_space_mb, ARB_LIMITS.max_open_files) == (10, 15.0, 2048, 128)
+    from biofax_agent.sandbox import runner
+    from biofax_agent.sandbox.limits import scrubbed_env
+
+    src = inspect.getsource(runner)
+    assert "start_new_session=True" in src and "os.killpg" in src and "SIGKILL" in src
+    env = scrubbed_env()
+    assert (env["OMP_NUM_THREADS"], env["OPENBLAS_NUM_THREADS"], env["MKL_NUM_THREADS"], env["PYTHONHASHSEED"]) == ("1", "1", "1", "0")
+
+
+def test_m6_a_resource_exhausted_worker_is_a_typed_worker_error() -> None:
+    r = arb_certify(ArbEvalRequest(ast=C(1.0)), limits=ResourceLimits(cpu_seconds=10, wall_seconds=15.0, max_open_files=128, address_space_mb=16))
+    assert r.status == "INCONCLUSIVE_UNVERIFIED" and r.reason_code == "ARB_WORKER_ERROR"
+
+
+def test_m7_unsupported_math_witness_is_routed_to_reformulation_and_never_refutes(tmp_path: Path) -> None:
+    w = check_ast_supported(A("heaviside", V("x")))
+    assert isinstance(w, UnsupportedMathWitness) and w.reason_code == "UNKNOWN_OPERATOR" and w.op == "heaviside"
+    assert SealTag.UNSUPPORTED_MATH_WITNESS == 0x26 and len(w.seal()) == 64
+    rss = transduce_certificate_to_rss(w)
+    assert rss.verdict_channel == "NUMERICAL_OR_FORMULATION" and rss.violated_invariant_channel == "MATH_FORMULATION_UNKNOWN_OPERATOR"
+    assert "suggested_archetype:MILP_THERMO_LOOPLESS" in rss.allowed_repair_moves_channel
+    assert "suggested_archetype:ODE_PDE" in transduce_certificate_to_rss(check_ast_supported(A("integral", V("x")))).allowed_repair_moves_channel
+    arity = check_ast_supported(A("sub", C(1.0), C(2.0), C(3.0)))
+    assert arity is not None and arity.reason_code == "ARITY_MISMATCH"
+    assert transduce_certificate_to_rss(arity).violated_invariant_channel == "MATH_FORMULATION_ARITY_MISMATCH"
+    assert "lower_to_chebyshev_envelope" in transduce_certificate_to_rss(arity).allowed_repair_moves_channel  # no archetype hint: envelope fallback
+    # hard quarantine: the ledger refuses to record it and stays empty
+    ledger = RefutationLedger(StateDB(tmp_path / "state.db"))
+    with pytest.raises(ValueError, match="FORMULATION_WITNESS_NOT_REFUTATION"):
+        ledger.record("w1", w)  # type: ignore[arg-type]
+    assert ledger.list_all() == []
+    # the zero-spend preflight intercepts it before any solver call
+    assert preflight_check_math_ast(A("heaviside", V("x"))) is not None
+    assert preflight_check_math_ast(A("add", V("x"), C(1.0))) is None
+
+
+def test_m7_capabilities_advertise_the_math_resilience_layer(tmp_path: Path) -> None:
+    from biofax_agent.service.project_service import ProjectService
+
+    caps = ProjectService(tmp_path).list_capabilities()["math_resilience"]
+    assert caps["arb_precision_ladder"] == [64, 256, 1024] and caps["registered_ops_count"] == 25
+    assert caps["new_primitives"] == list(NEW_PRIMITIVES) and len(caps["new_primitives"]) == 10
+    assert caps["arb_worker_available"] is HAVE_FLINT
 
 
 # ---------------------------------------------------------------------------------------------------- M8

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import sys
 from typing import Any
@@ -19,19 +21,26 @@ def run_isolated_worker(
     """Execute `python -m <module_name>` with JSON stdin/stdout under OS limits."""
     lim = limits or ResourceLimits()
     cmd = [sys.executable, "-m", module_name]
+    # The worker leads its own session so a wall-clock timeout can SIGKILL the whole process group (no orphan grandchildren).
+    child = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=scrubbed_env(),
+        preexec_fn=lambda: apply_posix_limits(lim),
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            input=json.dumps(payload).encode("utf-8"),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=lim.wall_seconds,
-            env=scrubbed_env(),
-            preexec_fn=lambda: apply_posix_limits(lim),
-            check=False,
-        )
+        out, err = child.communicate(input=json.dumps(payload).encode("utf-8"), timeout=lim.wall_seconds)
     except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            child.kill()
+        child.communicate()
         raise SandboxTimeoutError(f"Worker {module_name} exceeded {lim.wall_seconds}s") from exc
+    proc = subprocess.CompletedProcess(cmd, child.returncode, out, err)
 
     if proc.returncode != 0:
         err_line = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()

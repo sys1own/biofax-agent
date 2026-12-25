@@ -8,6 +8,7 @@ as an explicit, structured error.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import io
 import json
 import math
@@ -36,6 +37,7 @@ from biofax_agent.schemas.errors import (
     RunConflictError,
 )
 from biofax_agent.schemas.hybrid import ALLOWLISTED_HYBRID_DOMAINS, CouplingMode
+from biofax_agent.schemas.math_ops import ARB_PRECISION_LADDER, MATH_OP_REGISTRY, NEW_PRIMITIVES
 from biofax_agent.schemas.sim_archive import TARGET_LANGS
 from biofax_agent.service.archive_integrity import (
     archive_dir,
@@ -252,10 +254,19 @@ class ProjectService:
                 "domains": [self._domain_capability(d) for d in (x.value for x in ALLOWLISTED_HYBRID_DOMAINS)],
                 "coupling_modes": [m.value for m in CouplingMode],
             },
+            "math_resilience": self._math_resilience(),
             "simulator_archive": {
                 "schema": "biofax.sim_archive.v1", "auto_compile": self.sim.auto_compile,
                 "targets": {k: bool(v.get("available")) for k, v in toolchains().items()},
             },
+        }
+
+    @staticmethod
+    def _math_resilience() -> dict[str, Any]:
+        arb_ok = importlib.util.find_spec("flint") is not None  # probed, never imported into the server process
+        return {
+            "arb_worker_available": arb_ok, "arb_precision_ladder": list(ARB_PRECISION_LADDER),
+            "registered_ops_count": len(MATH_OP_REGISTRY), "new_primitives": list(NEW_PRIMITIVES),
         }
 
     @staticmethod
