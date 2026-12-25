@@ -709,10 +709,11 @@ function switchTab(name) {
 const EXPORT_MODES = {
   sbml: ["export/sbml", "model.sbml.xml"],
   bundle: ["export/bundle", "bundle.zip"],
-  sim: ["export/sim?lang=python", "simulator.py"],
-  python: ["export/sim?lang=python", "simulator.py"],
-  rust: ["export/sim?lang=rust", "simulator.rs"],
-  cpp20: ["export/sim?lang=cpp20", "simulator.cpp"],
+  // the sealed, parity-checked simulator archive zips (same artifact as Simulator Workbench \u2192 Export & Build)
+  sim: ["export/sim?lang=python", "sim_python.zip"],
+  python: ["export/sim?lang=python", "sim_python.zip"],
+  rust: ["export/sim?lang=rust", "sim_rust.zip"],
+  cpp20: ["export/sim?lang=cpp20", "sim_cpp20.zip"],
 };
 
 async function handleSlashCommand(raw) {
@@ -765,10 +766,7 @@ async function handleSlashCommand(raw) {
     }
     const simLang = (path.split("lang=")[1] || "").toLowerCase();
     if (simLang && state.caps && state.caps.exports && state.caps.exports[simLang] === false) {
-      // the single-file export has no rust/cpp20 form: the compiled, parity-gated zips live in the Simulator Workbench
-      switchTab("pareto");
-      if (window.SimWB) SimWB.setMode("export");
-      out.textContent = `Standalone ${simLang} simulators are compiled and parity-checked zips: use \`/sim compile ${simLang}\`, then Download .zip in Simulator Workbench \u2192 Export & Build.`;
+      out.textContent = `Standalone ${simLang} simulators need a ${simLang === "rust" ? "Rust (cargo)" : "C++20 (g++/clang++)"} toolchain on this server; none was found. The Python simulator and the in-app Workbench are unaffected.`;
       return;
     }
     await downloadExport(path, name);
@@ -972,7 +970,9 @@ async function downloadExport(path, fallbackName) {
       } catch {
         d = {};
       }
-      throw new Error(d.detail || d.error || `HTTP ${res.status}`);
+      const err = new Error(d.detail || d.error || `HTTP ${res.status}`);
+      err.code = d.error;
+      throw err;
     }
     const blob = await res.blob();
     const m = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "");
@@ -985,7 +985,17 @@ async function downloadExport(path, fallbackName) {
     window.setTimeout(() => URL.revokeObjectURL(a.href), 2000);
     document.getElementById("audit-output").textContent = `Exported ${a.download} (${blob.size} bytes)`;
   } catch (e) {
-    document.getElementById("audit-output").textContent = `EXPORT FAILED: ${e.message}`;
+    const el = document.getElementById("audit-output");
+    if (e.code === "SIM_TARGET_NOT_BUILT") {
+      const lang = (/lang=(\w+)/.exec(path) || [])[1] || "";
+      el.textContent = `NOT COMPILED YET: build the ${lang} simulator first (Simulator Workbench \u2192 Export & Build \u2192 Compile, or \`/sim compile ${lang}\`), then download the sealed zip.`;
+      if (window.SimWB) {
+        switchTab("pareto");
+        SimWB.setMode("export");
+      }
+      return;
+    }
+    el.textContent = `EXPORT FAILED: ${e.message}`;
   }
 }
 
@@ -1151,8 +1161,7 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("export-sbml-btn").addEventListener("click", () => downloadExport("export/sbml", "model.sbml.xml"));
   document.getElementById("export-bundle-btn").addEventListener("click", () => downloadExport("export/bundle", "bundle.zip"));
-  document.getElementById("export-sim-py-btn").addEventListener("click", () => downloadExport("export/sim?lang=python", "simulator.py"));
-  for (const [id, lang] of [["export-sim-rs-btn", "rust"], ["export-sim-cpp-btn", "cpp20"]]) {
+  for (const [id, lang] of [["export-sim-py-btn", "python"], ["export-sim-rs-btn", "rust"], ["export-sim-cpp-btn", "cpp20"]]) {
     document.getElementById(id).addEventListener("click", () => handleSlashCommand(`/export sim ${lang}`));
   }
 });

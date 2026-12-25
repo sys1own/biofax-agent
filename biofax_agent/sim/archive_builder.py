@@ -260,6 +260,7 @@ def write_clean_zip(files: dict[str, bytes], dest: Path, top_dir: str) -> bytes:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)  # mkstemp creates 0600; a downloaded / shared archive must be world-readable like any zip
         os.replace(tmp, dest)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -284,6 +285,8 @@ _SECRET_RES = (
     re.compile(rb"sk-[A-Za-z0-9_\-]{20,}"), re.compile(rb"AKIA[0-9A-Z]{16}"), re.compile(rb"gh[pousr]_[A-Za-z0-9]{30,}"),
     re.compile(rb"xox[baprs]-[A-Za-z0-9\-]{10,}"), re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(rb"(?i)(api[_-]?key|secret|passwd|password|authorization)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}"),
+    # environment-style provider credentials, flagged even when the value is empty or short (a bundle must never carry the variable at all)
+    re.compile(rb"\b(?:DEEPSEEK|ANTHROPIC|OPENAI|GEMINI|GOOGLE|MISTRAL|COHERE|GITHUB|HF|HUGGINGFACE)_(?:API_KEY|TOKEN|ACCESS_TOKEN|AUTH_TOKEN)\s*="),
 )
 
 
@@ -372,7 +375,7 @@ def _runtime_stage(root: Path) -> Path:
     return dest
 
 
-def compile_rust_bundle(files: dict[str, bytes], *, timeout_s: float | None = None) -> tuple[Path, float, str]:
+def compile_rust_bundle(files: dict[str, bytes], *, timeout_s: float | None = None, force_rebuild: bool = False) -> tuple[Path, float, str]:
     """Build the Rust bundle in a stable `crate_stage/` (path-dependency on `runtime_stage/<digest>`) under an flock on the shared
     cargo target dir. Returns (binary, seconds, toolchain). Paths are remapped so no host path is baked into the binary."""
     tc = probe_toolchains()["rust"]
@@ -385,6 +388,8 @@ def compile_rust_bundle(files: dict[str, bytes], *, timeout_s: float | None = No
     t0 = time.monotonic()
     with file_lock(target / ".biofax_sim_build.lock"):
         rt = _runtime_stage(root)
+        if force_rebuild:  # recompile the bundle's own crates; the expensive third-party deps stay warm
+            _prune_own_artifacts(target / "biofax_sim_standalone", [], root)
         stage = root / "crate_stage"
         if stage.exists():
             shutil.rmtree(stage)
@@ -398,7 +403,7 @@ def compile_rust_bundle(files: dict[str, bytes], *, timeout_s: float | None = No
             "RUSTFLAGS": f"--remap-path-prefix={stage}=/biofax_sim_standalone --remap-path-prefix={rt}=/biofax_sim_runtime"
                          f" --remap-path-prefix={Path.home()}=/cargo_home",
         })
-        base = [tc["exe"], "build", "--release", "--manifest-path", str(stage / "Cargo.toml")]
+        base = [tc["exe"], "build", "--release", "--locked", "--manifest-path", str(stage / "Cargo.toml")]
         res = run_bounded_process([*base, "--offline"], cwd=stage, env=env, timeout_s=timeout, label="cargo build")
         if res.returncode != 0:
             res = run_bounded_process(base, cwd=stage, env=env, timeout_s=timeout, label="cargo build")
@@ -410,7 +415,11 @@ def compile_rust_bundle(files: dict[str, bytes], *, timeout_s: float | None = No
         # copy so a later build cannot replace the binary a parity run is using
         run_dir = Path(tempfile.mkdtemp(prefix="rust_sim_", dir=str(root)))
         out = run_dir / "biofax_sim_standalone"
-        shutil.copy2(exe, out)
+        try:
+            shutil.copy2(exe, out)
+        except BaseException:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise
     return out, time.monotonic() - t0, str(tc["toolchain"])
 
 
@@ -420,14 +429,18 @@ def compile_cpp20_bundle(files: dict[str, bytes], *, timeout_s: float | None = N
         raise FileNotFoundError(tc["detail"])
     root = cache_root()
     stage = Path(tempfile.mkdtemp(prefix="cpp_sim_", dir=str(root)))
-    _write_tree(stage, {k: v for k, v in files.items() if k in ("simulator.cpp", "model_data.hpp")})
-    exe = stage / "biofax_sim_standalone"
-    t0 = time.monotonic()
-    argv = [tc["exe"], *CPP20_FLAGS, f"-ffile-prefix-map={stage}=.", "simulator.cpp", "-o", str(exe)]
-    res = run_bounded_process(argv, cwd=stage, env=_rust_toolchain_env(), timeout_s=timeout_s or build_timeout(CPP_TIMEOUT_S), label="c++ build")
-    if res.returncode != 0:
-        raise RuntimeError("C++20 build failed: " + _tail(res.stderr, 2500))
-    return exe, time.monotonic() - t0, str(tc["toolchain"])
+    try:  # a failed / timed-out / interrupted build must never leak its staging directory
+        _write_tree(stage, {k: v for k, v in files.items() if k in ("simulator.cpp", "model_data.hpp")})
+        exe = stage / "biofax_sim_standalone"
+        t0 = time.monotonic()
+        argv = [tc["exe"], *CPP20_FLAGS, f"-ffile-prefix-map={stage}=.", "simulator.cpp", "-o", str(exe)]
+        res = run_bounded_process(argv, cwd=stage, env=_rust_toolchain_env(), timeout_s=timeout_s or build_timeout(CPP_TIMEOUT_S), label="c++ build")
+        if res.returncode != 0:
+            raise RuntimeError("C++20 build failed: " + _tail(res.stderr, 2500))
+        return exe, time.monotonic() - t0, str(tc["toolchain"])
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
 
 
 def _python_argv(files: dict[str, bytes]) -> tuple[list[str], Path]:
@@ -438,19 +451,23 @@ def _python_argv(files: dict[str, bytes]) -> tuple[list[str], Path]:
 
 def build_target(
     target: str, spec: dict[str, Any], requests: list[dict[str, Any]], expected: dict[str, Any], *, dest_zip: Path | None = None,
-    progress: ProgressFn = _noop, forbidden_paths: list[str] | None = None, timeout_s: float | None = None,
+    progress: ProgressFn = _noop, forbidden_paths: list[str] | None = None, timeout_s: float | None = None, force_rebuild: bool = False,
 ) -> BuildOutcome:
     """emit -> (compile) -> 32-point parity gate -> clean zip -> leak scan -> seal. Fail-closed on unsupported archetypes."""
     if target not in TARGETS:
         raise ValueError(f"unknown target '{target}'")
     check_archetype_support(spec.get("archetypes", []), target, len(spec["rxn_ids"]))
     t_all = time.monotonic()
-    progress("emit", 0.05, f"emitting deterministic {target} sources")
-    files = emit_bundle(target, spec, requests, expected)
-    digest = bundle_content_digest(files)
-    out = BuildOutcome(target_lang=target, status="FAILED", content_digest=digest)
+    out = BuildOutcome(target_lang=target, status="FAILED", content_digest="")
     tmp_dirs: list[Path] = []
     try:
+        progress("emit", 0.05, f"emitting deterministic {target} sources")
+        try:
+            files = emit_bundle(target, spec, requests, expected)
+        except (OSError, ValueError, KeyError) as exc:  # e.g. runtime sources missing from an install: a typed FAILED outcome, never a raw 500
+            out.status, out.detail = "FAILED", f"emit failed ({type(exc).__name__}): {exc}"
+            return out
+        out.content_digest = bundle_content_digest(files)
         if target == "python":
             argv, d = _python_argv(files)
             tmp_dirs.append(d)
@@ -462,7 +479,10 @@ def build_target(
                 out.status, out.detail = "UNSUPPORTED_TOOLCHAIN", str(tc["detail"])
                 return out
             progress("compile", 0.2, f"compiling {target} standalone simulator")
-            exe, secs, toolchain = (compile_rust_bundle if target == "rust" else compile_cpp20_bundle)(files, timeout_s=timeout_s)
+            if target == "rust":
+                exe, secs, toolchain = compile_rust_bundle(files, timeout_s=timeout_s, force_rebuild=force_rebuild)
+            else:
+                exe, secs, toolchain = compile_cpp20_bundle(files, timeout_s=timeout_s)
             tmp_dirs.append(exe.parent)
             out.timings["compile_s"] = secs
             out.toolchain = toolchain
@@ -509,12 +529,29 @@ def _dir_bytes(p: Path) -> int:
     return total
 
 
+_OWN_ARTIFACT_GLOBS = (
+    "release/biofax_sim_standalone", "release/deps/biofax_sim_standalone*", "release/deps/libbiofax_sim_runtime*",
+    "release/.fingerprint/biofax_sim_standalone-*", "release/.fingerprint/biofax_sim_runtime-*", "release/incremental",
+)
+
+
+def _prune_own_artifacts(standalone: Path, removed: list[str], root: Path) -> None:
+    """Drop only the bundle's own compiled crates (standalone bin + runtime rlib + fingerprints); `release/deps/<third-party>` stays."""
+    for pat in _OWN_ARTIFACT_GLOBS:
+        for p in standalone.glob(pat):
+            try:
+                shutil.rmtree(p) if p.is_dir() else p.unlink()
+                removed.append(f"<target>/{p.relative_to(standalone).as_posix()}")
+            except OSError:
+                continue
+
+
 def gc_build_cache(max_cache_mb: float = 512.0, *, now: float | None = None) -> dict[str, Any]:
     """Prune stale simulator build stages/caches under the same flock the builders use, so an active build is never corrupted.
 
     Only ever touches `cache_root()` children and `<cargo target>/biofax_sim_standalone`; the shared `biofax_sim_cli` binary, project
     workspaces and their sealed `sim_archive/*.zip` files are never removed. Order: stale temp dirs -> superseded runtime stages ->
-    crate stage -> incremental/debug artifacts -> the whole standalone target dir (a cold rebuild, last resort).
+    crate stage -> the bundle's own compiled crates (third-party deps stay warm) -> the whole standalone target dir (cold rebuild, last resort).
     """
     root = cache_root()
     target = shared_cargo_target_dir()
@@ -543,10 +580,9 @@ def gc_build_cache(max_cache_mb: float = 512.0, *, now: float | None = None) -> 
         if size_mb() > max_cache_mb:
             rm(root / "crate_stage")
         if size_mb() > max_cache_mb:
-            for sub in ("incremental", "debug"):
-                rm(standalone / sub)
+            _prune_own_artifacts(standalone, removed, root)  # cheap to rebuild; keeps the expensive third-party deps warm
         if size_mb() > max_cache_mb:
-            rm(standalone)
+            rm(standalone)  # last resort: the next Rust compile is cold
         if size_mb() > max_cache_mb:
             rm(root / "runtime_stage")
     after = size_mb()

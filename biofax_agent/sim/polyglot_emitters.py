@@ -18,7 +18,7 @@ from biofax_agent.sim import parity_compare, sim_core
 from biofax_agent.sim.archive_runtime import model_spec_bytes
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
-REPO_ROOT = Path(__file__).resolve().parents[2]
+RUNTIME_CRATE = Path(__file__).resolve().parent / "rust_runtime"  # packaged with the wheel (setuptools package-data), also a cargo workspace member
 CPP20_MAX_REACTIONS = 128
 TARGETS = ("python", "rust", "cpp20")
 
@@ -146,7 +146,12 @@ Scope: a probe or sweep is evidence about the LP model sealed in this archive, n
 
 _RUN = {
     "python": "```\npython3 -E -s -B simulator.py < request.json     # needs numpy and scipy\n```",
-    "rust": "```\ncargo build --release        # vendored biofax_sim_runtime, no network needed if the cargo cache is warm\n./target/release/biofax_sim_standalone < request.json\n```",
+    "rust": (
+        "```\ncargo build --release --locked        # pinned by the bundled runtime-only Cargo.lock\n./target/release/biofax_sim_standalone < request.json\n```\n\n"
+        "**Network:** the `biofax_sim_runtime` crate is vendored (`vendor/`), but its ~40 third-party dependencies (clarabel, serde_json, ...) are "
+        "fetched from **crates.io** on the first build; a warm `~/.cargo` registry cache is enough for `--offline`. For an air-gapped machine run "
+        "`cargo vendor` once on a connected one and point `.cargo/config.toml` at it. No path outside this directory is read."
+    ),
     "cpp20": "```\ng++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off simulator.cpp -o biofax_sim_standalone\n./biofax_sim_standalone < request.json\n```",
 }
 _TITLE = {"python": "Python", "rust": "Rust", "cpp20": "C++20"}
@@ -187,20 +192,47 @@ def emit_python_bundle(spec: dict[str, Any], requests: list[dict[str, Any]], exp
 
 
 # -------------------------------------------------------------------------------------------------- rust
-_RUNTIME_SRC = ("lib.rs", "batch.rs", "conic_clarabel.rs", "exact_farkas.rs", "fixed_point_krawczyk.rs", "lp_highs.rs", "nsga2_pareto.rs", "ode_mprk_ros2.rs")
+_emitter_version_memo: list[str] = []
+
+
+def emitter_version() -> str:
+    """Digest of every file that shapes an emitted bundle (shared numerics, comparison gate, emitter, templates, Rust runtime sources).
+    Part of the compile cache key: any emitter / runtime change invalidates previously built targets."""
+    if _emitter_version_memo:
+        return _emitter_version_memo[0]
+    h = blake3.blake3()
+    paths = [Path(sim_core.__file__), Path(parity_compare.__file__), Path(__file__), *sorted(TEMPLATES.glob("*"))]
+    try:
+        root = runtime_crate_dir()
+        paths += [root / "Cargo.toml", *sorted((root / "src").glob("*.rs"))]
+    except FileNotFoundError:
+        pass
+    for p in paths:
+        h.update(p.name.encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
+    _emitter_version_memo.append(h.hexdigest()[:32])
+    return _emitter_version_memo[0]
+
+
+def runtime_crate_dir() -> Path:
+    """The `biofax_sim_runtime` crate shipped inside the installed package (no dependence on a repo checkout)."""
+    if not (RUNTIME_CRATE / "Cargo.toml").is_file():
+        raise FileNotFoundError("biofax_sim_runtime sources are missing from the installed biofax_agent package (cannot vendor the Rust runtime)")
+    return RUNTIME_CRATE
+
+
+def runtime_source_names() -> list[str]:
+    """Library sources of the runtime crate: every top-level `src/*.rs` (the `bin/` helper CLI is not part of a bundle)."""
+    return sorted(p.name for p in (runtime_crate_dir() / "src").glob("*.rs"))
 
 
 def vendored_runtime_files() -> dict[str, bytes]:
-    """The `biofax_sim_runtime` library sources (no binaries) keyed by their path inside a bundle."""
-    root = REPO_ROOT / "crates" / "biofax_sim_runtime"
-    if not (root / "Cargo.toml").is_file():
-        raise FileNotFoundError("biofax_sim_runtime sources are not available next to the installed package (cannot vendor the Rust runtime)")
+    """The `biofax_sim_runtime` library sources (no binaries) keyed by their path inside a bundle, plus the pruned runtime-only
+    `Cargo.lock` (`templates/standalone_rust.Cargo.lock`: no monorepo / `biofax_hypo_native` entries) so `cargo build --locked` works."""
+    root = runtime_crate_dir()
     out = {"vendor/biofax_sim_runtime/Cargo.toml": (root / "Cargo.toml").read_bytes()}
-    for name in _RUNTIME_SRC:
+    for name in runtime_source_names():
         out[f"vendor/biofax_sim_runtime/src/{name}"] = (root / "src" / name).read_bytes()
-    lock = REPO_ROOT / "Cargo.lock"
-    if lock.is_file():
-        out["Cargo.lock"] = lock.read_bytes()
+    out["Cargo.lock"] = (TEMPLATES / "standalone_rust.Cargo.lock").read_bytes()
     return out
 
 

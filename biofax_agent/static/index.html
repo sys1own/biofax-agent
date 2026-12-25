@@ -245,6 +245,10 @@
               <button type="button" class="sim-mode-btn" data-sim-mode="traj" id="sim-traj-btn">Trajectory</button>
               <button type="button" class="sim-mode-btn" data-sim-mode="export">Export &amp; Build</button>
             </nav>
+            <div id="sim-scope-banner" class="scope-banner" role="note" hidden>
+              <span id="sim-scope-pill" class="guardrail-pill mono">SCOPE</span>
+              <div id="sim-scope-text" class="scope-text"></div>
+            </div>
             <div id="sim-guardrail" class="guardrail" role="alert" hidden>
               <div class="guardrail-head">
                 <span class="guardrail-pill mono">OUT_OF_CERTIFIED_DOMAIN</span>
@@ -378,15 +382,15 @@
             </button>
             <button id="export-sim-py-btn" type="button" class="export-card">
               <strong>Standalone Sim (Python)</strong>
-              <span>Deterministic offline oracle</span>
+              <span>Sealed, parity-checked zip</span>
             </button>
             <button id="export-sim-rs-btn" type="button" class="export-card">
               <strong>Standalone Sim (Rust)</strong>
-              <span>Compiled &amp; parity-gated zip (Workbench)</span>
+              <span>Sealed zip once compiled (Workbench)</span>
             </button>
             <button id="export-sim-cpp-btn" type="button" class="export-card">
               <strong>Standalone Sim (C++20)</strong>
-              <span>Compiled &amp; parity-gated zip (Workbench)</span>
+              <span>Sealed zip once compiled (Workbench)</span>
             </button>
           </div>
           <pre id="audit-output" class="slash-output mono"></pre>

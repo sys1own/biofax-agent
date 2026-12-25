@@ -105,6 +105,8 @@ class Model:
             "functions": self.functions(),
             "domain_box": self.domain_box(),
             "ecm_enabled": bool(self.ecm) and "CONVEX_ECM_ALLOCATION" in self.archetypes,
+            "growth_model": "gam_atp_proxy" if self.gam > 0 else "none",
+            "mu_min_binding": self.gam > 0,
         }
 
     def domain_box(self) -> dict[str, Any]:

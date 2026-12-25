@@ -1,6 +1,6 @@
 """Subprocess bridge to the compiled Rust deterministic runtime (`biofax_sim_cli`).
 
-The Rust crate (`crates/biofax_sim_runtime`) is a pure `rlib` with no Python extension module, so the
+The Rust crate (`biofax_agent/sim/rust_runtime`) is a pure `rlib` with no Python extension module, so the
 control plane drives it through a JSON-in / JSON-out CLI. This module never falls back silently: when
 the binary is absent or misbehaves it raises `NativeRuntimeUnavailable` with an actionable message.
 """

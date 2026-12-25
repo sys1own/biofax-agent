@@ -317,21 +317,52 @@ def spec(workspace: Path) -> None:
 
 @main.command("export-sim")
 @click.option("--workspace", type=click.Path(path_type=Path), required=True)
-def export_sim(workspace: Path) -> None:
-    """Write the SBML L3 model and standalone Python simulator for the workspace's certified model."""
+@click.option("--lang", "lang", type=click.Choice(["python", "rust", "cpp20"]), default="python", show_default=True)
+@click.option("--packs", type=click.Path(path_type=Path), default=None)
+@click.option("--out-dir", type=click.Path(path_type=Path), default=None, help="Where to write the files (default: <workspace>/model).")
+@click.option("--timeout", "timeout_s", type=float, default=None, help="Wall-clock budget for a rust / cpp20 build (seconds).")
+def export_sim(workspace: Path, lang: str, packs: Path | None, out_dir: Path | None, timeout_s: float | None) -> None:
+    """Write the SBML L3 model and the sealed, parity-checked standalone simulator zip for the workspace's certified model.
+
+    Same artifact as `biofax sim-archive compile` and the Web UI download (python | rust | cpp20); the audit gate applies first.
+    """
     from biofax_agent.schemas.bioir import BioIR
+    from biofax_agent.schemas.errors import (
+        ArchiveAdmissionError,
+        ExportLeakDetectedError,
+        SimArchetypeUnsupportedError,
+        SimBuildTimeoutError,
+    )
     from biofax_agent.service.audit import BIOIR_FILE
+    from biofax_agent.service.sim_archive_service import (
+        compile_polyglot_target,
+        seal_tier1_archive,
+        verify_sim_archive_manifest,
+    )
     from biofax_agent.sim.exporters.sbml_l3 import export_sbml_l3
-    from biofax_agent.sim.exporters.standalone import export_standalone_python
 
     bp = workspace / BIOIR_FILE
     if not bp.exists():
         click.echo("No certified model in this workspace; run the pipeline to CERTIFIED_FEASIBLE first.", err=True)
         sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    packs_dir = LiveConfig.resolve_packs_dir(packs)
+    dest = out_dir or (workspace / "model")
+    try:
+        if not (workspace / "sim_archive" / "SIM_ARCHIVE_MANIFEST.json").is_file():
+            seal_tier1_archive(workspace, workspace.name, packs_dir)
+        st = compile_polyglot_target(workspace, workspace.name, packs_dir, lang, timeout_s=timeout_s)
+        if st.status != "READY":
+            click.echo(f"{st.status}: {st.detail}", err=True)
+            sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+        manifest, _ = verify_sim_archive_manifest(workspace, packs_dir)
+    except (ArchiveAdmissionError, SimArchetypeUnsupportedError, SimBuildTimeoutError, ExportLeakDetectedError) as exc:
+        _sim_exit(exc)
     bioir = BioIR.model_validate(json.loads(bp.read_text(encoding="utf-8")))
-    export_sbml_l3(bioir, workspace / "model" / "pathway.sbml.xml")
-    export_standalone_python(bioir, workspace / "model" / "simulator.py")
-    click.echo(f"Wrote {workspace / 'model' / 'pathway.sbml.xml'} and {workspace / 'model' / 'simulator.py'}")
+    dest.mkdir(parents=True, exist_ok=True)
+    export_sbml_l3(bioir, dest / "pathway.sbml.xml")
+    zip_name = manifest.targets[lang].zip_name or f"sim_{lang}.zip"
+    (dest / zip_name).write_bytes((workspace / "sim_archive" / zip_name).read_bytes())
+    click.echo(f"Wrote {dest / 'pathway.sbml.xml'} and {dest / zip_name} (sealed, parity-checked {lang} simulator)")
 
 
 @main.command()
@@ -480,7 +511,8 @@ def sim_archive_run(workspace: Path, function: str, args_json: str, packs: Path 
 @click.option("--packs", type=click.Path(path_type=Path), default=None)
 @click.option("--cargo-target-dir", type=click.Path(path_type=Path), default=None)
 @click.option("--timeout", "timeout_s", type=float, default=None, help="Wall-clock budget in seconds (process group is SIGKILLed on expiry).")
-def sim_archive_compile(workspace: Path, lang: str, packs: Path | None, cargo_target_dir: Path | None, timeout_s: float | None) -> None:
+@click.option("--force-rebuild", is_flag=True, default=False, help="Rebuild even when a READY target with the same model/toolchain/emitter key exists.")
+def sim_archive_compile(workspace: Path, lang: str, packs: Path | None, cargo_target_dir: Path | None, timeout_s: float | None, force_rebuild: bool) -> None:
     """Tier-2: emit + compile + 32-point parity-check one standalone target and seal sim_archive/sim_<target>.zip."""
     from biofax_agent.schemas.errors import (
         ArchiveAdmissionError,
@@ -499,7 +531,7 @@ def sim_archive_compile(workspace: Path, lang: str, packs: Path | None, cargo_ta
     try:
         if not (workspace / "sim_archive" / "SIM_ARCHIVE_MANIFEST.json").is_file():
             seal_tier1_archive(workspace, workspace.name, packs_dir)
-        st = compile_polyglot_target(workspace, workspace.name, packs_dir, lang, timeout_s=timeout_s)
+        st = compile_polyglot_target(workspace, workspace.name, packs_dir, lang, timeout_s=timeout_s, force_rebuild=force_rebuild)
     except (ArchiveAdmissionError, SimArchetypeUnsupportedError, SimBuildTimeoutError, ExportLeakDetectedError) as exc:
         _sim_exit(exc)
     p = st.parity

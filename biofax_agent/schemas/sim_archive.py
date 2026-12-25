@@ -29,6 +29,8 @@ JobStatus = Literal[
     "QUEUED", "COMPILING", "PARITY_CHECKING", "READY", "FAILED", "TIMEOUT", "UNSUPPORTED_TOOLCHAIN", "INTERRUPTED"
 ]
 DomainStatus = Literal["IN_CERTIFIED_DOMAIN", "OUT_OF_CERTIFIED_DOMAIN"]
+# How `mu_min` is modelled: a growth-associated ATP demand (GAM) proxy on the chassis pack, or not at all (pathway-only chassis).
+GrowthModel = Literal["gam_atp_proxy", "none"]
 
 SIM_FUNCTIONS: tuple[str, ...] = (
     "probe", "sweep_1d", "sweep_2d", "sensitivity", "bound_scan", "trajectory", "pareto_query",
@@ -56,6 +58,8 @@ class CertifiedDomainBox(BaseModel):
     feedstock: str
     product: str
     init_lock_seal: str
+    growth_model: GrowthModel = "gam_atp_proxy"
+    mu_min_binding: bool = True  # False when the chassis pack has no growth-associated ATP demand: mu_min is informational only
     note: str = (
         "0 <= glucose_uptake <= INIT_LOCK.uptake_max, mu_min >= INIT_LOCK.mu_min, and no reaction bound widened beyond "
         "the sealed model's own bounds."
@@ -119,18 +123,21 @@ class SimTargetBuildState(BaseModel):
     toolchain: str | None = None
     parity: SimParityReceipt | None = None
     updated_at: float = 0.0
+    cache_key: str | None = None  # model_spec_seal | toolchain version | emitter version: a READY target with the same key is a cache hit
 
 
 class SimArchiveManifest(BaseModel):
     """SIM_ARCHIVE_MANIFEST.json: binds the archive to the sealed BioIR / INIT_LOCK / dossier / data packs."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     schema_version: Literal["biofax.sim_archive.v1"] = SIM_ARCHIVE_SCHEMA
     project_id: str
     run_id: str
     verdict: str
     certification_scope: str = ""
+    scope_qualifier: str = ""  # human-readable, chassis-specific qualification of certification_scope (never "host-GEM certified" by default)
+    growth_model: GrowthModel = "gam_atp_proxy"
     chassis_profile: str
     bioir_seal: str
     system_ir_seal: str | None = None

@@ -23,9 +23,9 @@ def build():
         if cargo is None:
             sys.exit("SKIP: cargo not found (needed to build the rust simulator)")
         tdir = os.path.join(HERE, "target")  # explicit, so a user-level CARGO_TARGET_DIR cannot redirect the binary
-        res = _run([cargo, "build", "--release", "--offline", "--target-dir", tdir], timeout=TIMEOUT_S)
+        res = _run([cargo, "build", "--release", "--locked", "--offline", "--target-dir", tdir], timeout=TIMEOUT_S)
         if res.returncode != 0:
-            res = _run([cargo, "build", "--release", "--target-dir", tdir], timeout=TIMEOUT_S)
+            res = _run([cargo, "build", "--release", "--locked", "--target-dir", tdir], timeout=TIMEOUT_S)  # needs crates.io unless the cargo cache is warm
         if res.returncode != 0:
             sys.exit("BUILD FAILED (cargo, exit %d):\n%s" % (res.returncode, res.stderr.decode("utf-8", "replace")))
         return [os.path.join(HERE, "target", "release", "biofax_sim_standalone")]

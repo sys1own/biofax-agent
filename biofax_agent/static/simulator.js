@@ -116,6 +116,7 @@ const SimWB = (() => {
     const nat = info.native_runtime || {};
     $("sim-native-chip").textContent = nat.available ? `cross-check: ${nat.version}` : "cross-check: native runtime unavailable";
     resetInputs();
+    renderScopeBanner(info);
     populateOverrides(info.reactions || []);
     const tb = $("sim-traj-btn");
     const trajOn = fnEnabled("trajectory");
@@ -134,6 +135,18 @@ const SimWB = (() => {
     }
     renderTargets();
     return info;
+  }
+
+  // SIM-09 / SIM-11: say what the sealed answer does NOT cover (no growth model, LP-only evaluation of MILP / chemistry archetypes)
+  function renderScopeBanner(info) {
+    const notes = [];
+    if (info && info.scope_caveat) notes.push(["LP-ONLY", info.scope_caveat]);
+    if (info && info.growth_note) notes.push(["NO GROWTH MODEL", info.growth_note]);
+    const box = $("sim-scope-banner");
+    box.hidden = notes.length === 0;
+    $("sim-scope-pill").textContent = notes.map((n) => n[0]).join(" \u00B7 ");
+    $("sim-scope-text").innerHTML = notes.map((n) => `<p>${esc(n[1])}</p>`).join("");
+    if (info && info.scope_qualifier) box.title = info.scope_qualifier;
   }
 
   function resetInputs() {
@@ -642,7 +655,7 @@ const SimWB = (() => {
     const detail = t && t.detail && st !== "READY" ? `<span class="tgt-detail">${esc(t.detail)}</span>` : "";
     const prog = st === "COMPILING" ? `<span class="mono tgt-line" id="tgt-progress-${lang}">${t.stage ? esc(t.stage) : "compiling"}${t.pct != null ? ` \u00B7 ${Math.round(t.pct * 100)}%` : ""}</span>` : "";
     const canCompile = !["UNSUPPORTED_ARCHETYPE", "UNSUPPORTED_TOOLCHAIN", "COMPILING"].includes(st);
-    const compileLabel = st === "READY" ? "Recompile" : "Compile";
+    const compileLabel = st === "READY" ? "Rebuild" : "Compile";
     const canDownload = st === "READY" || lang === "python";
     return `<div class="target-card ${statusClass(st)}" data-lang="${lang}">
       <div class="tgt-head"><strong>${esc(label)}</strong><span class="status-pill mono ${statusClass(st)}">${esc(st)}</span></div>
@@ -723,10 +736,18 @@ const SimWB = (() => {
     };
   }
 
-  async function compile(lang) {
+  async function compile(lang, force = false) {
     if (!sim.projectId) return { ok: false, message: "No active project" };
     try {
-      const res = await api(`/api/v1/projects/${sim.projectId}/simulator/compile`, { method: "POST", body: JSON.stringify({ target: lang }) });
+      const body = { target: lang };
+      if (force) body.force_rebuild = true;
+      const res = await api(`/api/v1/projects/${sim.projectId}/simulator/compile`, { method: "POST", body: JSON.stringify(body) });
+      if (res.cache_hit) {
+        // same sealed model + toolchain + emitter version: the parity-checked zip is already built (use Rebuild to force)
+        logSim("proof", `${lang}: READY (cache hit) \u00B7 sealed zip unchanged; use Rebuild to force a fresh build`);
+        await refreshTargets();
+        return { ok: true, message: `${lang} already built (cache hit)` };
+      }
       logSim("active", `${lang}: compile queued (${res.job_id})`);
       if (sim.info && sim.info.targets && sim.info.targets[lang]) sim.info.targets[lang].status = "COMPILING";
       renderTargets();
@@ -841,7 +862,7 @@ const SimWB = (() => {
     $("sim-targets").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-act]");
       if (!btn || btn.disabled) return;
-      if (btn.dataset.act === "compile") compile(btn.dataset.lang);
+      if (btn.dataset.act === "compile") compile(btn.dataset.lang, btn.textContent.trim() === "Rebuild");
       else download(btn.dataset.lang);
     });
   }

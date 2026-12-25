@@ -72,7 +72,6 @@ dependencies = [
 name = "biofax_sim_runtime"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "clarabel",
  "highs",
  "num-rational",

@@ -1018,7 +1018,8 @@ static J info(const Model& m) {
     J o = J::object();
     o.set("schema", "biofax.sim_archive.v1").set("model_seal", m.seal).set("chassis_profile", m.chassis).set("init_lock_seal", m.init_lock_seal)
      .set("n_reactions", m.n()).set("n_species", m.species.size()).set("feedstock", m.feedstock).set("product", m.product).set("archetypes", arch)
-     .set("functions", fns).set("domain_box", box).set("ecm_enabled", false).set("target", "cpp20");
+     .set("functions", fns).set("domain_box", box).set("ecm_enabled", false).set("target", "cpp20")
+     .set("growth_model", m.gam > 0.0 ? "gam_atp_proxy" : "none").set("mu_min_binding", m.gam > 0.0);
     return o;
 }
 

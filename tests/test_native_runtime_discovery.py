@@ -215,7 +215,7 @@ def test_cli_serve_and_run_accept_cargo_target_dir(clean_env: Path, real_bin: Pa
 
 def test_plain_workspace_cargo_build_includes_the_cli_binary() -> None:
     root = (REPO / "Cargo.toml").read_text()
-    assert "default-members" not in root and "crates/biofax_sim_runtime" in root  # `cargo build` builds every member
-    manifest = (REPO / "crates/biofax_sim_runtime/Cargo.toml").read_text()
+    assert "default-members" not in root and "biofax_agent/sim/rust_runtime" in root  # `cargo build` builds every member
+    manifest = (REPO / "biofax_agent/sim/rust_runtime/Cargo.toml").read_text()
     assert "required-features" not in manifest
-    assert (REPO / "crates/biofax_sim_runtime/src/bin/biofax_sim_cli.rs").exists()
+    assert (REPO / "biofax_agent/sim/rust_runtime/src/bin/biofax_sim_cli.rs").exists()

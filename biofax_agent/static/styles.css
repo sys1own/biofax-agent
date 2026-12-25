@@ -902,3 +902,12 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
 .target-card .btn-row { margin-top: 4px; }
 .target-card button:disabled { opacity: 0.4; cursor: not-allowed; }
 @keyframes sim-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+
+/* SIM-09 / SIM-11: honest scope of the answers (Amber = informational caveat, never the Bio-Teal "certified" colour) */
+.scope-banner {
+  display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; margin: 8px 0; padding: 8px 12px; border-radius: 8px;
+  background: var(--verdict-warn-bg); border: 1px solid var(--verdict-warn-bd);
+}
+.scope-banner[hidden] { display: none; }
+.scope-text { flex: 1 1 320px; font-size: 12px; line-height: 1.5; color: #FDE68A; }
+.scope-text p { margin: 0 0 4px; }

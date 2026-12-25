@@ -406,15 +406,19 @@ def test_probe_exports_and_bundle_use_the_run_certified_model(repair_harness: Ha
     ns = {"s": root.tag.split("}")[0].strip("{")}
     assert len(root.findall(".//s:reaction", ns)) >= 15 and len(root.findall(".//s:species", ns)) >= 10
 
-    sim = h.client.get(f"/api/v1/projects/{pid}/export/sim?lang=python")
-    script = tmp_path / "simulator.py"
-    script.write_bytes(sim.content)
-    out = subprocess.run([sys.executable, "-I", str(script)], capture_output=True, text=True, timeout=120)
+    sim = h.client.get(f"/api/v1/projects/{pid}/export/sim?lang=python")  # SIM-16: the sealed, parity-checked archive zip
+    assert sim.status_code == 200 and sim.headers["content-type"].startswith("application/zip"), sim.text
+    root = tmp_path / "simzip"
+    with zipfile.ZipFile(io.BytesIO(sim.content)) as zf:
+        zf.extractall(root)
+    script = next(root.iterdir()) / "simulator.py"
+    out = subprocess.run([sys.executable, "-I", str(script)], input='{"function": "probe", "args": {}}', capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
-    assert json.loads(out.stdout)["objective"] == pytest.approx(10.0, rel=1e-6)
-    for lang in ("rust", "cpp20"):
+    assert json.loads(out.stdout)["result"]["v_prod_max"] == pytest.approx(10.0, rel=1e-6)
+    for lang in ("rust", "cpp20"):  # never compiled in this test: a typed 409, no stub code is ever shipped
         r = h.client.get(f"/api/v1/projects/{pid}/export/sim?lang={lang}")
-        assert r.status_code == 501 and r.json()["error"] == "EXPORT_UNSUPPORTED"  # no stub code is ever shipped
+        assert r.status_code == 409 and r.json()["error"] == "SIM_TARGET_NOT_BUILT"
+    assert h.client.get(f"/api/v1/projects/{pid}/export/sim?lang=go").status_code == 400
 
     z = zipfile.ZipFile(io.BytesIO(h.client.get(f"/api/v1/projects/{pid}/export/bundle").content))
     names = set(z.namelist())

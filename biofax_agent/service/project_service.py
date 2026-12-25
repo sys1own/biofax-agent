@@ -32,6 +32,7 @@ from biofax_agent.schemas.errors import (
     PreflightRefusalError,
     RunConflictError,
 )
+from biofax_agent.schemas.sim_archive import TARGET_LANGS
 from biofax_agent.service.archive_integrity import (
     archive_dir,
     archive_has_content,
@@ -170,6 +171,11 @@ class ProjectService:
                 f"Set mu_min to 0 (default for this chassis) or choose ecoli_iML1515.",
             )
 
+    @staticmethod
+    def sim_target_exportable(lang: str) -> bool:
+        """A standalone simulator target can be produced here iff its toolchain exists (python is always available)."""
+        return bool(toolchains().get(lang, {}).get("available"))
+
     def list_capabilities(self) -> dict[str, Any]:
         return {
             "archetypes": [a.value for a in UniversalArchetype],
@@ -178,7 +184,7 @@ class ProjectService:
             "proof_modes": {k.value: list(v) for k, v in CERTIFIED_PROOF_MODES.items()},
             "max_run_usd": self.max_run_usd,
             "live": self.live.readiness(),
-            "exports": {"sbml": True, "bundle": True, "python": True, "rust": False, "cpp20": False},
+            "exports": {"sbml": True, "bundle": True, **{lang: self.sim_target_exportable(lang) for lang in TARGET_LANGS}},
             "simulator_archive": {
                 "schema": "biofax.sim_archive.v1", "auto_compile": self.sim.auto_compile,
                 "targets": {k: bool(v.get("available")) for k, v in toolchains().items()},
@@ -615,7 +621,8 @@ class ProjectService:
         lang = str(payload.get("target", payload.get("target_lang", payload.get("lang", "python"))))
         t = payload.get("timeout_s")
         timeout_s = float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 else None
-        return self.sim.compile(project_id, lang, wait=bool(payload.get("wait", False)), timeout_s=timeout_s)
+        return self.sim.compile(project_id, lang, wait=bool(payload.get("wait", False)), timeout_s=timeout_s,
+                                force_rebuild=payload.get("force_rebuild") is True)
 
     def _sim_job_key(self, job_id: str) -> tuple[str, str]:
         head, lang, _ts = job_id.rsplit("_", 2)
@@ -666,11 +673,14 @@ class ProjectService:
         return "simulator.py", out.read_bytes()
 
     def export_sim_bytes(self, project_id: str, lang: str = "python") -> tuple[str, bytes]:
-        if lang in ("rust", "cpp20") or lang != "python":
-            return self._sim_bytes(project_id, lang)  # unsupported/unknown languages fail before any audit work
+        """Legacy `/export/sim`, now routed through the sealed simulator archive: the parity-checked, BLAKE3-sealed
+        `sim_<lang>.zip` (python | rust | cpp20) instead of an unsealed single-function script. A heavy target that has not been
+        compiled yet is a typed 409 `SIM_TARGET_NOT_BUILT` (compile it via `/simulator/compile`); unsupported archetypes are 422."""
+        if lang not in TARGET_LANGS:
+            raise ValueError(f"Unknown simulator language '{lang}' (python | rust | cpp20)")
         self._bioir(project_id)
         self._require_clean_audit(project_id)
-        return self._sim_bytes(project_id, lang)
+        return self.sim.download(project_id, lang)
 
     def export_bundle_zip_bytes(self, project_id: str) -> bytes:
         """Self-verifying, leak-scanned audit bundle: unzip it and run `biofax audit --project <dir>` offline.

@@ -222,8 +222,11 @@ def create_app(
         return svc.run_simulator(project_id, payload)
 
     @app.post("/api/v1/projects/{project_id}/simulator/compile", status_code=202)
-    def compile_simulator(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return svc.compile_simulator(project_id, payload)
+    def compile_simulator(project_id: str, payload: dict[str, Any], response: Response) -> dict[str, Any]:
+        body = svc.compile_simulator(project_id, payload)
+        if "state" in body:  # finished synchronously (`wait: true`, or a cache hit): 200 with the final state; 202 only for accepted async work
+            response.status_code = 200
+        return body
 
     @app.get("/api/v1/projects/{project_id}/simulator/download/{lang}")
     def download_simulator(project_id: str, lang: str) -> Response:
@@ -255,11 +258,7 @@ def create_app(
     @app.get("/api/v1/projects/{project_id}/export/sim")
     def export_sim(project_id: str, lang: str = "python") -> Response:
         fname, data = svc.export_sim_bytes(project_id, lang=lang)
-        return Response(
-            content=data,
-            media_type="text/plain; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
-        )
+        return Response(content=data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
     if STATIC_DIR.exists():
         app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")

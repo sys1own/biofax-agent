@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    "crates/biofax_sim_runtime",
+    "biofax_agent/sim/rust_runtime",
     "biofax_agent/hypo_verify/_native",
 ]
 resolver = "2"

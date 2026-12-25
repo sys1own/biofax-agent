@@ -896,7 +896,8 @@ fn info(m: &Model) -> Value {
     json!({"schema": "biofax.sim_archive.v1", "model_seal": m.seal, "chassis_profile": m.chassis, "init_lock_seal": m.init_lock_seal,
         "n_reactions": m.n(), "n_species": m.species.len(), "feedstock": m.feedstock, "product": m.product, "archetypes": m.archetypes,
         "functions": fns, "domain_box": {"glucose_uptake": [0.0, m.uptake_max], "mu_min": [m.mu_floor, null], "reaction_bounds": "no sealed bound may be widened"},
-        "ecm_enabled": m.ecm.is_some() && m.has("CONVEX_ECM_ALLOCATION"), "target": "rust"})
+        "ecm_enabled": m.ecm.is_some() && m.has("CONVEX_ECM_ALLOCATION"), "target": "rust",
+        "growth_model": if m.gam > 0.0 { "gam_atp_proxy" } else { "none" }, "mu_min_binding": m.gam > 0.0})
 }
 
 fn handle(m: &Model, req: &Value) -> Result<Value, SimErr> {

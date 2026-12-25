@@ -40,6 +40,11 @@ def archive_has_content(arch: Path) -> bool:
     return any(not p.name.startswith(".") for p in arch.iterdir())
 
 
+def canonical_manifest_bytes(m: SimArchiveManifest) -> bytes:
+    """The one on-disk form of SIM_ARCHIVE_MANIFEST.json (writer and verifier share it)."""
+    return (json.dumps(m.model_dump(mode="json"), indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
 def verify_archive_dir(pdir: Path, run_manifest: dict[str, Any], bioir: BioIR | None = None) -> tuple[SimArchiveManifest, dict[str, Any]]:
     """Verify manifest seal, binding to the sealed run, model spec seal and every READY target zip seal.
 
@@ -60,6 +65,10 @@ def verify_archive_dir(pdir: Path, run_manifest: dict[str, Any], bioir: BioIR | 
         raise ArchiveAdmissionError("ARCHIVE_TAMPERED", f"{MANIFEST_FILENAME} is unreadable or malformed: {exc}") from exc
     if manifest.compute_seal() != manifest.manifest_seal:
         raise ArchiveAdmissionError("ARCHIVE_TAMPERED", f"{MANIFEST_FILENAME} seal mismatch (BLAKE3 0x30)")
+    # the seal covers the parsed fields only: a flipped key name (ignored / defaulted by the parser) or whitespace must not slip through,
+    # so the file must also be byte-identical to the canonical serialization the sealer wrote
+    if mp.read_bytes() != canonical_manifest_bytes(manifest):
+        raise ArchiveAdmissionError("ARCHIVE_TAMPERED", f"{MANIFEST_FILENAME} is not the canonical sealed serialization (modified bytes)")
     man = run_manifest
     bindings = (
         ("bioir_seal", man.get("bioir_seal")), ("init_lock_seal", man.get("init_lock_seal")), ("dossier_seal", man.get("dossier_seal")),

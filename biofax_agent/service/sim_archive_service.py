@@ -35,6 +35,7 @@ from biofax_agent.service.archive_integrity import (
     MODEL_SPEC_FILE,
     archive_dir,
     archive_has_content,
+    canonical_manifest_bytes,
     ledger_digest,
     read_json,
     verify_archive_dir,
@@ -47,11 +48,15 @@ from biofax_agent.sim.archive_runtime import (
     build_certified_domain_box,
     build_model_spec,
     derive_supported_functions,
+    growth_model_of,
+    growth_note_for,
     model_spec_bytes,
     parity_requests,
+    scope_caveat_for,
+    scope_qualifier_for,
 )
 from biofax_agent.sim.native_runtime import native_status
-from biofax_agent.sim.polyglot_emitters import check_archetype_support, support_matrix_for
+from biofax_agent.sim.polyglot_emitters import check_archetype_support, emitter_version, support_matrix_for
 from biofax_agent.storage.sealing import SealTag, seal_bytes
 from biofax_agent.storage.state_db import StateDB
 
@@ -68,8 +73,19 @@ def _atomic_write(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _manifest_bytes(m: SimArchiveManifest) -> bytes:
-    return (json.dumps(m.model_dump(mode="json"), indent=2, sort_keys=True) + "\n").encode("utf-8")
+_manifest_bytes = canonical_manifest_bytes
+
+
+def _workspace_literals(pdir: Path, packs_dir: Path | None) -> list[str]:
+    """Host-specific literals no emitted bundle may contain: the workspace (resolved and as given), its parent, the packs dir and $HOME."""
+    out: list[str] = []
+    for p in (pdir, pdir.resolve(), pdir.resolve().parent, packs_dir, Path.home()):
+        if p is None:
+            continue
+        t = str(p)
+        if len(t) > 4 and t not in out:
+            out.append(t)
+    return out
 
 
 _read_json = read_json
@@ -140,14 +156,17 @@ def seal_tier1_archive(pdir: Path, project_id: str, packs_dir: Path | None, *, f
         spec = build_model_spec(bioir, results, man["init_lock_seal"])
         spec_bytes = model_spec_bytes(spec)
         archetypes = list(spec["archetypes"])
+        growth = growth_model_of(spec)
+        scope = str(results.get("certification_scope", ""))
         manifest = SimArchiveManifest(
             project_id=project_id, run_id=str(man["run_id"]), verdict=str(man["verdict"]),
-            certification_scope=str(results.get("certification_scope", "")), chassis_profile=str(man["chassis_profile"]),
+            certification_scope=scope, scope_qualifier=scope_qualifier_for(str(man["chassis_profile"]), scope, growth), growth_model=growth,  # type: ignore[arg-type]
+            chassis_profile=str(man["chassis_profile"]),
             bioir_seal=str(man["bioir_seal"]), system_ir_seal=(man.get("receipt_seals") or {}).get("system_ir (0x02)"),
             init_lock_seal=str(man["init_lock_seal"]), dossier_seal=str(man["dossier_seal"]),
             data_packs_lock_seal=str(man["data_packs_lock_seal"]), run_manifest_seal=str(man["manifest_seal"]),
             assumptions_ledger_digest=_ledger_digest(bioir), model_spec_seal=seal_bytes(SealTag.SIM_ARCHIVE_ARTIFACT, spec_bytes),
-            active_archetypes=archetypes, domain_box=build_certified_domain_box(results["lock"], str(man["init_lock_seal"])),
+            active_archetypes=archetypes, domain_box=build_certified_domain_box(results["lock"], str(man["init_lock_seal"]), growth),
             functions=derive_supported_functions(archetypes), artifacts={MODEL_SPEC_FILE: seal_bytes(SealTag.SIM_ARCHIVE_ARTIFACT, spec_bytes)},
             targets=_initial_targets(archetypes, len(spec["rxn_ids"])), created_at=time.time(),
             tier1_seconds=round(time.perf_counter() - t0, 4),
@@ -191,6 +210,15 @@ def _runtime_for(spec_seal: str, spec: dict[str, Any]) -> ArchiveRuntime:
         return rt
 
 
+def scope_fields(manifest: SimArchiveManifest) -> dict[str, Any]:
+    """Honest scope of every simulator answer: how mu_min is modelled and what the LP-only evaluation omits (SIM-09 / SIM-11)."""
+    return {
+        "growth_model": manifest.growth_model, "mu_min_binding": manifest.growth_model != "none",
+        "growth_note": growth_note_for(manifest.growth_model), "scope_caveat": scope_caveat_for(manifest.active_archetypes),
+        "certification_scope": manifest.certification_scope, "scope_qualifier": manifest.scope_qualifier,
+    }
+
+
 def run_archived_simulator(pdir: Path, packs_dir: Path | None, function: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
     manifest, spec = verify_sim_archive_manifest(pdir, packs_dir)
     fn_ok = {f.name: f for f in manifest.functions}
@@ -205,13 +233,20 @@ def run_archived_simulator(pdir: Path, packs_dir: Path | None, function: str, ar
     resp["manifest_seal"] = manifest.manifest_seal
     resp["model_seal"] = manifest.model_spec_seal
     resp["certified_domain"] = manifest.domain_box.model_dump(mode="json")
+    resp.update(scope_fields(manifest))
     return resp
 
 
 # ------------------------------------------------------------------------------------------- compilation
+def compile_cache_key(model_spec_seal: str, lang: str) -> str:
+    """model_spec_seal | toolchain version | emitter version: a READY target carrying the same key needs no rebuild."""
+    tc = toolchains().get(lang) or {}
+    return f"{model_spec_seal}|{tc.get('toolchain') or lang}|{emitter_version()}"
+
+
 def compile_polyglot_target(
     pdir: Path, project_id: str, packs_dir: Path | None, lang: str, *, emit: EmitFn | None = None, job_id: str | None = None,
-    timeout_s: float | None = None,
+    timeout_s: float | None = None, force_rebuild: bool = False,
 ) -> SimTargetBuildState:
     """Tier-2: emit -> compile -> 32-point parity gate -> clean zip -> leak scan -> seal, recorded in the manifest and the job table."""
     if lang not in TARGET_LANGS:
@@ -219,6 +254,9 @@ def compile_polyglot_target(
     say: EmitFn = emit or (lambda _t, _d, _term: None)
     manifest, spec = verify_sim_archive_manifest(pdir, packs_dir)
     check_archetype_support(spec["archetypes"], lang, len(spec["rxn_ids"]))  # SimArchetypeUnsupportedError -> 422
+    cur = manifest.targets.get(lang)
+    if not force_rebuild and cur is not None and cur.status == "READY" and cur.cache_key == compile_cache_key(manifest.model_spec_seal, lang):
+        return cur  # cache hit (same sealed model + toolchain + emitter version); the verified zip is untouched
     job = job_id or f"simjob_{project_id}_{lang}_{int(time.time() * 1000)}"
     reqs, _ = parity_requests(spec)
     expected = ArchiveRuntime(spec).batch(reqs)
@@ -237,7 +275,7 @@ def compile_polyglot_target(
     arch = archive_dir(pdir)
     try:
         out = ab.build_target(lang, spec, reqs, expected, dest_zip=arch / f"sim_{lang}.zip", progress=progress,
-                              forbidden_paths=[str(pdir.resolve()), str(pdir.resolve().parent)], timeout_s=timeout_s)
+                              forbidden_paths=_workspace_literals(pdir, packs_dir), timeout_s=timeout_s, force_rebuild=force_rebuild)
     except SimBuildTimeoutError as exc:
         record("TIMEOUT", error_code=exc.code, detail=exc.detail)
         say("sim_compile_failed", {"job_id": job, "project_id": project_id, "target": lang, "code": exc.code, "message": exc.detail}, True)
@@ -264,7 +302,7 @@ def compile_polyglot_target(
     state = SimTargetBuildState(
         target_lang=lang, status="READY", zip_name=out.zip_name, zip_seal=out.zip_seal, zip_bytes=len(out.zip_bytes or b""),
         content_digest=out.content_digest, build_seconds=round(out.build_seconds, 3), toolchain=out.toolchain, parity=out.parity,
-        updated_at=time.time(),
+        updated_at=time.time(), cache_key=compile_cache_key(manifest.model_spec_seal, lang),
     )
     _write_manifest_update(pdir, lambda m: m.model_copy(update={"targets": {**m.targets, lang: state}}))
     record("READY", zip_seal=out.zip_seal, build_seconds=state.build_seconds)
@@ -403,7 +441,7 @@ class SimArchiveService:
                 targets[lang].update(status="COMPILING", job_id=aj)
         return {
             "ready": True, "state": "SEALED", "project_id": project_id, "schema": manifest.schema_version, "manifest_seal": manifest.manifest_seal,
-            "verdict": manifest.verdict, "certification_scope": manifest.certification_scope, "bioir_seal": manifest.bioir_seal,
+            "verdict": manifest.verdict, **scope_fields(manifest), "bioir_seal": manifest.bioir_seal,
             "init_lock_seal": manifest.init_lock_seal, "model_spec_seal": manifest.model_spec_seal, "run_id": manifest.run_id,
             "active_archetypes": manifest.active_archetypes, "domain_box": manifest.domain_box.model_dump(mode="json"),
             "functions": [f.model_dump(mode="json") for f in manifest.functions], "targets": targets,
@@ -450,12 +488,19 @@ class SimArchiveService:
         return out
 
     # -- compile / download ---------------------------------------------------------------------------
-    def compile(self, project_id: str, lang: str, *, wait: bool = False, timeout_s: float | None = None) -> dict[str, Any]:
+    def compile(self, project_id: str, lang: str, *, wait: bool = False, timeout_s: float | None = None,
+                force_rebuild: bool = False) -> dict[str, Any]:
         if lang not in TARGET_LANGS:
             raise ValueError(f"Unknown simulator language '{lang}'")
         pdir, manifest = self.ensure_archive(project_id)  # admission first: 422 for anything uncertified or tampered
         spec = json.loads((archive_dir(pdir) / MODEL_SPEC_FILE).read_text(encoding="utf-8"))
         check_archetype_support(manifest.active_archetypes, lang, len(spec["rxn_ids"]))
+        st = manifest.targets.get(lang)
+        if (not force_rebuild and st is not None and st.status == "READY" and st.cache_key == compile_cache_key(manifest.model_spec_seal, lang)
+                and not self.queue.is_active((project_id, lang))):
+            # cache hit: same sealed model, toolchain and emitter version -> the sealed, parity-checked zip (already re-verified by
+            # ensure_archive) is returned in milliseconds; `force_rebuild: true` is the explicit way to rebuild anyway
+            return {"job_id": None, "stream_id": None, "status": "READY", "target": lang, "state": st.model_dump(mode="json"), "cache_hit": True}
         job = f"simjob_{project_id}_{lang}_{int(time.time() * 1000)}"
         packs = self._packs_dir()
 
@@ -463,15 +508,19 @@ class SimArchiveService:
             self._publish(data.get("job_id", job), event_type, data, terminal=terminal)
 
         def work() -> SimTargetBuildState:
-            return compile_polyglot_target(pdir, project_id, packs, lang, emit=emit, job_id=job, timeout_s=timeout_s)
+            return compile_polyglot_target(pdir, project_id, packs, lang, emit=emit, job_id=job, timeout_s=timeout_s, force_rebuild=force_rebuild)
 
         job_id, fut, fresh = self.queue.submit((project_id, lang), job, work)
         if not fresh:
+            if wait:  # join the build that is already running (e.g. the post-run auto-compile) instead of returning early
+                state = fut.result()
+                return {"job_id": job_id, "stream_id": job_id, "status": state.status, "target": lang, "state": state.model_dump(mode="json"),
+                        "cache_hit": False, "deduplicated": True}
             return {"job_id": job_id, "stream_id": job_id, "status": "COMPILING", "target": lang, "deduplicated": True}
         self._publish(job_id, "sim_compile_queued", {"job_id": job_id, "project_id": project_id, "target": lang}, terminal=False)
         if wait:
             state = fut.result()  # re-raises SimBuildTimeoutError / ExportLeakDetectedError etc. for typed HTTP mapping
-            return {"job_id": job_id, "stream_id": job_id, "status": state.status, "target": lang, "state": state.model_dump(mode="json")}
+            return {"job_id": job_id, "stream_id": job_id, "status": state.status, "target": lang, "state": state.model_dump(mode="json"), "cache_hit": False}
         return {"job_id": job_id, "stream_id": job_id, "status": "QUEUED", "target": lang}
 
     def download(self, project_id: str, lang: str) -> tuple[str, bytes]:

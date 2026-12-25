@@ -69,7 +69,7 @@ All mechanisms were audited directly against live source code (`biofax-agent@b0b
 
 | Mechanism / Capability | Source Reference (`repo:file:line`) | Disposition | Biofax Target Layer & File | Domain-Isolation Notes |
 |---|---|---|---|---|
-| Existing `biofax_sim_cli` JSON batch bridge & precedence resolver | `biofax:biofax_agent/sim/native_runtime.py:20-139` | **REUSE** | Layer 2 (`sim/native_runtime.py`) | Zero changes to discovery precedence; fix `--version` stdin ordering in `crates/biofax_sim_runtime/src/bin/biofax_sim_cli.rs:8-16`. |
+| Existing `biofax_sim_cli` JSON batch bridge & precedence resolver | `biofax:biofax_agent/sim/native_runtime.py:20-139` | **REUSE** | Layer 2 (`sim/native_runtime.py`) | Zero changes to discovery precedence; fix `--version` stdin ordering in `biofax_agent/sim/rust_runtime/src/bin/biofax_sim_cli.rs:8-16`. |
 | HiGHS LP, exact-Q residual, Farkas ray, MDF solver | `biofax:biofax_agent/sim/network_lp.py:33-358`, `sim/python_oracle.py:14-158` | **REUSE** | Layer 2 (`sim/network_lp.py`, `sim/python_oracle.py`) | Reference oracle for multi-function differential parity. |
 | Offline BLAKE3 workspace audit (`0x01`, `0x07`, `0x10`, `0x16`, `0x24`) | `biofax:biofax_agent/service/audit.py:20-95` | **REUSE** | Layer 5 (`service/audit.py`) | Called unconditionally inside `verify_archive_eligibility()`. |
 | RFC 8785 JCS + 1-byte domain-separated BLAKE3 sealing | `biofax:biofax_agent/storage/sealing.py:12-88` | **REUSE + EXTEND** | Layer 0 (`storage/sealing.py`) | Allocate tags `0x30–0x34`; never reuse `0x18` (`STANDALONE_SIM` in biofax, `SHBT` in artifax). |
@@ -114,7 +114,7 @@ Layer 5 (DAG 6): docs_writer, service, web, cli
 | **Layer 2** | `biofax_agent/sim/archive_runtime.py` | **New** | `schemas.*`, `sim.native_runtime`, `sim.network_lp` | Canonical 7-function simulator executor (`probe`, `sweep_1d`, `sweep_2d`, `sensitivity`, `bound_scan`, `trajectory`, `pareto_query`) + `build_certified_domain_box()` + `check_certified_domain()` + `derive_supported_functions()`. |
 | **Layer 2** | `biofax_agent/sim/polyglot_emitters.py` | **New** | `schemas.*`, `storage.sealing`, `sim.archive_runtime`, `sim.network_lp` | 10-archetype fail-closed matrix (`ARCHETYPE_TARGET_SUPPORT`, `check_archetype_support()`) + deterministic `emit_python_bundle()`, `emit_rust_bundle()`, `emit_cpp20_bundle()` + `model_spec.json` + `verify_parity.py` + `README.md` + `MANIFEST.blake3`. |
 | **Layer 2** | `biofax_agent/sim/archive_builder.py` | **New** | `sandbox.limits`, `schemas.*`, `storage.sealing`, `sim.archive_runtime`, `sim.native_runtime` | `probe_toolchains()`, `run_bounded_process()` (process-group `SIGKILL`), `compile_rust_bundle()` (`flock` + stable `runtime_stage`/`crate_stage` + `--remap-path-prefix`), `compile_cpp20_bundle()`, `run_multi_function_parity_gate()`, `write_clean_zip()` + `scan_archive_for_leaks()`. |
-| **Rust** | `crates/biofax_sim_runtime/src/bin/biofax_sim_cli.rs` | Modified | `biofax_sim_runtime` | Check `--version` before `stdin.read_to_string()` (prevents interactive hang discovered during Phase 2). |
+| **Rust** | `biofax_agent/sim/rust_runtime/src/bin/biofax_sim_cli.rs` | Modified | `biofax_sim_runtime` | Check `--version` before `stdin.read_to_string()` (prevents interactive hang discovered during Phase 2). |
 | **Layer 5** | `biofax_agent/service/sim_archive_service.py` | **New** | `schemas.*`, `storage.*`, `sim.*`, `service.audit`, `service.sse_v2` | Admission gate (`verify_archive_eligibility`), `seal_tier1_archive`, `verify_sim_archive_manifest`, `run_archived_simulator`, `compile_polyglot_target`, `simulator_summary_for_rail`, `BoundedSimCompileQueue`. |
 | **Layer 5** | `biofax_agent/service/run_manager.py` | Modified | existing + `service.sim_archive_service`, `schemas.sim_archive` | Persist `model/system_ir.json`; add `"sim_archive"` to `RUN_ARTIFACTS`; auto-seal Tier-1 archive inside `write_artifacts()` for certified feasible verdicts. |
 | **Layer 5** | `biofax_agent/service/project_service.py` | Modified | existing + `service.sim_archive_service` | Surface `simulator` rail metadata in `_read_meta()`; add `get_simulator()`, `run_simulator()`, `compile_simulator()`, `download_simulator_zip()`. |
@@ -248,7 +248,7 @@ Preserves Biofax-Agent's Obsidian (`#070B12` / `#101829`) + Bio-Teal (`#2DD4BF`)
 | **Disk bloat across 50+ projects** | Single shared `CARGO_TARGET_DIR` (`124.6 MiB` total) + ephemeral `TemporaryDirectory` per build; only compact `.zip` (`6–21 KiB`) retained in `sim_archive/` | 50 Tier-1 projects consume **`1.79 MiB`** total; 50 projects + 5 Rust/C++20 exports consume **`126.5 MiB`** (vs. `6.23 GiB` unshared). | Yes (`bench_archive.py`) |
 | **Host path / env var / symlink leak in `.zip`** | `--remap-path-prefix` / `-ffile-prefix-map` + `write_clean_zip()` fixed-1980 `ZipInfo` + `scan_archive_for_leaks()` across all text & binary members | Blocks symlinks, `/home/`, `/Users/`, `/root/`, drive paths, `file://`, workspace literal, `sk-*`, `DEEPSEEK_API_KEY=`, etc.; unlinks tainted archive and raises `ExportLeakDetectedError` (HTTP `409`). | Yes (`test_sim_archive.py`) |
 | **Mocked or relocated `sys.executable` in worker subprocess** | Discovered empirically via `test_native_runtime_discovery.py` | `_resolve_python_exe()` checks `sys.executable`, then module-import-time `_DEFAULT_PYTHON_EXE`, then `shutil.which("python3")`. | Yes (fixed & verified) |
-| **`biofax_sim_cli --version` interactive hang** | Discovered empirically in `crates/biofax_sim_runtime/src/bin/biofax_sim_cli.rs:8-16` | Check `--version` CLI argument before calling `stdin().read_to_string()`. | Yes (fixed & verified) |
+| **`biofax_sim_cli --version` interactive hang** | Discovered empirically in `biofax_agent/sim/rust_runtime/src/bin/biofax_sim_cli.rs:8-16` | Check `--version` CLI argument before calling `stdin().read_to_string()`. | Yes (fixed & verified) |
 
 ---
 
@@ -272,7 +272,7 @@ All verification commands were executed on `/tmp/biofax_sim_archive_design/biofa
 To land this feature cleanly onto `sys1own/biofax-agent` `main` in a follow-up PR sequence:
 
 ### Milestone 1 — Layer 0 Contracts, BLAKE3 Tags, SQLite Job Table & Rust CLI Fix
-- **Files:** `storage/sealing.py`, `schemas/errors.py`, `schemas/sim_archive.py`, `storage/state_db.py`, `crates/biofax_sim_runtime/src/bin/biofax_sim_cli.rs`.
+- **Files:** `storage/sealing.py`, `schemas/errors.py`, `schemas/sim_archive.py`, `storage/state_db.py`, `biofax_agent/sim/rust_runtime/src/bin/biofax_sim_cli.rs`.
 - **Exit Criteria:** `pytest tests/test_import_dag.py tests/test_frozen_core.py tests/test_domain_isolation.py` green; `cargo test --release` green; `biofax_sim_cli --version` exits in `< 50 ms` without stdin EOF; SQLite WAL job recovery unit tests pass.
 
 ### Milestone 2 — Layer 2 Multi-Function Runtime, Polyglot Emitters & Bounded Build Driver

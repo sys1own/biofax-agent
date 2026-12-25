@@ -52,3 +52,14 @@ def test_rail_renders_a_crimson_tampered_pill_and_never_sim_ready_for_tampered_p
     assert 'pill.textContent = tampered ? "TAMPERED"' in APP
     assert "!tampered && p.simulator && p.simulator.ready === true" in APP  # SIM READY is unreachable for a tampered card
     assert ".verdict-pill.tampered" in CSS and "--verdict-err-bg" in CSS.split(".verdict-pill.tampered")[1][:200]
+
+
+def test_workbench_renders_scope_banners_and_cache_aware_compile() -> None:
+    assert 'id="sim-scope-banner"' in HTML and 'id="sim-scope-text"' in HTML
+    assert "info.scope_caveat" in JS and "info.growth_note" in JS and "renderScopeBanner(info)" in JS
+    assert ".scope-banner" in CSS and "--verdict-warn-bg" in CSS.split(".scope-banner")[1][:200]  # Amber, never the Bio-Teal certified colour
+    assert "res.cache_hit" in JS and "force_rebuild" in JS and '"Rebuild"' in JS
+    # SIM-16: every Audit & Export simulator button downloads the sealed zip
+    for name in ("sim_python.zip", "sim_rust.zip", "sim_cpp20.zip"):
+        assert name in APP
+    assert "SIM_TARGET_NOT_BUILT" in APP

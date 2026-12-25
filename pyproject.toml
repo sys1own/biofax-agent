@@ -33,7 +33,7 @@ where = ["."]
 include = ["biofax_agent*"]
 
 [tool.setuptools.package-data]
-biofax_agent = ["data_packs/**/*", "static/**/*", "sim/templates/*"]
+biofax_agent = ["data_packs/**/*", "static/**/*", "sim/templates/*", "sim/rust_runtime/Cargo.toml", "sim/rust_runtime/src/*.rs", "sim/rust_runtime/src/bin/*.rs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

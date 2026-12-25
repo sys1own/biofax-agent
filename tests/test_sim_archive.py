@@ -338,6 +338,10 @@ def test_rust_target_compile_parity_and_cleanroom(ws: dict[str, Any], tmp_path: 
     res = _cleanroom(data, tmp_path, "rust")
     assert res.returncode == 0 and "PARITY PASS" in res.stdout, res.stdout[-2000:] + res.stderr[-2000:]
     _assert_negative_corpus_passed(res.stdout)
+    top = next((tmp_path / "cleanroom_rust" / "x").iterdir())
+    lock = (top / "Cargo.lock").read_text(encoding="utf-8")  # SIM-05: runtime-only lock, so `cargo build --locked` is hermetic
+    assert "biofax_hypo_native" not in lock and "biofax_sim_runtime" in lock and "--locked" in (top / "verify_parity.py").read_text(encoding="utf-8")
+    assert "crates.io" in (top / "README.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(not HAVE_CXX, reason="no C++ compiler")
@@ -755,4 +759,4 @@ def test_rust_cli_version_flag_does_not_block_on_stdin() -> None:
 def test_compile_accepts_spec_aliases_target_lang_and_timeout(ws: dict[str, Any]) -> None:
     c, pid = ws["client"], ws["ids"]["certified"]
     r = _sim(c, pid, "/compile", method="POST", json={"target_lang": "python", "timeout_s": 60, "wait": True})
-    assert r.status_code == 202 and r.json()["status"] == "READY" and r.json()["target"] == "python"
+    assert r.status_code == 200 and r.json()["status"] == "READY" and r.json()["target"] == "python"

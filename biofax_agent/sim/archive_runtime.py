@@ -97,10 +97,44 @@ def spec_seal(spec: dict[str, Any]) -> str:
     return seal_bytes(SealTag.SIM_ARCHIVE_ARTIFACT, model_spec_bytes(spec))
 
 
-def build_certified_domain_box(lock: dict[str, Any], init_lock_seal: str) -> CertifiedDomainBox:
+def growth_model_of(spec: dict[str, Any]) -> str:
+    """`gam_atp_proxy` when the sealed chassis pack carries a growth-associated ATP demand, else `none` (mu_min cannot bind)."""
+    return "gam_atp_proxy" if float(spec.get("gam") or 0.0) > 0.0 else "none"
+
+
+# Archetypes the LP-only simulator cannot evaluate (standalone targets fail closed for them; the in-app run says so explicitly).
+LP_ONLY_CAVEAT_ARCHETYPES: dict[str, str] = {
+    "MILP_THERMO_LOOPLESS": "loopless / MILP thermodynamic feasibility (integer flux-direction constraints)",
+    "CHEMO_GRAPH_RULE_CHECK": "chemistry graph-rule (SMARTS) checks",
+}
+
+
+def scope_caveat_for(archetypes: list[str] | tuple[str, ...]) -> str | None:
+    omitted = [f"{a} ({LP_ONLY_CAVEAT_ARCHETYPES[a]})" for a in archetypes if a in LP_ONLY_CAVEAT_ARCHETYPES]
+    if not omitted:
+        return None
+    return ("LP-only evaluation: this model also carries " + "; ".join(omitted) + ", which the simulator does NOT evaluate. Results are "
+            "continuous-LP flux / MDF bounds of the sealed network, not MILP or chemistry-rule certificates; standalone targets fail closed.")
+
+
+def growth_note_for(growth_model: str, mu_min: float | None = None) -> str | None:
+    if growth_model != "none":
+        return None
+    return ("This chassis pack carries no growth-associated ATP demand, so `mu_min` is informational: it does not constrain the "
+            "model and sweeps over it are flat. Only the pathway block is certified (host genome-scale presence unchecked).")
+
+
+def scope_qualifier_for(chassis: str, certification_scope: str, growth_model: str) -> str:
+    growth = ("growth coupled through the sealed GAM/NGAM ATP-demand proxy" if growth_model == "gam_atp_proxy"
+              else "no growth model: mu_min is informational (CERTIFIED_PATHWAY_ONLY)")
+    return f"{certification_scope or 'PATHWAY_ONLY_CHASSIS_UNCHECKED'} on {chassis}; {growth}"
+
+
+def build_certified_domain_box(lock: dict[str, Any], init_lock_seal: str, growth_model: str = "gam_atp_proxy") -> CertifiedDomainBox:
     return CertifiedDomainBox(
         uptake_max=float(lock["uptake_max"]), mu_min=float(lock["mu_min"]), feedstock=str(lock["feedstock"]),
-        product=str(lock["product"]), init_lock_seal=init_lock_seal,
+        product=str(lock["product"]), init_lock_seal=init_lock_seal, growth_model=growth_model,  # type: ignore[arg-type]
+        mu_min_binding=growth_model != "none",
     )
 
 
@@ -233,7 +267,7 @@ def parity_requests(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
 
 
 __all__ = [
-    "ArchiveRuntime", "IN_DOMAIN", "OUT_DOMAIN", "SimError", "build_certified_domain_box", "build_model_spec",
+    "ArchiveRuntime", "IN_DOMAIN", "LP_ONLY_CAVEAT_ARCHETYPES", "growth_model_of", "growth_note_for", "scope_caveat_for", "scope_qualifier_for", "OUT_DOMAIN", "SimError", "build_certified_domain_box", "build_model_spec",
     "check_certified_domain", "derive_supported_functions", "model_spec_bytes", "native_cross_check", "parity_requests",
     "spec_seal",
 ]
