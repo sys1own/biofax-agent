@@ -91,6 +91,8 @@
             <span id="telemetry-mode" class="telemetry-pill mono">MODE: EXPLORE</span>
             <span id="telemetry-cycles" class="telemetry-metric mono">Cycle 0</span>
             <span id="telemetry-spend" class="telemetry-metric mono">$0.0000 / $0.75</span>
+            <button id="stop-run-btn" type="button" class="btn-ghost btn-xs" hidden>Stop</button>
+            <button id="resume-run-btn" type="button" class="btn-ghost btn-xs" hidden>Resume</button>
           </div>
         </div>
         <div id="run-error" class="run-error" role="alert" hidden></div>
@@ -152,9 +154,10 @@
           <button id="plan-flash-btn" type="button" class="btn-ghost">Plan with Flash</button>
           <button id="autofill-run-btn" type="button" class="primary">Auto-fill &amp; Run</button>
         </div>
+        <div id="clarification-chips" class="clarification-chips" hidden></div>
         <div id="assumptions-card" class="assumptions-card" hidden>
           <div class="assumptions-head">
-            <h3>Approve Empirical Assumptions Ledger</h3>
+            <h3 id="assumptions-title">Approve Empirical Assumptions Ledger</h3>
             <span class="unsealed-pill">ASSUMPTIONS PENDING</span>
           </div>
           <ul id="assumptions-list"></ul>

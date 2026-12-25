@@ -26,6 +26,8 @@ from biofax_agent.control.deepseek_provider import (
 from biofax_agent.control.live_pipeline import (
     LiveVerificationPipeline,
     PipelineError,
+    RunControl,
+    RunInterrupted,
     RunLock,
     RunOutcome,
 )
@@ -285,6 +287,7 @@ class RunState:
     def __init__(self, run_id: str, project_id: str) -> None:
         self.run_id, self.project_id = run_id, project_id
         self.status = "RUNNING"
+        self.cancel = threading.Event()
         self.done = threading.Event()
         self.result: dict[str, Any] = {}
 
@@ -311,23 +314,39 @@ class RunManager:
     def get(self, run_id: str) -> RunState | None:
         return self._runs.get(run_id)
 
-    def start(self, project_id: str, run_id: str, lock: RunLock) -> RunState:
+    def is_running(self, run_id: str) -> bool:
+        st = self._runs.get(run_id)
+        return st is not None and not st.done.is_set()
+
+    def request_stop(self, run_id: str) -> bool:
+        """Cooperatively stop a live run at its next checkpoint boundary. False if the run is not live."""
+        st = self._runs.get(run_id)
+        if st is None or st.done.is_set():
+            return False
+        st.cancel.set()
+        return True
+
+    def start(
+        self, project_id: str, run_id: str, lock: RunLock, *, resume: bool = False, approved: frozenset[str] = frozenset()
+    ) -> RunState:
         pdir = self._project_dir(project_id)
         with self._lock:
             if project_id in self._active:
                 raise RuntimeError("RUN_IN_PROGRESS")
-            archive_previous_run(pdir)
+            if not resume:
+                archive_previous_run(pdir)
             state = RunState(run_id, project_id)
             self._runs[run_id] = state
             self._active[project_id] = run_id
         self.broker.publish(run_id, "run_started", {"run_id": run_id, "project_id": project_id, "mode": "EXPLORE",
-                                                     "cap_usd": lock.budget_cap_usd, "max_cycles": lock.max_cycles})
+                                                     "cap_usd": lock.budget_cap_usd, "max_cycles": lock.max_cycles,
+                                                     "resumed": resume, "started_at": time.time()})
         self._update_meta(project_id, lambda m: m.update(status="RUNNING", last_run_id=run_id, recent_logs=[], error=None,
-                                                         run_count=lock.attempt))
-        threading.Thread(target=self._execute, args=(state, pdir, lock), name=f"biofax-{run_id}", daemon=True).start()
+                                                         awaiting=None, run_count=lock.attempt))
+        threading.Thread(target=self._execute, args=(state, pdir, lock, resume, approved), name=f"biofax-{run_id}", daemon=True).start()
         return state
 
-    def _execute(self, state: RunState, pdir: Path, lock: RunLock) -> None:
+    def _execute(self, state: RunState, pdir: Path, lock: RunLock, resume: bool = False, approved: frozenset[str] = frozenset()) -> None:
         run_id = state.run_id
         recent: list[dict[str, Any]] = []
 
@@ -340,8 +359,14 @@ class RunManager:
             loader = self.live.loader()
             with StateDB(pdir / "state.db") as db:
                 pipeline = LiveVerificationPipeline(db=db, provider_factory=self.live.make_factory(), loader=loader, emit=emit)
+                inh = pdir / "inherited_knowledge.json"
+                inherited = json.loads(inh.read_text(encoding="utf-8")) if (inh.exists() and not resume) else None
+                control = RunControl(cancel=state.cancel.is_set, resume=resume, approved_digests=approved, inherited=inherited)
                 try:
-                    outcome = pipeline.run(lock)
+                    outcome = pipeline.run(lock, control)
+                except RunInterrupted as ri:
+                    self._interrupted(state, pdir, recent, ri, db.billing_total_usd())
+                    return
                 except (PipelineError, ProviderError, PreflightRefusalError):
                     state.result = {"spent_usd": db.billing_total_usd()}
                     raise
@@ -374,6 +399,29 @@ class RunManager:
         finally:
             self._release(state)
             state.done.set()
+
+    def _interrupted(self, state: RunState, pdir: Path, recent: list[dict[str, Any]], ri: RunInterrupted, spent: float) -> None:
+        """A clean, resumable stop (user stop or assumptions review): checkpoint is already saved; end the stream terminally."""
+        run_id = state.run_id
+        if ri.kind == "awaiting_assumptions":
+            awaiting = {"run_id": run_id, "digest": ri.payload["digest"], "assumptions": ri.payload["assumptions"]}
+            state.status = "AWAITING_ASSUMPTIONS"
+            self._update_meta(state.project_id, lambda m: m.update(
+                status="AWAITING_ASSUMPTIONS", awaiting=awaiting, recent_logs=recent, spent_usd=spent, error=None))
+            self._release(state)
+            self.broker.publish(run_id, "awaiting_assumptions", {**awaiting, "spent_usd": spent, "cycle": ri.payload.get("cycle", 0) + 1}, terminal=True)
+        else:
+            state.status = "RUN_PAUSED"
+            self._update_meta(state.project_id, lambda m: m.update(
+                status="RUN_PAUSED", awaiting=None, recent_logs=recent, spent_usd=spent, error=None))
+            try:
+                append_progress_log(pdir, ri.payload.get("cycle", 0) + 1, f"Run {run_id} stopped by user at a checkpoint (resumable); settled ${spent:.6f}")
+            except OSError:
+                pass
+            self._release(state)
+            self.broker.publish(run_id, "run_paused", {"run_id": run_id, "reason": "stopped", "spent_usd": spent,
+                                                       "cycle": ri.payload.get("cycle", 0) + 1, "resumable": True}, terminal=True)
+        state.result = {"spent_usd": spent, "paused": ri.kind}
 
     def _release(self, state: RunState) -> None:
         """Free the project's run slot *before* the terminal event so a client may start the next run at once."""

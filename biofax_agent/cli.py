@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -46,6 +47,9 @@ def _live_config(provider: str | None, pricing: Path | None, packs: Path | None)
 @click.option("--pricing", type=click.Path(path_type=Path), default=None)
 @click.option("--packs", type=click.Path(path_type=Path), default=None)
 @click.option("--cargo-target-dir", type=click.Path(path_type=Path), default=None, help="Cargo target directory holding {release,debug}/biofax_sim_cli (default: $BIOFAX_CARGO_TARGET_DIR, $CARGO_TARGET_DIR, ./target).")
+@click.option("--accept-inferred-assumptions", is_flag=True, default=False,
+              help="Explicitly approve the LLM-inferred assumptions (e.g. per-reaction dG0') this run introduces. Without it the run pauses "
+                   "at a checkpoint and prints the assumptions digest; continue with `biofax resume --approve-assumptions DIGEST`.")
 def run(
     workspace: Path,
     chassis_profile: str,
@@ -62,13 +66,20 @@ def run(
     pricing: Path | None,
     packs: Path | None,
     cargo_target_dir: Path | None,
+    accept_inferred_assumptions: bool,
 ) -> None:
     """Run the real live CEGIS pipeline (LLM proposals + deterministic verification) in WORKSPACE.
 
     Fails closed (exit 1, nothing written) when the provider key, pricing, packs or native runtime are unavailable.
     Exit code is derived from the verdict (0 certified).
     """
-    from biofax_agent.control.live_pipeline import LiveVerificationPipeline, PipelineError, RunLock
+    from biofax_agent.control.live_pipeline import (
+        LiveVerificationPipeline,
+        PipelineError,
+        RunControl,
+        RunInterrupted,
+        RunLock,
+    )
     from biofax_agent.control.llm_two_stage import ProviderError
     from biofax_agent.service.run_manager import write_artifacts
 
@@ -111,10 +122,13 @@ def run(
         if kind == "step_log":
             click.echo(f"[{data['stage']:<10}] {data['status']:<9} {data['message']}")
 
+    stop = _install_stop_handler()
     try:
         with StateDB(workspace / "state.db") as db:
             pipe = LiveVerificationPipeline(db=db, provider_factory=live.make_factory(), loader=loader, emit=emit)
-            outcome = pipe.run(lock)
+            outcome = pipe.run(lock, RunControl(cancel=stop.is_set, approve_all=accept_inferred_assumptions))
+    except RunInterrupted as ri:
+        _report_interrupted(ri, workspace)
     except PreflightRefusalError as exc:
         click.echo(f"PREFLIGHT REFUSED: {exc}", err=True)
         sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
@@ -136,17 +150,120 @@ def _require_workspace_db(workspace: Path) -> None:
         sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
 
 
+def _install_stop_handler() -> threading.Event:
+    """First Ctrl-C requests a cooperative stop at the next checkpoint boundary (the run stays resumable); a second one aborts."""
+    import signal
+
+    stop = threading.Event()
+
+    def handler(signum: int, frame: object) -> None:
+        if stop.is_set():
+            raise KeyboardInterrupt
+        stop.set()
+        click.echo("\nStop requested: finishing the current step, then pausing at a checkpoint (Ctrl-C again to abort).", err=True)
+
+    try:
+        signal.signal(signal.SIGINT, handler)
+    except ValueError:  # not in the main thread (tests): the event can still be set programmatically
+        pass
+    return stop
+
+
+def _report_interrupted(ri: object, workspace: Path) -> None:
+    kind = getattr(ri, "kind", "stopped")
+    payload = getattr(ri, "payload", {})
+    if kind == "awaiting_assumptions":
+        click.echo("PAUSED: AWAITING ASSUMPTIONS - this run introduced LLM-inferred assumptions that need your explicit approval:", err=True)
+        for a in payload.get("assumptions", []):
+            click.echo(f"  - {a['key']} = {a['value_jcs']}  [{a['source_tier']}]", err=True)
+        click.echo(
+            f"assumptions_digest={payload['digest']}\n"
+            f"Approve and finish with: biofax resume --workspace {workspace} --approve-assumptions {payload['digest']}",
+            err=True,
+        )
+    else:
+        click.echo(f"PAUSED at a checkpoint (cycle {payload.get('cycle', 0) + 1}). Continue with: biofax resume --workspace {workspace}", err=True)
+    sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+
+
 @main.command()
 @click.option("--workspace", type=click.Path(path_type=Path), required=True)
-def resume(workspace: Path) -> None:
-    """Resume from the latest SQLite WAL checkpoint."""
+@click.option("--approve-assumptions", "approve_digest", default=None, help="The assumptions_digest printed by a run that is awaiting approval.")
+@click.option("--accept-inferred-assumptions", is_flag=True, default=False, help="Approve whatever LLM-inferred assumptions the resumed run introduces.")
+@click.option("--provider", default="deepseek", show_default=True)
+@click.option("--pricing", type=click.Path(path_type=Path), default=None)
+@click.option("--packs", type=click.Path(path_type=Path), default=None)
+@click.option("--cargo-target-dir", type=click.Path(path_type=Path), default=None)
+def resume(
+    workspace: Path,
+    approve_digest: str | None,
+    accept_inferred_assumptions: bool,
+    provider: str,
+    pricing: Path | None,
+    packs: Path | None,
+    cargo_target_dir: Path | None,
+) -> None:
+    """Resume a paused / interrupted run from its latest checkpoint (re-uses every settled candidate; nothing is re-bought)."""
+    from biofax_agent.control.live_pipeline import (
+        LiveVerificationPipeline,
+        PipelineError,
+        RunControl,
+        RunInterrupted,
+        RunLock,
+    )
+    from biofax_agent.control.llm_two_stage import ProviderError
+    from biofax_agent.service.run_manager import write_artifacts
+
     _require_workspace_db(workspace)
     with StateDB(workspace / "state.db") as db:
         cp = db.latest_checkpoint()
-        if cp is None:
-            click.echo("No checkpoint found", err=True)
-            sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
-        click.echo(f"Resumed cycle={cp['cycle']} mode={cp['mode']} progress={cp['progress_score']}")
+        lock_rec = db.get_metadata("init_lock")
+    if cp is None or lock_rec is None or cp["mode"] == "CERTIFY" or "resume_state" not in cp["payload"]:
+        click.echo("NOTHING TO RESUME: no resumable checkpoint (the run finished, or never reached a checkpoint)", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    awaiting = cp["payload"].get("awaiting")
+    if awaiting and not (approve_digest or accept_inferred_assumptions):
+        _report_interrupted(RunInterrupted("awaiting_assumptions", awaiting), workspace)
+    if awaiting and approve_digest and approve_digest != awaiting.get("digest"):
+        click.echo("ASSUMPTIONS DIGEST MISMATCH: the digest does not match the ledger this run is waiting on", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    set_cargo_target_dir(cargo_target_dir)
+    live = _live_config(provider, pricing, packs)
+    ready = live.readiness()
+    if not ready["ready"]:
+        for r in ready["reasons"]:
+            click.echo(f"BLOCKED {r['code']}: {r['message']}\n  hint: {r['hint']}", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    lock = RunLock(**lock_rec[0])
+    run_id = f"run_{lock.seal()[:12]}_r{int(time.time())}"
+    loader = live.loader()
+
+    def emit(kind: str, data: dict) -> None:
+        if kind == "step_log":
+            click.echo(f"[{data['stage']:<10}] {data['status']:<9} {data['message']}")
+
+    stop = _install_stop_handler()
+    ctl = RunControl(
+        cancel=stop.is_set, resume=True, approve_all=accept_inferred_assumptions,
+        approved_digests=frozenset({approve_digest}) if approve_digest else frozenset(),
+    )
+    try:
+        with StateDB(workspace / "state.db") as db:
+            outcome = LiveVerificationPipeline(db=db, provider_factory=live.make_factory(), loader=loader, emit=emit).run(lock, ctl)
+    except RunInterrupted as ri:
+        _report_interrupted(ri, workspace)
+    except PreflightRefusalError as exc:
+        click.echo(f"PREFLIGHT REFUSED: {exc}", err=True)
+        sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))
+    except (PipelineError, ProviderError) as exc:
+        click.echo(f"RUN FAILED {exc.code}: {exc.message}\n  hint: {exc.hint}", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    art = write_artifacts(workspace, run_id, outcome, loader)
+    click.echo(
+        f"{outcome.verdict} run_id={run_id} cycles={outcome.cycles} spent=${outcome.spent_usd:.6f}/{outcome.cap_usd:.2f} "
+        f"dossier_seal={art['dossier_seal']}"
+    )
+    sys.exit(outcome.exit_code)
 
 
 @main.command()

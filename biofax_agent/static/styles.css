@@ -765,3 +765,12 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
   margin-left: 6px; padding: 1px 6px; border: 1px dashed var(--verdict-refused-bd); border-radius: 4px;
   color: var(--verdict-refused-fg); font-size: 10px; letter-spacing: 0.04em; vertical-align: middle;
 }
+
+/* run lifecycle: halted stage, clarification chips */
+.cegis-node.halted .node-dot { background: var(--verdict-warn-fg, #F59E0B); box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35); }
+.cegis-node.halted .node-label { color: var(--verdict-warn-fg, #F59E0B); }
+.clarification-chips { margin: 8px 0; padding: 8px 10px; border: 1px solid rgba(245, 158, 11, 0.4); border-radius: 8px; background: rgba(245, 158, 11, 0.06); }
+.clarification-chips .clar-question { margin: 6px 0 4px; font-size: 12px; color: var(--text-secondary, #94A3B8); }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { cursor: pointer; border: 1px solid rgba(148, 163, 184, 0.35); background: transparent; color: var(--text-ice, #E2ECF5); border-radius: 999px; padding: 3px 10px; font-size: 12px; }
+.chip:hover, .chip.selected { border-color: var(--teal-bright, #2DD4BF); color: var(--teal-bright, #2DD4BF); }

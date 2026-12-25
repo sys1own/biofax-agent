@@ -44,6 +44,24 @@ class RefutationLedger:
             self._banned_signatures.add(signature)
         return seal
 
+    def inherit(self, rows: list[dict[str, Any]], parent_project_id: str) -> int:
+        """Copy a parent project's sealed refutations as NEGATIVE_CONSTRAINT_ONLY knowledge (ids are namespaced, never overwritten)."""
+        n = 0
+        for r in rows:
+            tag = _CERT_TAG.get(str(r.get("cert_type")))
+            if tag is None:
+                continue
+            self.db.record_refutation(
+                cert_id=f"inherited:{parent_project_id}:{r['cert_id']}",
+                cert_type=r["cert_type"], category=r.get("category", "REFUTED_REGION"), payload=r["payload"], tag=tag,
+            )
+            n += 1
+        return n
+
+    def ban_signatures(self, signatures: Any) -> None:
+        """Re-arm the Rung-0 pre-filter from a restored checkpoint."""
+        self._banned_signatures.update(signatures)
+
     def prefilter_rung0(self, candidate_signature: str) -> tuple[bool, str]:
         """Sub-millisecond Rung-0 negative-constraint pre-filter."""
         if candidate_signature in self._banned_signatures:

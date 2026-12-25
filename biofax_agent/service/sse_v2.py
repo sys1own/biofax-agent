@@ -10,6 +10,7 @@ import asyncio
 import json
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -114,10 +115,17 @@ class SSEEventBroker:
         last_event_id: int = 0,
         heartbeat_secs: float = 15.0,
         poll_secs: float = 0.2,
+        is_alive: Callable[[], bool] | None = None,
+        on_orphan: Callable[[], None] | None = None,
     ) -> AsyncIterator[str]:
-        """Yield events after `last_event_id`; a `: keepalive` comment only after `heartbeat_secs` of silence."""
+        """Yield events after `last_event_id`; a `: keepalive` comment only after `heartbeat_secs` of silence.
+
+        With `is_alive`, a run that has no terminal event and no live worker (server restart / crashed worker) is orphaned:
+        `on_orphan` publishes the terminal `run_failed` so the stream ends instead of sending keepalives forever.
+        """
         cursor = last_event_id
         idle = 0.0
+        dead_polls = 0
         while True:
             events = self.replay_since(run_id, cursor)
             for ev in events:
@@ -128,6 +136,14 @@ class SSEEventBroker:
                     return
             if not events and self.is_terminal(run_id):
                 return
+            if not events and is_alive is not None and not is_alive():
+                dead_polls += 1
+                if dead_polls >= 2 and on_orphan is not None:  # two consecutive polls: not a start/finish race
+                    on_orphan()
+                    dead_polls = 0
+                    continue
+            else:
+                dead_polls = 0
             await asyncio.sleep(poll_secs)
             idle += poll_secs
             if idle >= heartbeat_secs:

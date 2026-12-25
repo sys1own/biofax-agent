@@ -10,6 +10,7 @@ from biofax_agent.sim.native_runtime import NativeRuntimeUnavailable, native_sta
 from biofax_agent.sim.network_lp import BIG_M, build_flux_model, mdf_analysis, solve_lp, to_native_problem
 
 EXCHANGE_PREFIX = "EX_"
+PROBE_PARAMS = frozenset({"glucose_uptake", "mu_min"})
 
 
 def _ledger_value(table: Any, key: str) -> Any:
@@ -24,6 +25,9 @@ def run_model_probe(bioir_json: dict[str, Any], lock: dict[str, Any], params: di
 
     params: glucose_uptake (mmol/gDW/h feedstock uptake ceiling), mu_min (1/h via the ATP-demand proxy).
     """
+    unknown = sorted(set(params) - PROBE_PARAMS)
+    if unknown:
+        raise ValueError(f"unknown probe parameter(s): {', '.join(unknown)}; allowed: {', '.join(sorted(PROBE_PARAMS))}")
     bioir = BioIR.model_validate(bioir_json)
     table = bioir.symbol_table
     model = build_flux_model(table)
@@ -31,8 +35,11 @@ def run_model_probe(bioir_json: dict[str, Any], lock: dict[str, Any], params: di
     prod_ex = f"{EXCHANGE_PREFIX}{lock['product']}"
     ngam = float(_ledger_value(table, "ngam_atp_mmol_gdw_h") or 0.0)
     gam = float(_ledger_value(table, "gam_atp_mmol_gdw") or 0.0)
-    uptake = float(params.get("glucose_uptake", lock["uptake_max"]))
-    mu_min = float(params.get("mu_min", lock["mu_min"]))
+    try:
+        uptake = float(params.get("glucose_uptake", lock["uptake_max"]))
+        mu_min = float(params.get("mu_min", lock["mu_min"]))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("glucose_uptake and mu_min must be numbers") from exc
     if not (0.0 <= uptake <= 1000.0) or not (0.0 <= mu_min <= 10.0):
         raise ValueError("glucose_uptake must be in [0, 1000] and mu_min in [0, 10]")
     probe_model = model.with_bounds({feed_ex: (-uptake, 0.0), "ATPM_DEMAND": (ngam + gam * mu_min, BIG_M)})

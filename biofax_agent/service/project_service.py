@@ -18,13 +18,14 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from biofax_agent.control.live_pipeline import RunLock
+from biofax_agent.control.live_pipeline import RunLock, inferred_assumptions_digest  # noqa: F401
 from biofax_agent.control.llm_two_stage import PLAN_SYSTEM, ProviderError
 from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope
-from biofax_agent.governance.budget_governor import BudgetGovernor
+from biofax_agent.governance.budget_governor import BudgetGovernor, reconcile_workspace_holds
 from biofax_agent.hypo_verify.ir.capabilities import CERTIFIED_PROOF_MODES, UniversalArchetype
 from biofax_agent.schemas.bioir import ALLOWLISTED_CHASSIS_PROFILES, BioIR
 from biofax_agent.schemas.errors import (
+    AssumptionsMismatchError,
     AuditFailedError,
     ExportUnsupportedError,
     LiveRunBlockedError,
@@ -45,6 +46,7 @@ from biofax_agent.service.validation import validate_directive
 from biofax_agent.sim.exporters.sbml_l3 import export_sbml_l3
 from biofax_agent.sim.exporters.standalone import export_standalone_python
 from biofax_agent.sim.native_runtime import native_status
+from biofax_agent.storage.sealing import SealTag, seal_jcs
 from biofax_agent.storage.state_db import StateDB
 
 _SECRET_PATTERN = re.compile(
@@ -57,6 +59,28 @@ TEXT_BUNDLE_FILES = ("METABOLIC_SPEC.md", "PROGRESS_LOG.md")
 DEFAULT_UPTAKE = 10.0
 DEFAULT_MU_MIN = 0.2
 PLAN_BUDGET_USD = 0.05
+def _species_clarification(field: str, raw: str, idx: dict[str, Any], limit: int = 6) -> dict[str, Any]:
+    """Deterministic nearest-sealed-species suggestions (difflib over names + symbols) for an unresolved planner field."""
+    import difflib
+
+    labels: dict[str, str] = {}
+    for sym, rec in idx.items():
+        if rec.get("pmf_proton_role") == "translocated_pmf":
+            continue
+        for n in [sym, *[str(x) for x in rec.get("names", [])]]:
+            labels[n.lower()] = sym
+    close = difflib.get_close_matches(raw.lower(), list(labels), n=limit * 3, cutoff=0.4)
+    seen: list[str] = []
+    for c in close:
+        if labels[c] not in seen:
+            seen.append(labels[c])
+    pool = seen[:limit] or sorted(idx)[:limit]
+    options = [{"symbol": sym, "label": str((idx[sym].get("names") or [sym])[0])} for sym in pool]
+    return {"field": field, "question": f"'{raw}' is not in the sealed metabolite pack. Which species did you mean for {field.replace('_', ' ')}?", "options": options}
+
+
+_PROJECT_TAG = re.compile(r"@project:([A-Za-z0-9_]+)")
+INTENT_MODES = ("auto", "iterate", "ask", "resume")
 
 
 def _sanitize_text(text: str) -> str:
@@ -238,10 +262,15 @@ class ProjectService:
         run_preflight_scope(chassis_profile=chassis_profile, directive=directive, known_terms=self._known_terms())
         mu_min = _num(spec, "mu_min", self.chassis_capabilities().get(chassis_profile, {}).get("default_mu_min") or 0.0, 0.0, 10.0)
         self.require_growth_model(chassis_profile, mu_min)
+        plan_digest = spec.get("assumptions_digest")
+        if plan_digest:
+            if not isinstance(plan_digest, str) or not (self.projects_dir / ".plans" / f"{plan_digest[:32]}.json").exists():
+                raise AssumptionsMismatchError("assumptions_digest does not match any ledger issued by /plan on this server")
         pid = f"proj_{int(time.time() * 1000) % 10_000_000}_{uuid.uuid4().hex[:6]}"
         pdir = self._project_dir(pid)
         pdir.mkdir(parents=True, exist_ok=True)
         meta = {
+            "plan_digest": plan_digest or None,
             "project_id": pid,
             "name": name,
             "chassis_profile": chassis_profile,
@@ -329,10 +358,18 @@ class ProjectService:
         feed_sym = loader.resolve_species(str(data.get("feedstock", "")))
         prod_sym = loader.resolve_species(str(data.get("target_product", "")))
         if feed_sym is None or prod_sym is None:
-            raise ValueError(
-                f"Planner proposed species outside the sealed vocabulary (feedstock={data.get('feedstock')!r}, "
-                f"target_product={data.get('target_product')!r}); refine the goal and retry."
-            )
+            # fail closed (no digest, nothing to approve or run) but tell the user exactly what to pick from the sealed pack
+            clar = []
+            for field, sym, raw in (("feedstock", feed_sym, data.get("feedstock")), ("target_product", prod_sym, data.get("target_product"))):
+                if sym is None:
+                    clar.append(_species_clarification(field, str(raw or ""), idx))
+            return {
+                "status": "NEEDS_CLARIFICATION",
+                "message": "Planner proposed species outside the sealed vocabulary; pick one of the suggested sealed species and plan again.",
+                "clarifications": clar,
+                "planner_cost_usd": spent,
+                "planner_tokens": {"prompt": usage.prompt_tokens, "completion": usage.completion_tokens},
+            }
         uptake = _num(data, "feedstock_uptake_max", parse_uptake(str(req.get("feedstock", ""))), 0.1, 1000.0)
         mu_min = _num(data, "mu_min", float(req.get("mu_min", DEFAULT_MU_MIN)), 0.0, 10.0)
         cap = self.chassis_capabilities().get(chassis, {})
@@ -353,8 +390,13 @@ class ProjectService:
             {"key": "delta_g0_prime_kj_mol", "value": "per-reaction values proposed during the run", "source_tier": "LLM_INFERRED"},
         ]
         names = lambda s: (idx[s].get("names") or [s])[0]  # noqa: E731
+        digest = seal_jcs(SealTag.RUN_MANIFEST, {"kind": "plan_assumptions", "chassis": chassis, "ledger": ledger})
+        plans = self.projects_dir / ".plans"
+        plans.mkdir(exist_ok=True)
+        (plans / f"{digest[:32]}.json").write_text(json.dumps({"digest": digest, "chassis": chassis, "ledger": ledger}, indent=2) + "\n", encoding="utf-8")
         return {
             "status": "PLAN_READY",
+            "assumptions_digest": digest,
             "requires_assumption_approval": True,
             "fields": {
                 "chassis_profile": chassis,
@@ -379,6 +421,7 @@ class ProjectService:
         project_id: str,
         budget_cap_usd: float = 0.75,
         assumptions_approved: bool = True,
+        assumptions_digest: str | None = None,
     ) -> dict[str, Any]:
         """Validate, then launch the live pipeline on a worker; returns immediately with the run id."""
         if budget_cap_usd <= 0 or budget_cap_usd != budget_cap_usd:
@@ -390,6 +433,12 @@ class ProjectService:
             raise FileNotFoundError(f"Project not found: {project_id}")
         if not assumptions_approved:
             raise ValueError("Empirical assumptions_ledger requires explicit approval before certification")
+        planned = meta.get("plan_digest")
+        if planned:  # the ledger the user reviewed lives on the server; approval must name exactly that ledger
+            if not assumptions_digest:
+                raise ValueError("assumptions_digest is required: this project was planned with a reviewed assumptions ledger")
+            if assumptions_digest != planned:
+                raise AssumptionsMismatchError("assumptions_digest does not match the ledger issued for this project's plan")
         run_preflight_scope(chassis_profile=meta["chassis_profile"], directive=meta["directive"], known_terms=self._known_terms())
         ready = self.live.readiness()
         if not ready["ready"]:
@@ -565,6 +614,179 @@ class ProjectService:
             zf.writestr("pathway.sbml.xml", self._sbml_bytes(project_id))
             zf.writestr("simulator.py", self._sim_bytes(project_id, "python")[1])
         return buf.getvalue()
+
+    # ------------------------------------------------------------------------- lifecycle (stop / resume / approve)
+    def _project_of_run(self, run_id: str) -> str:
+        for p in sorted(self.projects_dir.iterdir()):
+            if p.is_dir() and (p / "project_meta.json").exists():
+                meta = self._read_meta(p.name)
+                if meta is not None and (meta.get("last_run_id") == run_id or run_id in meta.get("run_ids", [])):
+                    return p.name
+        raise FileNotFoundError(f"Run not found: {run_id}")
+
+    def stop_run(self, run_id: str) -> dict[str, Any]:
+        """Cooperative stop: the run ends at its next checkpoint boundary with a terminal `run_paused` event."""
+        if not self.runs.request_stop(run_id):
+            if not self.sse.has_run(run_id):
+                raise FileNotFoundError(f"Run not found: {run_id}")
+            raise RunConflictError(f"Run {run_id} is not running (nothing to stop)")
+        return {"run_id": run_id, "status": "STOPPING", "detail": "The run will pause at its next checkpoint and can be resumed."}
+
+    def _restart_from_checkpoint(self, project_id: str, base_run_id: str, approved: frozenset[str]) -> dict[str, Any]:
+        meta = self._read_meta(project_id)
+        assert meta is not None
+        if self.runs.active_run(project_id) is not None:
+            raise RunConflictError(f"A run is already in progress for {project_id}")
+        ready = self.live.readiness()
+        if not ready["ready"]:
+            r = ready["reasons"][0]
+            raise LiveRunBlockedError(r["code"], r["message"], r.get("hint", ""))
+        db_path = self._project_dir(project_id) / "state.db"
+        if not db_path.exists():
+            raise RunConflictError("NOTHING_TO_RESUME: this project has no checkpointed run")
+        with StateDB(db_path) as db:
+            cp = db.latest_checkpoint()
+            lock_rec = db.get_metadata("init_lock")
+        if cp is None or lock_rec is None or cp["mode"] == "CERTIFY" or "resume_state" not in cp["payload"]:
+            raise RunConflictError("NOTHING_TO_RESUME: no resumable checkpoint (the run finished, or never reached a checkpoint)")
+        lock = RunLock(**lock_rec[0])
+        n = int(meta.get("resume_count", 0)) + 1
+        run_id = f"run_{lock.seal()[:12]}_r{n}"
+        self._update_meta(project_id, lambda m: m.update(resume_count=n, run_ids=[*m.get("run_ids", []), run_id]))
+        try:
+            self.runs.start(project_id, run_id, lock, resume=True, approved=approved)
+        except RuntimeError as exc:
+            raise RunConflictError(f"A run is already in progress for {project_id}") from exc
+        return {"run_id": run_id, "project_id": project_id, "status": "RUNNING", "resumed_from": base_run_id, "cap_usd": lock.budget_cap_usd}
+
+    def resume_run(self, run_id: str) -> dict[str, Any]:
+        """Replay the latest checkpoint of a paused / interrupted run into a fresh run id (no work or money is repeated)."""
+        project_id = self._project_of_run(run_id)
+        meta = self._read_meta(project_id)
+        assert meta is not None
+        if meta.get("status") == "AWAITING_ASSUMPTIONS":
+            raise RunConflictError("This run is waiting for assumption approval; use POST /api/v1/runs/{id}/approve")
+        if meta.get("status") not in ("RUN_PAUSED", "RUN_FAILED"):
+            raise RunConflictError(f"Project status {meta.get('status')} is not resumable")
+        return self._restart_from_checkpoint(project_id, run_id, frozenset())
+
+    def approve_run(self, run_id: str, assumptions_digest: str | None) -> dict[str, Any]:
+        """Approve the LLM-inferred assumptions a paused run is waiting on, then resume it from its checkpoint."""
+        project_id = self._project_of_run(run_id)
+        meta = self._read_meta(project_id)
+        assert meta is not None
+        awaiting = meta.get("awaiting") or {}
+        if meta.get("status") != "AWAITING_ASSUMPTIONS" or awaiting.get("run_id") != run_id:
+            raise RunConflictError(f"Run {run_id} is not awaiting assumption approval")
+        if not assumptions_digest:
+            raise ValueError("assumptions_digest is required to approve (it is returned by the awaiting_assumptions event)")
+        if assumptions_digest != awaiting.get("digest"):
+            raise AssumptionsMismatchError("assumptions_digest does not match the ledger this run is waiting on")
+        return self._restart_from_checkpoint(project_id, run_id, frozenset({str(awaiting["digest"])}))
+
+    def orphan_terminal(self, run_id: str) -> None:
+        """A stream found a run with no live worker and no terminal event: end it explicitly and reconcile open budget holds."""
+        if self.sse.is_terminal(run_id):
+            return
+        try:
+            project_id = self._project_of_run(run_id)
+        except FileNotFoundError:
+            project_id = None
+        spent = 0.0
+        if project_id is not None:
+            dbp = self._project_dir(project_id) / "state.db"
+            reconcile_workspace_holds(dbp)
+            if dbp.exists():
+                with StateDB(dbp) as db:
+                    spent = db.billing_total_usd()
+            self._update_meta(project_id, lambda m: m.update(
+                status="RUN_FAILED", spent_usd=spent,
+                error={"code": "RUN_INTERRUPTED", "message": "The run stopped without a result (server restart or crash).",
+                       "hint": "Resume it from its last checkpoint, or start a new run."}))
+        self.sse.publish(run_id, "run_failed", {
+            "run_id": run_id, "code": "RUN_INTERRUPTED", "spent_usd": spent,
+            "message": "The run stopped without a result (server restart or crash).",
+            "hint": "Resume it from its last checkpoint (POST /api/v1/runs/{id}/resume), or start a new run."}, terminal=True)
+
+    # ------------------------------------------------------------------------------ @project intents
+    def run_intent(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Server-side dispatch of the Auto / Iterate / Ask / Resume intents addressed with `@project:<id>`."""
+        mode = str(req.get("mode", "auto")).lower()
+        if mode not in INTENT_MODES:
+            raise ValueError(f"mode must be one of {INTENT_MODES}")
+        text = str(req.get("directive", ""))
+        tags = _PROJECT_TAG.findall(text)
+        if len(set(tags)) > 1:
+            raise ValueError("Exactly one @project:<id> tag may be used per request")
+        tag = tags[0] if tags else (str(req["project_id"]) if req.get("project_id") else None)
+        stripped = _PROJECT_TAG.sub("", text).strip()
+        if mode == "auto":
+            mode = "iterate" if tag else "new"
+        if mode == "new":
+            raise ValueError("No @project:<id> tag: create a new project with POST /api/v1/projects")
+        if tag is None:
+            raise ValueError(f"{mode} requires an @project:<id> tag")
+        parent = self._read_meta(tag)
+        if parent is None:
+            raise FileNotFoundError(f"Project not found: @project:{tag}")
+        if mode == "ask":
+            return self.ask_project(tag, stripped)
+        if mode == "resume":
+            if not parent.get("last_run_id"):
+                raise RunConflictError("NOTHING_TO_RESUME: the tagged project has no run")
+            return self.resume_run(parent["last_run_id"])
+        return self._iterate_project(parent, stripped, str(req.get("name", "")))
+
+    def _iterate_project(self, parent: dict[str, Any], directive: str, name: str) -> dict[str, Any]:
+        """Linked child revision: inherits the parent's locked requirements and its refutation knowledge."""
+        directive = directive or str(parent["directive"])
+        child = self.create_project(
+            name=name or f"{parent['name']} (rev)", chassis_profile=parent["chassis_profile"], directive=directive,
+            spec={k: parent[k] for k in ("aeration_regime", "feedstock", "target_product", "mu_min", "prod_min", "max_cycles") if k in parent},
+        )
+        cdir, pdir = self._project_dir(child["project_id"]), self._project_dir(parent["project_id"])
+        inherited: dict[str, Any] = {"parent_project_id": parent["project_id"], "refutations": [], "seen_signatures": [], "parent_init_lock_seal": None}
+        dbp = pdir / "state.db"
+        if dbp.exists():
+            with StateDB(dbp) as db:
+                inherited["refutations"] = db.list_refutations()
+                lock = db.get_metadata("init_lock")
+                inherited["parent_init_lock_seal"] = lock[1] if lock else None
+                for row in db._conn.execute("SELECT payload_jcs FROM checkpoints").fetchall():  # noqa: SLF001
+                    st = json.loads(row["payload_jcs"]).get("resume_state") or {}
+                    inherited["seen_signatures"] = sorted(set(inherited["seen_signatures"]) | set(st.get("seen_sigs", [])))
+        (cdir / "inherited_knowledge.json").write_text(json.dumps(inherited, indent=2, default=str) + "\n", encoding="utf-8")
+        self._update_meta(child["project_id"], lambda m: m.update(
+            parent_project_id=parent["project_id"], parent_init_lock_seal=inherited["parent_init_lock_seal"],
+            inherited_refutations=len(inherited["refutations"])))
+        return {"mode": "iterate", "project": self._read_meta(child["project_id"]), "parent_project_id": parent["project_id"],
+                "inherited_refutations": len(inherited["refutations"]), "cost_usd": 0.0}
+
+    def ask_project(self, project_id: str, question: str) -> dict[str, Any]:
+        """Strictly read-only, zero-token inspection of a project's sealed artifacts (no run, no writes, no LLM)."""
+        meta = self._read_meta(project_id)
+        if meta is None:
+            raise FileNotFoundError(f"Project not found: {project_id}")
+        pdir = self._project_dir(project_id)
+        q = question.lower()
+        res = self._results(project_id) or {}
+        dossier = (pdir / "PATHWAY_DOSSIER.md").read_text(encoding="utf-8") if (pdir / "PATHWAY_DOSSIER.md").exists() else ""
+        answer: dict[str, Any] = {"status": meta.get("status"), "verdict": res.get("verdict"), "cycles": res.get("cycles"),
+                                  "spent_usd": res.get("spent_usd", meta.get("spent_usd", 0.0))}
+        want_all = not any(k in q for k in ("dossier", "fact", "ledger", "refut", "spec", "cost", "spend", "assum", "cycle"))
+        if want_all or any(k in q for k in ("dossier", "fact")):
+            answer["verified_facts"] = [ln[2:] for ln in dossier.split("## Certified Machine-Verified Facts", 1)[-1].split("\n## ", 1)[0].splitlines() if ln.startswith("- ")]
+        if want_all or any(k in q for k in ("ledger", "refut")):
+            answer["refutations"] = res.get("refutations", [])
+        if want_all or any(k in q for k in ("cycle",)):
+            answer["cycle_log"] = res.get("cycle_log", [])
+        if want_all or any(k in q for k in ("spec",)):
+            answer["metabolic_spec_unsealed"] = (pdir / "METABOLIC_SPEC.md").read_text(encoding="utf-8") if (pdir / "METABOLIC_SPEC.md").exists() else ""
+        if want_all or any(k in q for k in ("cost", "spend")):
+            answer["tokens"] = res.get("tokens", {})
+        if want_all or "assum" in q:
+            answer["awaiting_assumptions"] = meta.get("awaiting")
+        return {"mode": "ask", "project_id": project_id, "answer": answer, "cost_usd": 0.0, "read_only": True}
 
     def native_status(self) -> dict[str, Any]:
         return native_status()

@@ -12,24 +12,54 @@ const state = {
   elapsedStartMs: 0,
   eventSource: null,
   activeRunId: null,
+  lastStage: null,
+  runStartMs: 0,
+  planDigest: null,
+  awaiting: null,
+  probePoint: null,
+  paretoPoints: [],
 };
+
+const SS_RUN = "biofax.activeRunId";
+const SS_PROJECT = "biofax.activeProjectId";
+
+function persistActiveRun(runId, projectId) {
+  try {
+    sessionStorage.setItem(SS_RUN, runId);
+    sessionStorage.setItem(SS_PROJECT, projectId || "");
+  } catch { /* storage disabled: reload re-attach is simply unavailable */ }
+}
+
+function clearPersistedRun() {
+  try {
+    sessionStorage.removeItem(SS_RUN);
+    sessionStorage.removeItem(SS_PROJECT);
+  } catch { /* ignore */ }
+}
 
 function nowHms() {
   return new Date().toISOString().slice(11, 19);
 }
 
-function setStageProgress(activeStage, allDone = false) {
+function setStageProgress(activeStage, allDone = false, haltedStage = null) {
   const nodes = Array.from(document.querySelectorAll("#cegis-nodes .cegis-node"));
   const conns = Array.from(document.querySelectorAll("#cegis-nodes .cegis-conn"));
   const idx = STAGES.indexOf(activeStage);
+  const halt = haltedStage ? STAGES.indexOf(haltedStage) : -1;
   nodes.forEach((n, i) => {
-    n.classList.remove("done", "active");
-    if (allDone || (idx >= 0 && i < idx)) n.classList.add("done");
+    n.classList.remove("done", "active", "halted");
+    if (halt >= 0) {
+      // a run that stopped short: stages before the halt are done, the halt stage is flagged, the rest stay untouched
+      if (i < halt) n.classList.add("done");
+      else if (i === halt) n.classList.add("halted");
+    } else if (allDone || (idx >= 0 && i < idx)) n.classList.add("done");
     else if (idx >= 0 && i === idx) n.classList.add("active");
   });
   conns.forEach((c, i) => {
     c.classList.remove("done", "incoming");
-    if (allDone || (idx >= 0 && i < idx - 1)) c.classList.add("done");
+    if (halt >= 0) {
+      if (i < halt) c.classList.add("done");
+    } else if (allDone || (idx >= 0 && i < idx - 1)) c.classList.add("done");
     else if (idx > 0 && i === idx - 1) c.classList.add("incoming");
   });
 }
@@ -51,7 +81,8 @@ function setProcessingState(active, stage = "Verify", phaseText = null) {
     setStageProgress(stage, false);
     if (phaseEl) phaseEl.textContent = phaseText || `PROCESSING · ${stage.toUpperCase()}`;
     if (!state.elapsedTimer) {
-      state.elapsedStartMs = Date.now();
+      // single authoritative start: the server's run_started.started_at (survives reloads); local clock only for non-run activity
+      state.elapsedStartMs = state.runStartMs || Date.now();
       const tick = () => {
         const secs = Math.floor((Date.now() - state.elapsedStartMs) / 1000);
         const mm = String(Math.floor(secs / 60)).padStart(2, "0");
@@ -66,7 +97,10 @@ function setProcessingState(active, stage = "Verify", phaseText = null) {
       window.clearInterval(state.elapsedTimer);
       state.elapsedTimer = null;
     }
+    state.runStartMs = 0;
   }
+  const stopBtn = document.getElementById("stop-run-btn");
+  if (stopBtn) stopBtn.hidden = !(active && state.activeRunId);
 }
 
 function clearLiveLogs() {
@@ -163,9 +197,34 @@ function closeEventSource() {
   }
 }
 
+function endRun() {
+  closeEventSource();
+  setProcessingState(false);
+  state.activeRunId = null;
+  clearPersistedRun();
+}
+
+function showAwaiting(d, projectId) {
+  state.awaiting = { runId: d.run_id, digest: d.digest, projectId };
+  const ul = document.getElementById("assumptions-list");
+  ul.innerHTML = "";
+  for (const a of d.assumptions || []) {
+    const li = document.createElement("li");
+    const code = document.createElement("code");
+    code.textContent = a.key;
+    li.append(code, document.createTextNode(` = ${a.value_jcs} (${a.source_tier})`));
+    ul.appendChild(li);
+  }
+  document.getElementById("assumptions-title").textContent = "Run paused \u2014 approve LLM-inferred assumptions to certify";
+  document.getElementById("approve-run-btn").textContent = "Approve Assumptions & Run";
+  document.getElementById("assumptions-card").hidden = false;
+}
+
 function subscribeRunEvents(runId, projectId) {
   closeEventSource();
   state.activeRunId = runId;
+  state.lastStage = null;
+  persistActiveRun(runId, projectId);
   const es = new EventSource(`/api/v1/runs/${runId}/events`);
   state.eventSource = es;
   setProcessingState(true, "Understand", "PROCESSING \u00B7 LIVE RUN");
@@ -176,34 +235,64 @@ function subscribeRunEvents(runId, projectId) {
       return null;
     }
   };
+  const eid = (ev) => (ev.lastEventId ? Number(ev.lastEventId) : null);
   es.addEventListener("run_started", (ev) => {
     const d = parse(ev);
-    if (d) setTelemetry({ cycle: 0, max_cycles: d.max_cycles, spent_usd: 0, cap_usd: d.cap_usd, mode: d.mode });
+    if (!d) return;
+    if (d.started_at) {
+      state.runStartMs = Math.min(Date.now(), Math.round(d.started_at * 1000));
+      state.elapsedStartMs = state.runStartMs;
+    }
+    setTelemetry({ cycle: 0, max_cycles: d.max_cycles, spent_usd: 0, cap_usd: d.cap_usd, mode: d.mode });
   });
   es.addEventListener("step_log", (ev) => {
     const data = parse(ev);
     if (!data) return;
-    const eid = ev.lastEventId ? Number(ev.lastEventId) : data.event_id;
-    appendLogEntry({ ...data, event_id: eid });
-    if (data.stage && STAGES.includes(data.stage)) setProcessingState(true, data.stage);
+    appendLogEntry({ ...data, event_id: eid(ev) ?? data.event_id });
+    if (data.stage && STAGES.includes(data.stage)) {
+      state.lastStage = data.stage;
+      setProcessingState(true, data.stage);
+    }
   });
   es.addEventListener("telemetry", (ev) => setTelemetry(parse(ev)));
   es.addEventListener("run_completed", async (ev) => {
     const d = parse(ev) || {};
-    closeEventSource();
-    setProcessingState(false);
-    setStageProgress("Evaluate", true);
+    endRun();
+    // only a certified run completes every stage; an inconclusive one halts where it actually stopped
+    if (String(d.verdict || "").startsWith("CERTIFIED")) setStageProgress("Evaluate", true);
+    else setStageProgress("none", false, state.lastStage || "Evaluate");
     setTelemetry({ cycle: d.cycles, spent_usd: d.spent_usd, cap_usd: d.cap_usd });
     showRunError(null);
     if (projectId && state.activeProjectId === projectId) await selectProject(projectId, { keepLogs: true });
+    else await refreshProjects();
   });
   es.addEventListener("run_failed", async (ev) => {
     const d = parse(ev) || {};
-    closeEventSource();
-    setProcessingState(false);
-    setStageProgress("none", false);
+    const halted = state.lastStage;
+    endRun();
+    setStageProgress("none", false, halted);
     showRunError({ code: d.code, message: d.message, hint: d.hint });
-    appendLogEntry({ event_id: ev.lastEventId ? Number(ev.lastEventId) : null, stage: "SYSTEM", status: "error", message: `${d.code}: ${d.message}` });
+    appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "error", message: `${d.code}: ${d.message}` });
+    await refreshProjects();
+  });
+  es.addEventListener("run_paused", async (ev) => {
+    const d = parse(ev) || {};
+    const halted = state.lastStage;
+    endRun();
+    state.pausedRunId = d.run_id;
+    setStageProgress("none", false, halted);
+    appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Run paused at cycle ${d.cycle} (settled $${Number(d.spent_usd).toFixed(4)}); use Resume to continue from the checkpoint` });
+    const rb = document.getElementById("resume-run-btn");
+    if (rb) rb.hidden = false;
+    await refreshProjects();
+  });
+  es.addEventListener("awaiting_assumptions", async (ev) => {
+    const d = parse(ev) || {};
+    const halted = state.lastStage;
+    endRun();
+    setStageProgress("none", false, halted);
+    appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Paused: ${(d.assumptions || []).length} LLM-inferred assumption(s) await your approval` });
+    showAwaiting(d, projectId);
     await refreshProjects();
   });
   es.onerror = () => {
@@ -313,6 +402,7 @@ function renderMarkdownWithKatex(md) {
 
 function renderParetoChart(points, activeIdx = 0) {
   const svg = document.getElementById("pareto-chart");
+  state.paretoPoints = points || [];
   if (!points || !points.length) {
     svg.innerHTML = '<text x="52" y="120" fill="#94A3B8" font-size="12" font-family="monospace">No verified Pareto points yet &#8212; run a pathway to certification.</text>';
     return;
@@ -341,11 +431,32 @@ function renderParetoChart(points, activeIdx = 0) {
       return `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#070B12" stroke-width="1.5"><title>mu=${Number(c.p.mu).toFixed(3)}, v_prod=${Number(c.p.v_prod).toFixed(3)}</title></circle>`;
     })
     .join("");
+  const fmt = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2));
+  const xt = [0, 0.25, 0.5, 0.75, 1.0]
+    .map((f) => `<text x="${(52 + f * 375).toFixed(1)}" y="214" fill="#94A3B8" font-size="9.5" font-family="monospace" text-anchor="middle" class="tick tick-x">${fmt(f * maxMu)}</text>`)
+    .join("");
+  const yt = [0, 0.25, 0.5, 0.75, 1.0]
+    .map((f) => `<text x="46" y="${(200 - f * 165 + 3).toFixed(1)}" fill="#94A3B8" font-size="9.5" font-family="monospace" text-anchor="end" class="tick tick-y">${fmt(f * maxV)}</text>`)
+    .join("");
+  const ticks = xt + yt;
+  let probeMarker = "";
+  const pp = state.probePoint;
+  if (pp && Number.isFinite(pp.mu)) {
+    const px = 52 + Math.min(pp.mu / maxMu, 1.05) * 375;
+    if (pp.infeasible) {
+      probeMarker = `<g class="probe-marker infeasible"><line x1="${px.toFixed(1)}" y1="25" x2="${px.toFixed(1)}" y2="200" stroke="#F43F5E" stroke-dasharray="4,3" stroke-width="1.5" /><text x="${(px + 4).toFixed(1)}" y="38" fill="#F43F5E" font-size="10" font-family="monospace">probe: infeasible</text></g>`;
+    } else {
+      const py = 200 - Math.min(pp.v_prod / maxV, 1.1) * 165;
+      probeMarker = `<g class="probe-marker"><path d="M ${px.toFixed(1)} ${(py - 7).toFixed(1)} L ${(px + 6).toFixed(1)} ${py.toFixed(1)} L ${px.toFixed(1)} ${(py + 7).toFixed(1)} L ${(px - 6).toFixed(1)} ${py.toFixed(1)} Z" fill="#818CF8" stroke="#070B12" stroke-width="1.5"><title>probe: mu=${Number(pp.mu).toFixed(3)}, v_prod=${Number(pp.v_prod).toFixed(3)}</title></path></g>`;
+    }
+  }
   svg.innerHTML = `
     ${gridY}
     <line x1="52" y1="200" x2="435" y2="200" stroke="rgba(148,163,184,0.28)" />
     <line x1="52" y1="25" x2="52" y2="200" stroke="rgba(148,163,184,0.28)" />
-    <text x="220" y="226" fill="#94A3B8" font-size="11" font-family="monospace">Growth Rate mu (h^-1)</text>
+    ${ticks}
+    ${probeMarker}
+    <text x="220" y="236" fill="#94A3B8" font-size="11" font-family="monospace">Growth Rate mu (h^-1)</text>
     <text x="14" y="120" fill="#94A3B8" font-size="11" font-family="monospace" transform="rotate(-90 14 120)">v_prod</text>
     <polyline fill="none" stroke="#2DD4BF" stroke-width="2" points="${poly}" />
     ${circles}
@@ -465,6 +576,14 @@ async function selectProject(projectId, opts = {}) {
     if (proj.status === "CERTIFIED_FEASIBLE") setStageProgress("Evaluate", true);
   }
   showRunError(proj.status === "RUN_FAILED" ? proj.error : null);
+  const rb = document.getElementById("resume-run-btn");
+  if (rb) {
+    rb.hidden = proj.status !== "RUN_PAUSED";
+    if (proj.status === "RUN_PAUSED") state.pausedRunId = proj.last_run_id;
+  }
+  if (proj.status === "AWAITING_ASSUMPTIONS" && proj.awaiting) showAwaiting({ ...proj.awaiting }, projectId);
+  const incomplete = ["INCONCLUSIVE", "RUN_FAILED", "RUN_PAUSED", "AWAITING_ASSUMPTIONS"].some((k) => String(proj.status || "").includes(k));
+  if (incomplete) setStageProgress("none", false, proj.status === "RUN_FAILED" || proj.status === "RUN_PAUSED" ? "Verify" : "Evaluate");
   if (proj.active_run_id && state.activeRunId !== proj.active_run_id) {
     clearLiveLogs();
     subscribeRunEvents(proj.active_run_id, projectId);
@@ -490,24 +609,52 @@ async function runAudit() {
   document.getElementById("audit-output").textContent = JSON.stringify(res, null, 2);
 }
 
-async function runProbe() {
-  if (!state.activeProjectId) return;
-  const glc = parseFloat(document.getElementById("probe-glc").value || "10.0");
-  const mu = parseFloat(document.getElementById("probe-mu").value || "0.2");
+async function runProbe(params = null) {
+  if (!state.activeProjectId) {
+    document.getElementById("probe-output").textContent = "PROBE FAILED: select a certified project first.";
+    return { ok: false, message: "No active project" };
+  }
+  const body = params || {
+    glucose_uptake: parseFloat(document.getElementById("probe-glc").value || "10.0"),
+    mu_min: parseFloat(document.getElementById("probe-mu").value || "0.2"),
+  };
+  if (!Number.isFinite(body.glucose_uptake ?? 0) || !Number.isFinite(body.mu_min ?? 0)) {
+    document.getElementById("probe-output").textContent = "PROBE FAILED: parameters must be finite numbers.";
+    return { ok: false, message: "Parameters must be finite numbers" };
+  }
   setProcessingState(true, "Simulate", "PROBING \u00B7 ZERO-TOKEN");
   const out = document.getElementById("probe-output");
   try {
-    const res = await api(`/api/v1/projects/${state.activeProjectId}/probe`, {
-      method: "POST",
-      body: JSON.stringify({ glucose_uptake: glc, mu_min: mu }),
-    });
+    const res = await api(`/api/v1/projects/${state.activeProjectId}/probe`, { method: "POST", body: JSON.stringify(body) });
     out.textContent = JSON.stringify(res, null, 2);
-    appendLogEntry({ stage: "PROBE", status: "completed", message: `Zero-token probe on sealed model ${String(res.model_seal).slice(0, 12)}: v_prod_max=${res.v_prod_max}, MDF=${res.mdf_kj_mol} kJ/mol, native=${res.native_status}` });
+    state.probePoint = res.v_prod_max == null ? { mu: res.mu_min, v_prod: null, infeasible: true } : { mu: res.mu_min, v_prod: res.v_prod_max };
+    renderParetoChart(state.paretoPoints);
+    const summary = res.v_prod_max == null
+      ? `INFEASIBLE at glucose_uptake=${res.glucose_uptake}, mu_min=${res.mu_min} (LP ${res.fba_status})`
+      : `v_prod_max=${res.v_prod_max}, MDF=${res.mdf_kj_mol} kJ/mol, native=${res.native_status}`;
+    appendLogEntry({ stage: "PROBE", status: res.v_prod_max == null ? "warning" : "completed", message: `Zero-token probe on sealed model ${String(res.model_seal).slice(0, 12)}: ${summary}` });
+    return { ok: true, message: summary };
   } catch (e) {
     out.textContent = `PROBE FAILED: ${e.message}${e.hint ? `\n${e.hint}` : ""}`;
+    return { ok: false, message: e.message };
   } finally {
     setProcessingState(false);
   }
+}
+
+// "/probe glucose_uptake=8 mu_min=0.1" (aliases: glc, uptake, mu). Unknown keys / non-numbers are explicit errors.
+function parseProbeArgs(tokens) {
+  const alias = { glucose_uptake: "glucose_uptake", glc: "glucose_uptake", uptake: "glucose_uptake", mu_min: "mu_min", mu: "mu_min" };
+  const params = {};
+  for (const t of tokens) {
+    const m = /^([A-Za-z_]+)=(.*)$/.exec(t);
+    if (!m) return { error: `malformed argument '${t}' (expected key=value)` };
+    const key = alias[m[1].toLowerCase()];
+    if (!key) return { error: `unknown probe parameter '${m[1]}' (allowed: glucose_uptake, mu_min)` };
+    if (!/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(m[2])) return { error: `'${m[2]}' is not a number for ${m[1]}` };
+    params[key] = Number(m[2]);
+  }
+  return { params };
 }
 
 function switchTab(name) {
@@ -515,16 +662,27 @@ function switchTab(name) {
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
 }
 
+const EXPORT_MODES = {
+  sbml: ["export/sbml", "model.sbml.xml"],
+  bundle: ["export/bundle", "bundle.zip"],
+  sim: ["export/sim?lang=python", "simulator.py"],
+  python: ["export/sim?lang=python", "simulator.py"],
+  rust: ["export/sim?lang=rust", "simulator.rs"],
+  cpp20: ["export/sim?lang=cpp20", "simulator.cpp"],
+};
+
 async function handleSlashCommand(raw) {
-  const cmd = (raw || "").trim().split(/\s+/)[0];
+  const parts = (raw || "").trim().split(/\s+/).filter(Boolean);
+  const cmd = parts[0] || "";
+  const args = parts.slice(1);
   const out = document.getElementById("slash-output");
   out.hidden = false;
   if (cmd === "/status") {
-    out.textContent = JSON.stringify({ activeProjectId: state.activeProjectId, totalProjects: state.projects.length });
+    out.textContent = JSON.stringify({ activeProjectId: state.activeProjectId, activeRunId: state.activeRunId, totalProjects: state.projects.length, tokens_spent: 0 });
   } else if (cmd === "/audit") {
     switchTab("audit");
     await runAudit();
-    out.textContent = "Audit refreshed.";
+    out.textContent = document.getElementById("audit-output").textContent || "Audit refreshed.";
   } else if (cmd === "/dossier") {
     switchTab("dossier");
     out.textContent = "Switched to Pathway Dossier.";
@@ -539,14 +697,30 @@ async function handleSlashCommand(raw) {
     out.textContent = "Switched to Pareto & Probe.";
   } else if (cmd === "/probe") {
     switchTab("pareto");
-    await runProbe();
-    out.textContent = "Zero-token probe executed.";
+    const parsed = parseProbeArgs(args);
+    if (parsed.error) {
+      out.textContent = `PROBE ARGUMENT ERROR: ${parsed.error}`;
+      return;
+    }
+    const res = await runProbe(args.length ? parsed.params : null);
+    out.textContent = res.ok ? `Probe OK (zero tokens): ${res.message}` : `PROBE FAILED: ${res.message}`;
   } else if (cmd === "/export") {
     switchTab("audit");
-    await downloadExport("export/bundle", "bundle.zip");
+    const mode = (args[0] || "bundle").toLowerCase();
+    if (!EXPORT_MODES[mode]) {
+      out.textContent = `EXPORT MODE ERROR: unknown mode '${args[0]}' (use sbml | bundle | sim [python|rust|cpp20])`;
+      return;
+    }
+    const lang = mode === "sim" && args[1] ? args[1].toLowerCase() : null;
+    const [path, name] = lang ? EXPORT_MODES[lang] || [null, null] : EXPORT_MODES[mode];
+    if (!path) {
+      out.textContent = `EXPORT MODE ERROR: unknown simulator language '${args[1]}' (python | rust | cpp20)`;
+      return;
+    }
+    await downloadExport(path, name);
     out.textContent = document.getElementById("audit-output").textContent;
   } else {
-    out.textContent = `Unknown slash command: ${cmd}`;
+    out.textContent = `Unknown slash command: ${cmd || "(empty)"}. Try /status /audit /dossier /spec /log /pareto /probe /export`;
   }
 }
 
@@ -567,19 +741,155 @@ function readMuMin() {
   return Number.isFinite(v) ? v : 0.2;
 }
 
+// Reload mid-run: re-attach to the persisted run; the SSE endpoint replays from the start and appendLogEntry de-dups by event id.
+async function reattachActiveRun() {
+  let runId = null;
+  let projectId = null;
+  try {
+    runId = sessionStorage.getItem(SS_RUN);
+    projectId = sessionStorage.getItem(SS_PROJECT) || null;
+  } catch { return; }
+  if (!runId) return;
+  try {
+    const st = await api(`/api/v1/runs/${runId}`);
+    if (projectId) await selectProject(projectId, { keepLogs: false });
+    if (st.status === "AWAITING_ASSUMPTIONS" && st.result) {
+      showAwaiting({ ...st.result, run_id: runId }, projectId);
+      clearPersistedRun();
+      return;
+    }
+    if (st.status !== "RUNNING") {
+      clearPersistedRun();
+      return;
+    }
+    clearLiveLogs();
+    subscribeRunEvents(runId, projectId);
+  } catch {
+    clearPersistedRun();
+  }
+}
+
+function renderClarifications(items, message = "") {
+  const box = document.getElementById("clarification-chips");
+  box.textContent = "";
+  if (!items || !items.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const head = document.createElement("div");
+  head.className = "micro-label";
+  head.textContent = message || "Clarify";
+  box.appendChild(head);
+  for (const it of items) {
+    const q = document.createElement("div");
+    q.className = "clar-question";
+    q.textContent = it.question;
+    box.appendChild(q);
+    const row = document.createElement("div");
+    row.className = "chip-row";
+    for (const o of it.options || []) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "chip";
+      chip.dataset.field = it.field;
+      chip.dataset.symbol = o.symbol;
+      chip.textContent = o.label;
+      chip.title = o.symbol;
+      chip.addEventListener("click", () => {
+        const target = it.field === "feedstock" ? "feedstock-input" : "target-product";
+        document.getElementById(target).value = o.label;
+        row.querySelectorAll(".chip").forEach((c) => c.classList.toggle("selected", c === chip));
+      });
+      row.appendChild(chip);
+    }
+    box.appendChild(row);
+  }
+}
+
+async function approveAwaitingRun() {
+  const aw = state.awaiting;
+  if (!aw) return;
+  try {
+    const res = await api(`/api/v1/runs/${aw.runId}/approve`, { method: "POST", body: JSON.stringify({ assumptions_digest: aw.digest }) });
+    state.awaiting = null;
+    appendLogEntry({ stage: "SYSTEM", status: "completed", message: "Assumptions approved; resuming from the checkpoint" });
+    subscribeRunEvents(res.run_id, aw.projectId);
+  } catch (e) {
+    showRunError({ code: e.code || "APPROVE_FAILED", message: e.message, hint: e.hint });
+  }
+}
+
+async function stopActiveRun() {
+  if (!state.activeRunId) return;
+  try {
+    await api(`/api/v1/runs/${state.activeRunId}/stop`, { method: "POST" });
+    appendLogEntry({ stage: "SYSTEM", status: "warning", message: "Stop requested; pausing at the next checkpoint boundary" });
+  } catch (e) {
+    showRunError({ code: e.code || "STOP_FAILED", message: e.message, hint: e.hint });
+  }
+}
+
+async function resumePausedRun() {
+  const rid = state.pausedRunId;
+  if (!rid) return;
+  try {
+    const res = await api(`/api/v1/runs/${rid}/resume`, { method: "POST" });
+    document.getElementById("resume-run-btn").hidden = true;
+    state.pausedRunId = null;
+    subscribeRunEvents(res.run_id, state.activeProjectId);
+  } catch (e) {
+    showRunError({ code: e.code || "RESUME_FAILED", message: e.message, hint: e.hint });
+  }
+}
+
+// "@project:<id> ..." (or the Resume/Iterate/Ask switcher with an active project) is dispatched server-side.
+async function runIntent(mode) {
+  const text = document.getElementById("directive-input").value;
+  const tagged = /@project:[A-Za-z0-9_]+/.test(text) ? text : `@project:${state.activeProjectId} ${text}`;
+  const res = await api("/api/v1/intents", { method: "POST", body: JSON.stringify({ mode: mode.toLowerCase(), directive: tagged }) });
+  const out = document.getElementById("slash-output");
+  out.hidden = false;
+  if (res.mode === "ask") {
+    out.textContent = JSON.stringify(res.answer, null, 2);
+    appendLogEntry({ stage: "ASK", status: "completed", message: `Read-only answer for @project:${res.project_id} ($0.00, no run started)` });
+  } else if (res.mode === "iterate") {
+    appendLogEntry({ stage: "ITERATE", status: "completed", message: `Created linked revision ${res.project.project_id} of @project:${res.parent_project_id} (${res.inherited_refutations} refutations inherited)` });
+    await refreshProjects();
+    await selectProject(res.project.project_id);
+  } else if (res.run_id) {
+    document.getElementById("resume-run-btn").hidden = true;
+    subscribeRunEvents(res.run_id, state.activeProjectId);
+  }
+}
+
 async function createAndRunProject() {
+  const mode = document.getElementById("project-action-mode").value;
+  if (mode !== "Auto") {
+    clearLiveLogs();
+    showRunError(null);
+    try {
+      await runIntent(mode);
+    } catch (e) {
+      showRunError({ code: e.code || "REQUEST_FAILED", message: e.message, hint: e.hint });
+    }
+    return;
+  }
   const cap = parseFloat(document.getElementById("budget-cap").value || "0.75");
   clearLiveLogs();
   showRunError(null);
   setStageProgress("none", false);
   setProcessingState(true, "Understand", "STARTING \u00B7 PREFLIGHT");
   try {
-    const proj = await api("/api/v1/projects", { method: "POST", body: JSON.stringify(specFromForm()) });
+    const spec = specFromForm();
+    if (state.planDigest) spec.assumptions_digest = state.planDigest;
+    const proj = await api("/api/v1/projects", { method: "POST", body: JSON.stringify(spec) });
     state.activeProjectId = proj.project_id;
-    const run = await api("/api/v1/runs", {
-      method: "POST",
-      body: JSON.stringify({ project_id: proj.project_id, budget_cap_usd: cap, assumptions_approved: true }),
-    });
+    // the server-held digest of the /plan ledger the user actually reviewed (the server enforces it; the UI never self-approves)
+    const runBody = { project_id: proj.project_id, budget_cap_usd: cap, assumptions_approved: Boolean(state.planDigest) };
+    if (state.planDigest) runBody.assumptions_digest = state.planDigest;
+    const run = await api("/api/v1/runs", { method: "POST", body: JSON.stringify(runBody) });
+    state.planDigest = null;
     setTelemetry({ cycle: 0, spent_usd: 0, cap_usd: cap, mode: "EXPLORE" });
     await refreshProjects();
     subscribeRunEvents(run.run_id, proj.project_id);
@@ -656,6 +966,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
   await refreshProjects();
   updateDirectiveCounter();
+  await reattachActiveRun();
 
   document.getElementById("sidebar-toggle").addEventListener("click", toggleRail);
   window.addEventListener("keydown", (e) => {
@@ -699,6 +1010,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("plan-flash-btn").addEventListener("click", async () => {
     setProcessingState(true, "Understand", "PLANNING \u00B7 FLASH");
     showRunError(null);
+    renderClarifications(null);
     appendLogEntry({ stage: "PLANNER", status: "active", message: "Calling Flash planner (live LLM, metered)..." });
     try {
       const plan = await api("/api/v1/plan", {
@@ -713,7 +1025,14 @@ window.addEventListener("DOMContentLoaded", async () => {
           budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "0.75"),
         }),
       });
+      if (plan.status === "NEEDS_CLARIFICATION") {
+        state.planDigest = null;
+        renderClarifications(plan.clarifications, plan.message);
+        appendLogEntry({ stage: "PLANNER", status: "warning", message: `Needs clarification (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}): pick a sealed species chip` });
+        return;
+      }
       const f = plan.fields;
+      state.planDigest = plan.assumptions_digest;
       document.getElementById("aeration-regime").value = f.aeration_regime;
       document.getElementById("feedstock-input").value = f.feedstock;
       document.getElementById("target-product").value = f.target_product;
@@ -727,6 +1046,8 @@ window.addEventListener("DOMContentLoaded", async () => {
         li.append(code, document.createTextNode(` = ${a.value} (${a.source_tier})`));
         ul.appendChild(li);
       }
+      state.awaiting = null;
+      document.getElementById("assumptions-title").textContent = "Approve Empirical Assumptions Ledger";
       document.getElementById("assumptions-card").hidden = false;
       appendLogEntry({ stage: "PLANNER", status: "warning", message: `Plan ready (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}); ${plan.assumptions_ledger.length} assumptions awaiting approval` });
     } catch (e) {
@@ -740,8 +1061,14 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("autofill-run-btn").addEventListener("click", createAndRunProject);
   document.getElementById("approve-run-btn").addEventListener("click", async () => {
     document.getElementById("assumptions-card").hidden = true;
-    await createAndRunProject();
+    if (state.awaiting) {
+      await approveAwaitingRun();
+    } else {
+      await createAndRunProject();
+    }
   });
+  document.getElementById("stop-run-btn").addEventListener("click", stopActiveRun);
+  document.getElementById("resume-run-btn").addEventListener("click", resumePausedRun);
 
   document.getElementById("gen-spec-btn").addEventListener("click", async () => {
     if (!state.activeProjectId) return;

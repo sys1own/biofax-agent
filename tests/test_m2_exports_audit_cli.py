@@ -142,8 +142,9 @@ def test_chassis_without_growth_model_never_200_then_fail(tmp_path: Path, chassi
     run = h.client.post("/api/v1/runs", json={"project_id": pid, "budget_cap_usd": 0.5, "assumptions_approved": True})
     assert run.status_code == 200, run.text
     final = h.wait(run.json()["run_id"])
+    if final["status"] == "AWAITING_ASSUMPTIONS":
+        final = h.wait(h.approve(run.json()["run_id"], final))
     assert final["status"] in {"RUN_COMPLETED", "CERTIFIED_FEASIBLE", "INCONCLUSIVE_UNVERIFIED"}, final
-    assert final["status"] != "RUN_FAILED"
 
 
 def test_certified_results_and_dossier_carry_pathway_only_scope(certified: tuple[Harness, str]) -> None:

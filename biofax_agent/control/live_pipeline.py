@@ -93,6 +93,17 @@ PROD_EPS = 1e-6
 EmitFn = Callable[[str, dict[str, Any]], None]
 
 
+class _ReplayedProposal:
+    """Stand-in for an already-settled Stage-B candidate recovered from a checkpoint (zero new cost or tokens)."""
+
+    usages: tuple[Any, ...] = ()
+    prompt_tokens = cached_tokens = completion_tokens = 0
+    total_cost_usd = 0.0
+
+    def __init__(self, candidate: dict[str, Any]) -> None:
+        self.stage_b_json = candidate
+
+
 class PipelineError(RuntimeError):
     """Explicit fail-closed run error with a stable machine code and an actionable hint."""
 
@@ -101,6 +112,30 @@ class PipelineError(RuntimeError):
         self.code = code
         self.message = message
         self.hint = hint
+
+
+@dataclass
+class RunControl:
+    """Cooperative run controls: stop token, checkpoint resume, and the user's explicit assumption approvals."""
+
+    cancel: Callable[[], bool] = lambda: False  # noqa: E731
+    resume: bool = False
+    approved_digests: frozenset[str] = frozenset()  # digests of LLM_INFERRED assumption ledgers the user approved
+    approve_all: bool = False  # explicit CLI opt-in (--accept-inferred-assumptions); recorded in the outcome
+    inherited: dict[str, Any] | None = None  # parent project's refutations / refuted signatures (Iterate revisions)
+
+
+class RunInterrupted(Exception):
+    """A run that stopped cleanly at a checkpoint (user stop, or waiting for assumption approval). Never an error."""
+
+    def __init__(self, kind: str, payload: dict[str, Any]) -> None:
+        super().__init__(kind)
+        self.kind = kind  # "stopped" | "awaiting_assumptions"
+        self.payload = payload
+
+
+def inferred_assumptions_digest(ledger: list[dict[str, Any]]) -> str:
+    return seal_jcs(SealTag.RUN_MANIFEST, {"kind": "llm_inferred_assumptions", "ledger": ledger})
 
 
 @dataclass(frozen=True)
@@ -172,6 +207,7 @@ class RunOutcome:
     tokens: dict[str, int] = field(default_factory=dict)
     exploratory_notes: list[str] = field(default_factory=list)
     stop_reason: str = ""
+    assumption_approval: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -331,7 +367,8 @@ class LiveVerificationPipeline:
         )
 
     # --------------------------------------------------------------------------------- main entry
-    def run(self, lock: RunLock) -> RunOutcome:
+    def run(self, lock: RunLock, control: RunControl | None = None) -> RunOutcome:
+        control = control or RunControl()
         init_seal = lock.seal()
         packs_seal = self.loader.lock.aggregate_blake3
         gem = self.loader.load_chassis_gem(lock.chassis_profile)
@@ -426,9 +463,44 @@ class LiveVerificationPipeline:
         active_rss: RepairSufficientState | None = None
         prev_node: str | None = None
         tokens = {"prompt": 0, "cached": 0, "completion": 0}
+        start_cycle = 0
+        pending: dict[str, Any] | None = None
+        if control.inherited and not control.resume:
+            n_inh = ledger.inherit(control.inherited.get("refutations", []), str(control.inherited.get("parent_project_id", "parent")))
+            seen_sigs = list(control.inherited.get("seen_signatures", []))
+            ledger.ban_signatures(seen_sigs)
+            self._step("Understand", "completed", f"Inherited {n_inh} sealed refutation(s) and {len(seen_sigs)} refuted signature(s) from the parent revision", 0)
+        if control.resume:
+            cp = self.db.latest_checkpoint()
+            st = (cp or {}).get("payload", {}).get("resume_state")
+            if cp is None or st is None or cp.get("mode") == "CERTIFY":
+                raise PipelineError(
+                    "NOTHING_TO_RESUME", "The workspace has no resumable checkpoint (no run, or it already certified).",
+                    "Start a new run instead.",
+                )
+            history, seen_sigs = list(st["history"]), list(st["seen_sigs"])
+            active_rss = RepairSufficientState(**st["active_rss"]) if st.get("active_rss") else None
+            outcome.cycle_log, outcome.refutations = list(st["cycle_log"]), list(st["refutations"])
+            tokens = dict(st["tokens"])
+            start_cycle, pending = int(st["next_cycle"]), st.get("pending")
+            ledger.ban_signatures(seen_sigs)
+            outcome.cycles = start_cycle
+            self._step("Understand", "completed", f"Resumed from checkpoint: continuing at CEGIS cycle {start_cycle + 1}/{lock.max_cycles}", 0)
+            if start_cycle >= lock.max_cycles and pending is None:
+                raise PipelineError("NOTHING_TO_RESUME", "All CEGIS cycles of the lock were already used.", "Start a new run instead.")
 
-        for cycle in range(lock.max_cycles):
+        def snapshot(next_cycle: int, pend: dict[str, Any] | None = None, sigs: list[str] | None = None) -> dict[str, Any]:
+            return {
+                "next_cycle": next_cycle, "pending": pend, "history": history, "seen_sigs": list(seen_sigs if sigs is None else sigs),
+                "active_rss": active_rss.model_dump(mode="json") if active_rss is not None else None,
+                "cycle_log": outcome.cycle_log, "refutations": outcome.refutations, "tokens": tokens,
+            }
+
+        for cycle in range(start_cycle, lock.max_cycles):
             outcome.cycles = cycle + 1
+            if control.cancel():
+                self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, pending)})
+                raise RunInterrupted("stopped", {"cycle": cycle, "reason": "stop requested between cycles"})
             brief = compiler.compile(cycle, world, active_rss)
             user = build_stage_a_user(
                 brief.block_b_epoch_world_model, brief.block_c_active_rss, cycle, lock.max_cycles, render_history(history)
@@ -437,12 +509,17 @@ class LiveVerificationPipeline:
             # ---- Stage 3: Propose (live LLM, metered) -----------------------------------------
             self._step("Propose", "active", f"Reasoning -> JSON projection (cycle {cycle + 1}/{lock.max_cycles})", cycle + 1)
             try:
-                res = provider.two_stage_json(
-                    system=brief.block_a_immutable,
-                    user=user,
-                    stage_b_instruction=STAGE_B_INSTRUCTION,
-                    cycle=cycle,
-                )
+                if pending is not None:  # a candidate that was already paid for before the pause: re-evaluate, never re-buy
+                    res = _ReplayedProposal(pending["candidate"])
+                    pending = None
+                    self._step("Propose", "completed", "Replayed the already-settled candidate from the checkpoint (no new LLM call)", cycle + 1)
+                else:
+                    res = provider.two_stage_json(
+                        system=brief.block_a_immutable,
+                        user=user,
+                        stage_b_instruction=STAGE_B_INSTRUCTION,
+                        cycle=cycle,
+                    )
             except ProviderError as exc:
                 if exc.code == "BUDGET_EXHAUSTED" and gov.spent_usd > 0:
                     outcome.stop_reason = f"budget exhausted after {cycle} cycle(s): {exc.message}"
@@ -453,14 +530,18 @@ class LiveVerificationPipeline:
             tokens["prompt"] += res.prompt_tokens
             tokens["cached"] += res.cached_tokens
             tokens["completion"] += res.completion_tokens
-            self._step(
-                "Propose",
-                "completed",
-                f"{', '.join(sorted({u.model for u in res.usages}))}: {res.prompt_tokens + res.completion_tokens} tokens "
-                f"({res.cached_tokens} cached), ${res.total_cost_usd:.5f}; settled total ${gov.spent_usd:.5f}",
-                cycle + 1,
-            )
+            if res.usages:
+                self._step(
+                    "Propose",
+                    "completed",
+                    f"{', '.join(sorted({u.model for u in res.usages}))}: {res.prompt_tokens + res.completion_tokens} tokens "
+                    f"({res.cached_tokens} cached), ${res.total_cost_usd:.5f}; settled total ${gov.spent_usd:.5f}",
+                    cycle + 1,
+                )
             self._telemetry(gov, cycle + 1, lock, meta, 0.0)
+            if control.cancel():  # the paid candidate is parked in the checkpoint so a resume evaluates it for free
+                self.db.save_checkpoint(cycle, "STOPPED", 0.0, {"resume_state": snapshot(cycle, {"candidate": res.stage_b_json})})
+                raise RunInterrupted("stopped", {"cycle": cycle, "reason": "stop requested after Propose"})
 
             node_id = f"cand_{cycle}"
             sig_placeholder = seal_jcs(SealTag.CYCLE_BRIEF, res.stage_b_json)[:16]
@@ -470,12 +551,19 @@ class LiveVerificationPipeline:
             try:
                 self._evaluate_candidate(
                     cycle, lock, res.stage_b_json, species_index, gem, gam, ngam, init_seal, packs_seal,
-                    envelope_ceiling, native_product, ledger, seen_sigs, meta, outcome, gov,
+                    envelope_ceiling, native_product, ledger, seen_sigs, meta, outcome, gov, control,
                 )
+            except RunInterrupted as ri:
+                if ri.kind == "awaiting_assumptions":  # park the settled candidate; its signature is re-registered on replay
+                    self.db.save_checkpoint(
+                        cycle, "AWAITING_ASSUMPTIONS", 0.0,
+                        {"resume_state": snapshot(cycle, {"candidate": res.stage_b_json}, seen_sigs[:-1]), "awaiting": ri.payload},
+                    )
+                raise
             except _CycleFailure as fail:
                 cert_note = ""
                 if fail.cert is not None:
-                    ledger.record(f"cert_c{cycle}", fail.cert, signature=seen_sigs[-1] if seen_sigs else None)
+                    ledger.record(f"cert_c{cycle + 1}", fail.cert, signature=seen_sigs[-1] if seen_sigs else None)
                     outcome.refutations.append(
                         {"cycle": cycle + 1, "cert_type": fail.cert.cert_type, "seal": fail.cert.seal(), "detail": getattr(fail.cert, "detail", "")}
                     )
@@ -488,7 +576,6 @@ class LiveVerificationPipeline:
                 mode = meta.next_mode(
                     meta.detect_stall(delta_p, same_node_repair=False), True, not gov.can_spend(0.02), False
                 )
-                self.db.save_checkpoint(cycle, mode.value, delta_p, {"stage": fail.stage, "reasons": fail.reasons[:6]})
                 history.append(
                     {
                         "cycle": cycle + 1,
@@ -500,6 +587,10 @@ class LiveVerificationPipeline:
                 )
                 outcome.cycle_log.append(
                     {"cycle": cycle + 1, "status": "REFUTED", "stage": fail.stage, "reasons": fail.reasons[:6], "cost_usd": round(res.total_cost_usd, 6)}
+                )
+                self.db.save_checkpoint(
+                    cycle, mode.value, delta_p,
+                    {"stage": fail.stage, "reasons": fail.reasons[:6], "resume_state": snapshot(cycle + 1)},
                 )
                 self._step(fail.stage, "warning", f"Cycle {cycle + 1} refuted at {fail.stage}: {fail.reasons[0]}{cert_note}", cycle + 1)
                 self._telemetry(gov, cycle + 1, lock, meta, delta_p)
@@ -652,6 +743,7 @@ class LiveVerificationPipeline:
         meta: AdaptiveMetaController,
         outcome: RunOutcome,
         gov: BudgetGovernor,
+        control: RunControl,
     ) -> None:
         c = cycle + 1
         # ---------------------------------------------------------------- Verify (exact, offline)
@@ -871,6 +963,17 @@ class LiveVerificationPipeline:
                 "Evaluate", [f"{g.gate}: {g.detail}" for g in failed],
                 _rss("EPISTEMIC_GATE_FAILURE", [g.gate for g in failed], {}, ["repair_failed_gate_condition"]), rung=4,
             )
+
+        # --------------------------------------------------------------- empirical assumptions gate (I-04)
+        inferred = [a.model_dump(mode="json") for a in table.assumptions_ledger if a.source_tier == "LLM_INFERRED"]
+        if inferred:
+            digest = inferred_assumptions_digest(inferred)
+            if control.approve_all or digest in control.approved_digests:
+                outcome.assumption_approval = {"digest": digest, "by": "cli_flag" if control.approve_all else "user_digest"}
+                self._step("Evaluate", "completed", f"LLM-inferred assumptions approved (digest {digest[:12]})", c)
+            else:
+                self._step("Evaluate", "warning", f"Paused: {len(inferred)} LLM-inferred assumption(s) need explicit approval (digest {digest[:12]})", c)
+                raise RunInterrupted("awaiting_assumptions", {"cycle": cycle, "digest": digest, "assumptions": inferred})
 
         # ------------------------------------------------------------------------ certified outcome
         outcome.verdict = AbsorbingVerdict.CERTIFIED_FEASIBLE.value

@@ -68,3 +68,11 @@ class AuditFailedError(RuntimeError):
         super().__init__(detail)
         self.detail = detail
         self.kind = kind
+
+
+class AssumptionsMismatchError(RuntimeError):
+    """The supplied assumptions_digest does not match the server-held ledger digest (HTTP 409)."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail

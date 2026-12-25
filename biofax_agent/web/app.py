@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from biofax_agent.schemas.errors import (
+    AssumptionsMismatchError,
     AuditFailedError,
     ExportUnsupportedError,
     LiveRunBlockedError,
@@ -53,6 +54,9 @@ def create_app(
             response = JSONResponse(status_code=422, content={"error": exc.code, "detail": exc.reason})
         except LiveRunBlockedError as exc:
             response = JSONResponse(status_code=503, content={"error": exc.code, "detail": exc.message, "hint": exc.hint})
+        except AssumptionsMismatchError as exc:
+            response = JSONResponse(status_code=409, content={"error": "ASSUMPTIONS_DIGEST_MISMATCH", "detail": exc.detail,
+                                                              "hint": "Re-run /plan (or re-open the review card) and approve the current ledger."})
         except AuditFailedError as exc:
             response = JSONResponse(status_code=409, content={"error": "AUDIT_FAILED", "detail": exc.detail, "kind": exc.kind,
                                                               "hint": "Restore the workspace; exports are refused until `biofax audit` passes."})
@@ -132,7 +136,24 @@ def create_app(
             project_id=str(payload["project_id"]),
             budget_cap_usd=cap,
             assumptions_approved=bool(payload.get("assumptions_approved", False)),
+            assumptions_digest=payload.get("assumptions_digest"),
         )
+
+    @app.post("/api/v1/runs/{run_id}/stop", status_code=202)
+    def stop_run(run_id: str) -> dict[str, Any]:
+        return svc.stop_run(run_id)
+
+    @app.post("/api/v1/runs/{run_id}/resume")
+    def resume_run(run_id: str) -> dict[str, Any]:
+        return svc.resume_run(run_id)
+
+    @app.post("/api/v1/runs/{run_id}/approve")
+    def approve_run(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return svc.approve_run(run_id, payload.get("assumptions_digest"))
+
+    @app.post("/api/v1/intents")
+    def run_intent(payload: dict[str, Any]) -> dict[str, Any]:
+        return svc.run_intent(payload)
 
     @app.get("/api/v1/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:
@@ -150,7 +171,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="Run not found")
         cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
         return StreamingResponse(
-            svc.sse.stream(run_id, last_event_id=cursor),
+            svc.sse.stream(
+                run_id, last_event_id=cursor,
+                is_alive=lambda: svc.runs.is_running(run_id), on_orphan=lambda: svc.orphan_terminal(run_id),
+            ),
             headers=SSE_HEADERS,
             media_type="text/event-stream",
         )

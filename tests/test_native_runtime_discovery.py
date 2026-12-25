@@ -193,7 +193,8 @@ def test_server_worker_path_resolves_the_runtime_from_env_with_foreign_cwd(clean
         if st["status"] != "RUNNING":
             break
         time.sleep(0.05)
-    assert st["status"] == "RUN_COMPLETED" and st["result"]["verdict"] == "CERTIFIED_FEASIBLE"  # worker thread used the external binary
+    # the worker thread used the external binary (32-point parity ran) and then paused at the assumptions gate
+    assert st["status"] == "AWAITING_ASSUMPTIONS" and st["result"]["spent_usd"] > 0
 
 
 def test_cli_serve_and_run_accept_cargo_target_dir(clean_env: Path, real_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

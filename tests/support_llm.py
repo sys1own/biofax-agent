@@ -89,7 +89,7 @@ class ScriptedProvider:
         if not self.proposals:
             raise ProviderError("PROVIDER_EMPTY_OUTPUT", "scripted provider has no more proposals")
         data = self.proposals.pop(0)
-        usages = (self._meter("deepseek-reasoner", cycle), self._meter("deepseek-chat", cycle))
+        usages = (self._meter("deepseek-reasoner", cycle + 1), self._meter("deepseek-chat", cycle + 1))  # 1-based CEGIS cycle, like the real provider
         return TwoStageJsonResult(stage_a_text="scripted reasoning", stage_b_json=copy.deepcopy(data), usages=usages)
 
     def fast_json(self, *, system: str, user: str, cycle: int, role: str = "SEARCH", max_tokens: int = 1200) -> tuple[dict[str, Any], CallUsage]:

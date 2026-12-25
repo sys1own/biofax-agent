@@ -69,13 +69,26 @@ class Harness:
         assert r.status_code == 200, r.text
         return str(r.json()["project_id"])
 
-    def run(self, pid: str, cap: float = 0.75, wait: bool = True) -> dict[str, Any]:
+    def run(self, pid: str, cap: float = 0.75, wait: bool = True, approve: bool = True) -> dict[str, Any]:
+        """Start a run. With `approve`, an `awaiting_assumptions` pause is approved with the server digest (explicit user step)."""
         r = self.client.post("/api/v1/runs", json={"project_id": pid, "budget_cap_usd": cap, "assumptions_approved": True})
         assert r.status_code == 200, r.text
         body = r.json()
         if wait:
-            self.wait(body["run_id"])
+            st = self.wait(body["run_id"])
+            if approve and st["status"] == "AWAITING_ASSUMPTIONS":
+                ap = self.client.post(f"/api/v1/runs/{body['run_id']}/approve", json={"assumptions_digest": st["result"]["digest"]})
+                assert ap.status_code == 200, ap.text
+                body = {**body, "paused_run_id": body["run_id"], "run_id": ap.json()["run_id"]}
+                self.wait(body["run_id"])
         return body
+
+    def approve(self, run_id: str, status: dict[str, Any]) -> str:
+        """Explicit user step: approve the LLM-inferred assumptions the paused run is waiting on; returns the resumed run id."""
+        assert status["status"] == "AWAITING_ASSUMPTIONS", status
+        ap = self.client.post(f"/api/v1/runs/{run_id}/approve", json={"assumptions_digest": status["result"]["digest"]})
+        assert ap.status_code == 200, ap.text
+        return str(ap.json()["run_id"])
 
     def wait(self, run_id: str, timeout: float = 60.0) -> dict[str, Any]:
         end = time.time() + timeout
@@ -115,12 +128,15 @@ def test_run_is_asynchronous_and_executes_real_cegis_not_placeholders(repair_har
     r = h.client.post("/api/v1/runs", json={"project_id": pid, "budget_cap_usd": 0.75, "assumptions_approved": True}).json()
     assert time.time() - t0 < 5.0
     assert r["status"] == "RUNNING" and "verdict" not in r  # the POST no longer returns a canned verdict
-    st = h.wait(r["run_id"])
+    paused = h.wait(r["run_id"])
+    assert paused["status"] == "AWAITING_ASSUMPTIONS"  # certification is blocked until the inferred priors are approved
+    assert h.client.get(f"/api/v1/projects/{pid}").json().get("dossier_md", "") == ""  # nothing certified yet
+    st = h.wait(h.approve(r["run_id"], paused))
     assert st["status"] == "RUN_COMPLETED"
     assert st["result"]["verdict"] == "CERTIFIED_FEASIBLE"
     assert st["result"]["cycles"] == 3  # two genuine refutations, then a certified repair
     assert st["result"]["spent_usd"] > 0.0
-    assert len(h.providers[0].calls) == 3  # the proposer was actually consulted every cycle
+    assert sum(len(p.calls) for p in h.providers) == 3  # consulted once per cycle; the approval replay buys nothing
 
     proj = h.client.get(f"/api/v1/projects/{pid}").json()
     dossier = proj["dossier_md"]
@@ -280,7 +296,7 @@ def test_second_run_while_active_conflicts(tmp_path: Path) -> None:
         if client.get(f"/api/v1/runs/{rid}").json()["status"] != "RUNNING":
             break
         time.sleep(0.05)
-    assert client.get(f"/api/v1/runs/{rid}").json()["status"] == "RUN_COMPLETED"
+    assert client.get(f"/api/v1/runs/{rid}").json()["status"] == "AWAITING_ASSUMPTIONS"
 
 
 # --------------------------------------------------------------------------------------------- fail closed
@@ -433,7 +449,10 @@ def test_plan_with_flash_is_a_real_metered_call_with_sourced_ledger(tmp_path: Pa
 
     bad = Harness(tmp_path / "b", [], fast_payload={**payload, "target_product": "unobtainium"})
     r = bad.client.post("/api/v1/plan", json={"chassis_profile": "ecoli_iML1515", "directive": "anaerobic glucose to ethanol"})
-    assert r.status_code == 400 and "sealed vocabulary" in r.json()["detail"]
+    body = r.json()  # fail closed: no digest/ledger to approve, but concrete sealed-species choices to click
+    assert r.status_code == 200 and body["status"] == "NEEDS_CLARIFICATION" and "assumptions_digest" not in body
+    clar = body["clarifications"][0]
+    assert clar["field"] == "target_product" and clar["options"] and all({"symbol", "label"} <= set(o) for o in clar["options"])
 
 
 # ------------------------------------------------------------------------------------------- CLI wiring
