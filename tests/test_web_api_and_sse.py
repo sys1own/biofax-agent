@@ -197,3 +197,36 @@ def test_probe_parity_audit_exports_and_trash_undo(tmp_path: Path) -> None:
     assert all(p["project_id"] != pid for p in client.get("/api/v1/projects").json())
     client.post(f"/api/v1/projects/{pid}/undo-trash")
     assert any(p["project_id"] == pid for p in client.get("/api/v1/projects").json())
+
+
+def test_step_log_sse_replay_and_project_hydration(tmp_path: Path) -> None:
+    app = create_app(projects_dir=tmp_path / "projects")
+    client = TestClient(app)
+
+    proj = client.post(
+        "/api/v1/projects",
+        json={"name": "Live Telemetry Route", "chassis_profile": "ecoli_iML1515", "directive": "Ethanol"},
+    ).json()
+    pid = proj["project_id"]
+    run = client.post("/api/v1/runs", json={"project_id": pid, "budget_cap_usd": 2.0, "assumptions_approved": True}).json()
+    run_id = run["run_id"]
+
+    # Hydrated recent_logs on project detail endpoint
+    detail = client.get(f"/api/v1/projects/{pid}").json()
+    logs = detail.get("recent_logs", [])
+    assert len(logs) == 7
+    assert [entry["stage"] for entry in logs] == [
+        "Understand", "Diagnose", "Propose", "Verify", "Integrate", "Simulate", "Evaluate",
+    ]
+    event_ids = [entry["event_id"] for entry in logs]
+    assert event_ids == sorted(event_ids) and len(set(event_ids)) == 7
+
+    # SSE Last-Event-ID replay omits already-seen events (zero duplicates)
+    midpoint_id = event_ids[3]
+    with client.stream("GET", f"/api/v1/runs/{run_id}/events", headers={"Last-Event-ID": str(midpoint_id)}) as resp:
+        assert resp.status_code == 200
+        body = "".join(resp.iter_text())
+    replayed_ids = [int(line.split(":", 1)[1].strip()) for line in body.splitlines() if line.startswith("id:")]
+    assert replayed_ids and all(eid > midpoint_id for eid in replayed_ids)
+    assert len(replayed_ids) == len(set(replayed_ids))
+

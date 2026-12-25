@@ -1,10 +1,158 @@
 "use strict";
 
+const STAGES = ["Understand", "Diagnose", "Propose", "Verify", "Integrate", "Simulate", "Evaluate"];
+
 const state = {
   projects: [],
   activeProjectId: null,
   lastTrashedId: null,
+  seenLogIds: new Set(),
+  logCount: 0,
+  elapsedTimer: null,
+  elapsedStartMs: 0,
+  eventSource: null,
 };
+
+function nowHms() {
+  return new Date().toISOString().slice(11, 19);
+}
+
+function setStageProgress(activeStage, allDone = false) {
+  const nodes = Array.from(document.querySelectorAll("#cegis-nodes .cegis-node"));
+  const conns = Array.from(document.querySelectorAll("#cegis-nodes .cegis-conn"));
+  const idx = STAGES.indexOf(activeStage);
+  nodes.forEach((n, i) => {
+    n.classList.remove("done", "active");
+    if (allDone || (idx >= 0 && i < idx)) n.classList.add("done");
+    else if (idx >= 0 && i === idx) n.classList.add("active");
+  });
+  conns.forEach((c, i) => {
+    c.classList.remove("done", "incoming");
+    if (allDone || (idx >= 0 && i < idx - 1)) c.classList.add("done");
+    else if (idx > 0 && i === idx - 1) c.classList.add("incoming");
+  });
+}
+
+function setProcessingState(active, stage = "Verify", phaseText = null) {
+  const strip = document.getElementById("cegis-strip");
+  const statusEl = document.getElementById("processing-status");
+  const phaseEl = document.getElementById("processing-phase");
+  const clockEl = document.getElementById("elapsed-clock");
+  const logDot = document.getElementById("live-log-dot");
+  if (!strip) return;
+
+  strip.dataset.processing = active ? "true" : "false";
+  strip.classList.toggle("is-processing", Boolean(active));
+  if (statusEl) statusEl.hidden = !active;
+  if (logDot) logDot.hidden = !active;
+
+  if (active) {
+    setStageProgress(stage, false);
+    if (phaseEl) phaseEl.textContent = phaseText || `PROCESSING · ${stage.toUpperCase()}`;
+    if (!state.elapsedTimer) {
+      state.elapsedStartMs = Date.now();
+      const tick = () => {
+        const secs = Math.floor((Date.now() - state.elapsedStartMs) / 1000);
+        const mm = String(Math.floor(secs / 60)).padStart(2, "0");
+        const ss = String(secs % 60).padStart(2, "0");
+        if (clockEl) clockEl.textContent = `${mm}:${ss}`;
+      };
+      tick();
+      state.elapsedTimer = window.setInterval(tick, 1000);
+    }
+  } else {
+    if (state.elapsedTimer) {
+      window.clearInterval(state.elapsedTimer);
+      state.elapsedTimer = null;
+    }
+  }
+}
+
+function clearLiveLogs() {
+  state.seenLogIds.clear();
+  state.logCount = 0;
+  const box = document.getElementById("live-log-entries");
+  if (box) box.innerHTML = '<div class="log-idle">Idle &mdash; run a pathway or command to stream verified step milestones.</div>';
+  const cnt = document.getElementById("live-log-count");
+  if (cnt) cnt.textContent = "0 steps";
+}
+
+function appendLogEntry(entry) {
+  const box = document.getElementById("live-log-entries");
+  if (!box) return;
+  const dedupKey = entry.event_id != null ? `sse:${entry.event_id}` : null;
+  if (dedupKey && state.seenLogIds.has(dedupKey)) return;
+  if (dedupKey) state.seenLogIds.add(dedupKey);
+
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 28;
+  const idle = box.querySelector(".log-idle");
+  if (idle) idle.remove();
+
+  const status = entry.status || "completed";
+  const iconMap = { completed: "\u2713", active: "\u25CF", proof: "\u25C6", warning: "\u25B2", error: "\u2715" };
+
+  const row = document.createElement("div");
+  row.className = `log-row status-${status}`;
+  if (entry.event_id != null) row.dataset.eventId = String(entry.event_id);
+
+  const ts = document.createElement("span");
+  ts.className = "log-ts";
+  ts.textContent = entry.timestamp || nowHms();
+
+  const ic = document.createElement("span");
+  ic.className = "log-icon";
+  ic.textContent = iconMap[status] || "\u2022";
+
+  const st = document.createElement("span");
+  st.className = "log-stage";
+  st.textContent = String(entry.stage || "SYSTEM").toUpperCase();
+
+  const msg = document.createElement("span");
+  msg.className = "log-msg";
+  msg.textContent = entry.message || "";
+
+  row.append(ts, ic, st, msg);
+  box.appendChild(row);
+
+  state.logCount += 1;
+  const cnt = document.getElementById("live-log-count");
+  if (cnt) cnt.textContent = `${state.logCount} ${state.logCount === 1 ? "step" : "steps"}`;
+
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function subscribeRunEvents(runId) {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+  const es = new EventSource(`/api/v1/runs/${runId}/events`);
+  state.eventSource = es;
+  es.addEventListener("step_log", (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      const eid = ev.lastEventId ? Number(ev.lastEventId) : data.event_id;
+      appendLogEntry({ ...data, event_id: eid });
+      if (data.stage && STAGES.includes(data.stage)) {
+        setProcessingState(true, data.stage);
+      }
+    } catch {
+      // ignore malformed event
+    }
+  });
+  es.addEventListener("run_completed", () => {
+    setStageProgress("Evaluate", true);
+    setProcessingState(false);
+    es.close();
+    state.eventSource = null;
+  });
+  es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED) {
+      setProcessingState(false);
+      state.eventSource = null;
+    }
+  };
+}
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -145,6 +293,11 @@ async function selectProject(projectId) {
   document.getElementById("spec-render").innerHTML = renderMarkdownWithKatex(proj.metabolic_spec_md || "*Click Generate / Refresh Spec*");
   document.getElementById("log-render").textContent = proj.progress_log_md || "No log entries yet.";
   renderParetoChart(proj.pareto_points);
+  clearLiveLogs();
+  if (Array.isArray(proj.recent_logs) && proj.recent_logs.length) {
+    for (const entry of proj.recent_logs) appendLogEntry(entry);
+    setStageProgress("Evaluate", true);
+  }
   await runAudit();
   await refreshProjects();
 }
@@ -165,11 +318,17 @@ async function runProbe() {
   if (!state.activeProjectId) return;
   const glc = parseFloat(document.getElementById("probe-glc").value || "10.0");
   const mu = parseFloat(document.getElementById("probe-mu").value || "0.2");
-  const res = await api(`/api/v1/projects/${state.activeProjectId}/probe`, {
-    method: "POST",
-    body: JSON.stringify({ glucose_uptake: glc, mu_min: mu }),
-  });
-  document.getElementById("probe-output").textContent = JSON.stringify(res, null, 2);
+  setProcessingState(true, "Simulate", "PROBING · ZERO-TOKEN");
+  try {
+    const res = await api(`/api/v1/projects/${state.activeProjectId}/probe`, {
+      method: "POST",
+      body: JSON.stringify({ glucose_uptake: glc, mu_min: mu }),
+    });
+    document.getElementById("probe-output").textContent = JSON.stringify(res, null, 2);
+    appendLogEntry({ stage: "PROBE", status: "completed", message: `Zero-token probe: v_prod_max=${res.v_prod_max}, MDF=${res.mdf_kj_mol} kJ/mol` });
+  } finally {
+    setProcessingState(false);
+  }
 }
 
 function switchTab(name) {
@@ -213,25 +372,36 @@ async function handleSlashCommand(raw) {
 
 async function createAndRunProject() {
   const cap = parseFloat(document.getElementById("budget-cap").value || "2.5");
-  const proj = await api("/api/v1/projects", {
-    method: "POST",
-    body: JSON.stringify({
-      name: document.getElementById("proj-name").value,
-      chassis_profile: document.getElementById("chassis-select").value,
-      directive: document.getElementById("directive-input").value,
-    }),
-  });
-  await api("/api/v1/runs", {
-    method: "POST",
-    body: JSON.stringify({
-      project_id: proj.project_id,
-      budget_cap_usd: cap,
-      assumptions_approved: true,
-    }),
-  });
-  document.getElementById("telemetry-cycles").textContent = "Cycle 1";
-  document.getElementById("telemetry-spend").textContent = `$0.00 / $${cap.toFixed(2)}`;
-  await selectProject(proj.project_id);
+  clearLiveLogs();
+  setProcessingState(true, "Understand", "PROCESSING · UNDERSTAND");
+  try {
+    const proj = await api("/api/v1/projects", {
+      method: "POST",
+      body: JSON.stringify({
+        name: document.getElementById("proj-name").value,
+        chassis_profile: document.getElementById("chassis-select").value,
+        directive: document.getElementById("directive-input").value,
+      }),
+    });
+    const run = await api("/api/v1/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        project_id: proj.project_id,
+        budget_cap_usd: cap,
+        assumptions_approved: true,
+      }),
+    });
+    if (run.run_id) subscribeRunEvents(run.run_id);
+    if (Array.isArray(run.recent_logs)) {
+      for (const entry of run.recent_logs) appendLogEntry(entry);
+    }
+    document.getElementById("telemetry-cycles").textContent = "Cycle 1";
+    document.getElementById("telemetry-spend").textContent = `$0.00 / $${cap.toFixed(2)}`;
+    setStageProgress("Evaluate", true);
+    await selectProject(proj.project_id);
+  } finally {
+    setProcessingState(false);
+  }
 }
 
 window.addEventListener("DOMContentLoaded", async () => {
@@ -269,24 +439,39 @@ window.addEventListener("DOMContentLoaded", async () => {
     await refreshProjects();
   });
 
+  document.getElementById("live-log-toggle").addEventListener("click", () => {
+    const box = document.getElementById("live-log-box");
+    const btn = document.getElementById("live-log-toggle");
+    const collapsed = box.classList.toggle("collapsed");
+    btn.textContent = collapsed ? "Expand" : "Collapse";
+    btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  });
+
   document.getElementById("plan-flash-btn").addEventListener("click", async () => {
-    const plan = await api("/api/v1/plan", {
-      method: "POST",
-      body: JSON.stringify({
-        chassis_profile: document.getElementById("chassis-select").value,
-        aeration_regime: document.getElementById("aeration-regime").value,
-        feedstock: document.getElementById("feedstock-input").value,
-        target_product: document.getElementById("target-product").value,
-        mu_min: parseFloat(document.getElementById("mu-min").value || "0.2"),
-        directive: document.getElementById("directive-input").value,
-        budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "2.5"),
-      }),
-    });
-    const ul = document.getElementById("assumptions-list");
-    ul.innerHTML = plan.assumptions_ledger
-      .map((a) => `<li><code>${a.key}</code> = ${a.value} (${a.source_tier})</li>`)
-      .join("");
-    document.getElementById("assumptions-card").hidden = false;
+    setProcessingState(true, "Understand", "PLANNING · FLASH");
+    appendLogEntry({ stage: "PLANNER", status: "active", message: "Running Plan with Flash 6-field preflight..." });
+    try {
+      const plan = await api("/api/v1/plan", {
+        method: "POST",
+        body: JSON.stringify({
+          chassis_profile: document.getElementById("chassis-select").value,
+          aeration_regime: document.getElementById("aeration-regime").value,
+          feedstock: document.getElementById("feedstock-input").value,
+          target_product: document.getElementById("target-product").value,
+          mu_min: parseFloat(document.getElementById("mu-min").value || "0.2"),
+          directive: document.getElementById("directive-input").value,
+          budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "2.5"),
+        }),
+      });
+      const ul = document.getElementById("assumptions-list");
+      ul.innerHTML = plan.assumptions_ledger
+        .map((a) => `<li><code>${a.key}</code> = ${a.value} (${a.source_tier})</li>`)
+        .join("");
+      document.getElementById("assumptions-card").hidden = false;
+      appendLogEntry({ stage: "PLANNER", status: "warning", message: `Assumptions ledger ready (${plan.assumptions_ledger.length} entries awaiting approval)` });
+    } finally {
+      setProcessingState(false);
+    }
   });
 
   document.getElementById("autofill-run-btn").addEventListener("click", createAndRunProject);

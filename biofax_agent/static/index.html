@@ -64,27 +64,47 @@
     </aside>
 
     <section class="workspace">
-      <!-- 7-Stage CEGIS Run Strip -->
-      <div class="card cegis-strip" aria-label="CEGIS Verification Pipeline">
-        <div class="cegis-nodes" id="cegis-nodes">
-          <div class="cegis-node done" data-stage="Understand"><span class="node-dot"></span><span class="node-label">Understand</span></div>
-          <div class="cegis-conn done"></div>
-          <div class="cegis-node done" data-stage="Diagnose"><span class="node-dot"></span><span class="node-label">Diagnose</span></div>
-          <div class="cegis-conn done"></div>
-          <div class="cegis-node done" data-stage="Propose"><span class="node-dot"></span><span class="node-label">Propose</span></div>
-          <div class="cegis-conn done"></div>
-          <div class="cegis-node active" data-stage="Verify"><span class="node-dot"></span><span class="node-label">Verify</span></div>
-          <div class="cegis-conn"></div>
-          <div class="cegis-node" data-stage="Integrate"><span class="node-dot"></span><span class="node-label">Integrate</span></div>
-          <div class="cegis-conn"></div>
-          <div class="cegis-node" data-stage="Simulate"><span class="node-dot"></span><span class="node-label">Simulate</span></div>
-          <div class="cegis-conn"></div>
-          <div class="cegis-node" data-stage="Evaluate"><span class="node-dot"></span><span class="node-label">Evaluate</span></div>
+      <!-- 7-Stage CEGIS Run Strip + Docked Live Processing Log -->
+      <div id="cegis-strip" class="card cegis-strip" data-processing="false" aria-label="CEGIS Verification Pipeline">
+        <div class="cegis-top-row">
+          <div class="cegis-nodes" id="cegis-nodes">
+            <div class="cegis-node done" data-stage="Understand"><span class="node-dot"></span><span class="node-label">Understand</span></div>
+            <div class="cegis-conn done"></div>
+            <div class="cegis-node done" data-stage="Diagnose"><span class="node-dot"></span><span class="node-label">Diagnose</span></div>
+            <div class="cegis-conn done"></div>
+            <div class="cegis-node done" data-stage="Propose"><span class="node-dot"></span><span class="node-label">Propose</span></div>
+            <div class="cegis-conn done"></div>
+            <div class="cegis-node active" data-stage="Verify"><span class="node-dot"></span><span class="node-label">Verify</span></div>
+            <div class="cegis-conn"></div>
+            <div class="cegis-node" data-stage="Integrate"><span class="node-dot"></span><span class="node-label">Integrate</span></div>
+            <div class="cegis-conn"></div>
+            <div class="cegis-node" data-stage="Simulate"><span class="node-dot"></span><span class="node-label">Simulate</span></div>
+            <div class="cegis-conn"></div>
+            <div class="cegis-node" data-stage="Evaluate"><span class="node-dot"></span><span class="node-label">Evaluate</span></div>
+          </div>
+          <div class="cegis-telemetry">
+            <span id="processing-status" class="processing-status mono" hidden>
+              <span class="pulse-dot"></span>
+              <span id="processing-phase">PROCESSING</span>
+              <span id="elapsed-clock">00:00</span>
+            </span>
+            <span id="telemetry-mode" class="telemetry-pill mono">MODE: EXPLORE</span>
+            <span id="telemetry-cycles" class="telemetry-metric mono">Cycle 0</span>
+            <span id="telemetry-spend" class="telemetry-metric mono">$0.00 / $2.50</span>
+          </div>
         </div>
-        <div class="cegis-telemetry">
-          <span id="telemetry-mode" class="telemetry-pill mono">MODE: EXPLORE</span>
-          <span id="telemetry-cycles" class="telemetry-metric mono">Cycle 0</span>
-          <span id="telemetry-spend" class="telemetry-metric mono">$0.00 / $2.50</span>
+        <div id="live-log-box" class="live-log-box">
+          <div class="live-log-head">
+            <div class="live-log-title">
+              <span id="live-log-dot" class="live-log-dot" hidden></span>
+              <span class="micro-label">Processing Log</span>
+              <span id="live-log-count" class="log-count-badge mono">0 steps</span>
+            </div>
+            <button id="live-log-toggle" type="button" class="btn-ghost btn-xs" aria-expanded="true">Collapse</button>
+          </div>
+          <div id="live-log-entries" class="live-log-entries mono">
+            <div class="log-idle">Idle &mdash; run a pathway or command to stream verified step milestones.</div>
+          </div>
         </div>
       </div>
 

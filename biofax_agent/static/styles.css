@@ -10,6 +10,11 @@
   --border-teal: rgba(45, 212, 191, 0.40);
   --specular: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 
+  --glow-teal-ambient: 0 0 0 1px rgba(45, 212, 191, 0.10), 0 4px 18px -4px rgba(45, 212, 191, 0.065);
+  --glow-teal-hover: 0 0 0 1px rgba(45, 212, 191, 0.24), 0 6px 22px -4px rgba(45, 212, 191, 0.12);
+  --glow-teal-focus: 0 0 0 2px rgba(45, 212, 191, 0.22), 0 0 16px rgba(45, 212, 191, 0.13);
+  --glow-teal-subtle-inset: inset 0 1px 0 rgba(45, 212, 191, 0.08);
+
   --teal-solid: #14B8A6;
   --teal-hover: #18C9B5;
   --teal-bright: #2DD4BF;
@@ -46,6 +51,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: var(--bg-well); }
@@ -95,7 +101,8 @@ body {
   height: 56px;
   padding: 0 18px;
   background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid rgba(45, 212, 191, 0.14);
+  box-shadow: 0 1px 12px rgba(45, 212, 191, 0.04);
   gap: 16px;
 }
 
@@ -248,12 +255,13 @@ body {
   gap: 8px;
   transition: background 150ms ease, border-color 150ms ease;
 }
-.projects-list li:hover { background: var(--bg-elevated); border-color: var(--border-strong); }
+.projects-list li:hover { background: var(--bg-elevated); border-color: var(--border-strong); box-shadow: var(--glow-teal-hover); }
 .projects-list li.selected {
   border-left-color: var(--teal-bright);
   background: linear-gradient(90deg, rgba(45, 212, 191, 0.07), var(--bg-card) 60%);
   border-color: var(--border-strong);
   border-left-width: 3px;
+  box-shadow: var(--glow-teal-ambient), var(--glow-teal-subtle-inset);
 }
 .proj-meta { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .proj-meta strong { font-size: 12.5px; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 170px; }
@@ -301,7 +309,8 @@ body {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   padding: 14px 16px;
-  box-shadow: var(--specular);
+  box-shadow: var(--glow-teal-ambient), var(--glow-teal-subtle-inset);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 .card-head {
   display: flex;
@@ -318,16 +327,40 @@ body {
 }
 .title-sub { font-weight: 400; color: var(--text-muted); font-size: 12px; margin-left: 6px; }
 
-/* 7-Stage CEGIS Strip */
+/* 7-Stage CEGIS Strip + Active Turquoise Pulse + Docked Live Log */
+@keyframes biofax-stage-pulse {
+  0%, 100% {
+    border-color: rgba(45, 212, 191, 0.30);
+    box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.22), 0 0 14px rgba(45, 212, 191, 0.09);
+  }
+  50% {
+    border-color: rgba(45, 212, 191, 0.62);
+    box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.45), 0 0 24px rgba(45, 212, 191, 0.22), inset 0 0 12px rgba(45, 212, 191, 0.05);
+  }
+}
+
+@keyframes biofax-node-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(45, 212, 191, 0.45); }
+  50% { box-shadow: 0 0 0 5px rgba(45, 212, 191, 0.18), 0 0 10px rgba(45, 212, 191, 0.55); }
+}
+
 .cegis-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px;
+}
+.cegis-strip.is-processing {
+  animation: biofax-stage-pulse 2.6s ease-in-out infinite;
+}
+.cegis-top-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 16px;
-  padding: 10px 16px;
   flex-wrap: wrap;
 }
-.cegis-nodes { display: flex; align-items: center; gap: 0; flex-wrap: nowrap; overflow-x: auto; }
+.cegis-nodes { display: flex; align-items: center; gap: 0; flex-wrap: nowrap; overflow-x: auto; padding: 3px 2px; }
 .cegis-node { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .node-dot {
   width: 9px;
@@ -336,16 +369,117 @@ body {
   background: var(--text-muted);
   border: 1.5px solid var(--bg-card);
   flex: none;
+  transition: background 150ms ease, box-shadow 150ms ease;
 }
 .cegis-node.done .node-dot { background: var(--teal-bright); }
 .cegis-node.active .node-dot { background: var(--text-ice); box-shadow: 0 0 0 2px var(--teal-bright); }
+.cegis-strip.is-processing .cegis-node.active .node-dot { animation: biofax-node-pulse 1.8s ease-in-out infinite; }
 .node-label { font-size: 11px; font-weight: 500; color: var(--text-muted); }
 .cegis-node.done .node-label { color: var(--text-secondary); }
 .cegis-node.active .node-label { color: var(--text-ice); font-weight: 600; }
-.cegis-conn { width: 18px; height: 1px; background: var(--border-strong); margin: 0 6px; flex: none; }
+.cegis-conn { width: 18px; height: 1px; background: var(--border-strong); margin: 0 6px; flex: none; transition: background 150ms ease; }
 .cegis-conn.done { background: var(--teal-solid); }
+.cegis-strip.is-processing .cegis-conn.incoming { background: var(--teal-bright); box-shadow: 0 0 6px rgba(45, 212, 191, 0.55); }
 
-.cegis-telemetry { display: flex; align-items: center; gap: 10px; }
+.cegis-telemetry { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.processing-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--teal-bright);
+  background: rgba(45, 212, 191, 0.14);
+  border: 1px solid var(--border-teal);
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+.pulse-dot, .live-log-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--teal-bright);
+  display: inline-block;
+  flex: none;
+  animation: biofax-node-pulse 1.6s ease-in-out infinite;
+}
+
+.live-log-box {
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.live-log-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(16, 24, 41, 0.55);
+}
+.live-log-title { display: flex; align-items: center; gap: 8px; }
+.log-count-badge {
+  font-size: 10px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.btn-xs { padding: 2px 8px; font-size: 10.5px; }
+.live-log-entries {
+  max-height: 148px;
+  overflow-y: auto;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+.live-log-box.collapsed .live-log-entries { display: none; }
+.live-log-box.collapsed .live-log-head { border-bottom: none; }
+.log-idle { color: var(--text-muted); font-size: 11.5px; padding: 2px 0; }
+.log-row {
+  display: grid;
+  grid-template-columns: 58px 14px 86px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  line-height: 1.4;
+}
+.log-ts { color: var(--text-muted); font-size: 11px; }
+.log-icon { text-align: center; font-weight: 700; }
+.log-row.status-completed .log-icon { color: var(--teal-bright); }
+.log-row.status-active .log-icon { color: var(--teal-bright); }
+.log-row.status-proof .log-icon { color: var(--verdict-proof-fg); }
+.log-row.status-warning .log-icon { color: var(--verdict-warn-fg); }
+.log-row.status-error .log-icon { color: var(--verdict-stall-fg); }
+.log-stage {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  padding: 1px 5px;
+  border-radius: 3px;
+  text-align: center;
+  white-space: nowrap;
+}
+.log-msg { color: #CBD5E1; word-break: break-word; }
+.log-row.status-active .log-msg { color: var(--text-ice); font-weight: 500; }
+
+@media (prefers-reduced-motion: reduce) {
+  .cegis-strip.is-processing {
+    animation: none;
+    border-color: rgba(45, 212, 191, 0.55);
+    box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.35);
+  }
+  .cegis-strip.is-processing .cegis-node.active .node-dot,
+  .pulse-dot,
+  .live-log-dot { animation: none; }
+}
 .telemetry-pill {
   font-size: 10.5px;
   font-weight: 600;
@@ -381,7 +515,7 @@ input, select, textarea {
 input:focus, select:focus, textarea:focus {
   outline: none;
   border-color: var(--border-teal);
-  box-shadow: 0 0 0 2px rgba(45, 212, 191, 0.25);
+  box-shadow: var(--glow-teal-focus);
 }
 textarea { width: 100%; resize: vertical; }
 
@@ -402,13 +536,14 @@ button {
   cursor: pointer;
   transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
 }
-button:hover { background: #1E2B42; border-color: rgba(148, 163, 184, 0.42); }
+button:hover { background: #1E2B42; border-color: rgba(148, 163, 184, 0.42); box-shadow: var(--glow-teal-hover); }
 button.primary {
   background: var(--teal-solid);
   border-color: var(--teal-solid);
   color: var(--teal-ink);
+  box-shadow: var(--glow-teal-ambient);
 }
-button.primary:hover { background: var(--teal-hover); border-color: var(--teal-hover); }
+button.primary:hover { background: var(--teal-hover); border-color: var(--teal-hover); box-shadow: var(--glow-teal-hover); }
 .btn-ghost { background: transparent; border-color: var(--border-strong); color: var(--text-ice); }
 .btn-ghost:hover { background: var(--bg-elevated); }
 .btn-sm { padding: 4px 10px; font-size: 11.5px; }
@@ -600,6 +735,6 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
   border-radius: 6px;
   text-align: left;
 }
-.export-card:hover { background: var(--bg-elevated); border-color: var(--border-teal); }
+.export-card:hover { background: var(--bg-elevated); border-color: var(--border-teal); box-shadow: var(--glow-teal-hover); }
 .export-card strong { font-size: 12.5px; color: var(--text-ice); }
 .export-card span { font-size: 11px; font-weight: 400; color: var(--text-secondary); }
