@@ -143,7 +143,7 @@ cargo build --release
 export DEEPSEEK_API_KEY="your-key-here"
 ```
 
-Model prices in United States dollars per million tokens are read from `pricing.json` at the repository root, which currently covers the DeepSeek `deepseek-chat` and `deepseek-reasoner` models including their discounted cached-input rates.
+Model prices in United States dollars per million tokens are read from `pricing.json` at the repository root, which currently covers the DeepSeek V4 models `deepseek-v4-pro` (reasoning, Stage A) and `deepseek-flash` (fast JSON projection, Stage B, thinking disabled) at their peak worst-case rates, including the discounted cached-input rates. The legacy ids `deepseek-chat` and `deepseek-reasoner` stay in `pricing.json` as aliases so existing configurations keep working. Live calls stream, so the Processing Log shows throttled `PROPOSE` heartbeats instead of going silent, and a response cut off at the completion limit is never used: the partial output is discarded, its cost is settled, and the cycle retries once with tighter framing before failing as `PROVIDER_TRUNCATED`.
 
 **Optional spending ceiling.** The environment variable `BIOFAX_WEB_MAX_RUN_USD` caps the per-run budget any browser session may request. It defaults to `10.0` when unset.
 
@@ -213,9 +213,9 @@ Before every AI call, `biofax_agent/governance/budget_governor.py` reserves the 
 |---|---|
 | **SBML Level 3** | A standards-compliant SBML Level 3 Version 2 model file that opens in COBRApy, Escher, and other systems biology tools |
 | **Audit Bundle (.zip)** | A sanitized, leak-scanned archive containing the sealed `PATHWAY_DOSSIER.md`, `METABOLIC_SPEC.md`, `PROGRESS_LOG.md`, `run_manifest.json`, and the SBML model, with host paths and secrets stripped |
-| **Standalone simulator** | A self-contained Python script (NumPy/SciPy HiGHS) embedding the certified model's exact stoichiometry and bounds, which re-solves the flux LP offline and prints its result |
+| **Standalone simulator** | The sealed, parity-checked `biofax.sim_archive.v1` zip for one language: `sim_python.zip` (NumPy/SciPy HiGHS), `sim_rust.zip` (cargo, `--locked`; the first build needs crates.io unless you run `cargo vendor`) or `sim_cpp20.zip` (`g++ -std=c++20`). Each embeds the certified model's exact stoichiometry and bounds and answers `info`, `probe`, `sweep_1d`, `bound_scan`, `sensitivity` over JSON on stdin; `verify_parity.py` inside the zip re-checks it offline |
 
-All exports are generated from the project's certified `model/bioir.json` and are refused (HTTP 404) until a run has certified a model. Standalone Rust and C++20 simulators are **not implemented**: those endpoints return HTTP 501 and the buttons are disabled; no stub code is shipped.
+All exports are generated from the project's certified `model/bioir.json` and are refused (HTTP 404) until a run has certified a model; a workspace or archive that fails the offline BLAKE3 audit is refused with HTTP 409. The legacy `/export/sim?lang=python|rust|cpp20` endpoint and `biofax export-sim --lang ...` serve exactly the sealed archive zip that `/simulator/download/{lang}` serves. Python is built on demand; a Rust or C++20 zip must be compiled first (`/sim compile rust`, or `biofax sim-archive compile --target rust`), otherwise the answer is `409 SIM_TARGET_NOT_BUILT`. A model whose archetypes a language cannot reproduce (for example `MILP_THERMO_LOOPLESS`, or `CONVEX_ECM_ALLOCATION` in C++20) answers `422 SIM_ARCHETYPE_UNSUPPORTED`; no stub code is ever shipped. `biofax sim-archive verify` runs the same verifier as `biofax audit`.
 
 ---
 
@@ -247,8 +247,13 @@ biofax simulate --chassis-profile ecoli_iML1515
 # Re-render the unsealed METABOLIC_SPEC.md from the workspace's real run results
 biofax spec --workspace ./my_run
 
-# Write the SBML L3 model and standalone Python simulator of the certified model
-biofax export-sim --workspace ./my_run
+# Write the SBML L3 model and the sealed, parity-checked standalone simulator zip (python | rust | cpp20)
+biofax export-sim --workspace ./my_run --lang python
+
+# Verified simulator archive: verify (same verifier as `biofax audit`), seal, run, compile, prune the build cache
+biofax sim-archive verify --project ./my_run --json
+biofax sim-archive compile --project ./my_run --target rust
+biofax sim-archive gc --max-cache-mb 512
 ```
 
 ---

@@ -9,6 +9,11 @@ const SimWB = (() => {
     mode: "probe",
     explored: null, // bounds that triggered the guardrail: { glucose_uptake, mu_min }
     streams: new Map(),
+    pendingSwitch: false,
+    seq: 0, // bumped by every load(); async work started under an older {projectId, seq} token is dropped on arrival (SIM-03)
+    poll: null,
+    pollSeq: -1,
+    byProject: new Map(), // projectId -> { mode } : only UI preferences are namespaced; sealed results are never cached client-side
   };
   const $ = (id) => document.getElementById(id);
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -23,6 +28,33 @@ const SimWB = (() => {
   const TARGETS = [["python", "Python"], ["rust", "Rust"], ["cpp20", "C++20"]];
 
   // ------------------------------------------------------------------------------------ plumbing
+  // SIM-03: a response is applied only if the project and load generation it was requested for are still the current ones.
+  const token = () => ({ pid: sim.projectId, seq: sim.seq });
+  const isStale = (t) => t.pid !== sim.projectId || t.seq !== sim.seq;
+  const staleError = () => Object.assign(new Error("superseded by a project switch"), { stale: true });
+  const STALE = { ok: false, stale: true, message: "superseded by a project switch" };
+
+  // SIM-19: client-side limits that mirror the server's argument contract, so a bad value shows an inline hint, not a console 400.
+  const LIM = { uptake: [0, 1000], mu: [0, 10], steps1: [2, 201], steps2: [2, 41], tend: [1e-6, 10], trajSteps: [4, 5000], pert: [0.05, 20] };
+  function checkNum(id, label, [lo, hi], integer = false) {
+    const el = $(id);
+    const raw = String(el.value).trim();
+    const v = Number(raw);
+    let msg = null;
+    if (raw === "" || !Number.isFinite(v)) msg = `${label} must be a finite number`;
+    else if (integer && !Number.isInteger(v)) msg = `${label} must be a whole number`;
+    else if (v < lo || v > hi) msg = `${label} must be between ${num(lo)} and ${num(hi)}`;
+    el.setAttribute("aria-invalid", msg ? "true" : "false");
+    el.classList.toggle("invalid", Boolean(msg));
+    return msg;
+  }
+  const firstError = (checks) => checks.map((c) => checkNum(...c)).find(Boolean) || null;
+  function reveal(el) {
+    if (!el || typeof el.scrollIntoView !== "function") return;
+    const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ block: "nearest", behavior: reduce ? "auto" : "smooth" });
+  }
+
   function certified() {
     return sim.info && sim.info.ready === true;
   }
@@ -32,7 +64,9 @@ const SimWB = (() => {
   }
 
   async function call(fn, args) {
-    const res = await api(`/api/v1/projects/${sim.projectId}/simulator/run`, { method: "POST", body: JSON.stringify({ function: fn, args }) });
+    const t = token();
+    const res = await api(`/api/v1/projects/${t.pid}/simulator/run`, { method: "POST", body: JSON.stringify({ function: fn, args }) });
+    if (isStale(t)) throw staleError();
     return res;
   }
 
@@ -42,6 +76,7 @@ const SimWB = (() => {
 
   function setMode(mode) {
     sim.mode = mode;
+    if (sim.projectId) sim.byProject.set(sim.projectId, { mode });
     document.querySelectorAll(".sim-mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.simMode === mode));
     document.querySelectorAll(".sim-mode").forEach((p) => p.classList.toggle("active", p.id === `sim-mode-${mode}`));
     hideGuardrail();
@@ -53,69 +88,137 @@ const SimWB = (() => {
     return !f || f.enabled;
   }
 
-  // -------------------------------------------------------------------------- locked / non-certified state
-  function showLocked(info, proj) {
-    const status = String((proj && proj.status) || "");
+  // -------------------------------------------------------------------------- one state function: loading | locked | sealed
+  function clearPanes() {
+    ["probe-readout", "sw1-result", "sw2-result", "scan-result", "sens-result", "traj-result"].forEach((id) => {
+      const el = $(id);
+      if (el) el.innerHTML = "";
+    });
+    $("probe-output").textContent = "";
+    $("sim-scope-banner").hidden = true;
+    hideGuardrail();
+    sim.explored = null;
+    if (typeof state !== "undefined") state.probePoint = null;
+    document.querySelectorAll("#sim-wb [aria-invalid]").forEach((el) => {
+      el.setAttribute("aria-invalid", "false");
+      el.classList.remove("invalid");
+    });
+  }
+
+  function stopTargetWatch() {
+    sim.streams.forEach((es) => es.close());
+    sim.streams.clear();
+    if (sim.poll) window.clearInterval(sim.poll);
+    sim.poll = null;
+  }
+
+  // The single place that decides Locked card vs Workbench and the status pill (SEALED / LOCKED / NO SIMULATOR / LOADING).
+  function renderState(kind, info, proj) {
     const box = $("sim-locked");
+    const wb = $("sim-wb");
+    const sealPill = $("sim-seal-pill");
+    if (kind === "sealed") {
+      box.hidden = true;
+      wb.hidden = false;
+      sealPill.textContent = "SEALED \u00B7 BLAKE3 0x30";
+      sealPill.dataset.state = "sealed";
+      return;
+    }
+    wb.hidden = true;
+    sealPill.dataset.state = kind;
+    const status = String((proj && proj.status) || "");
     const pill = $("sim-locked-pill");
     const title = $("sim-locked-title");
     const detail = $("sim-locked-detail");
-    let kind = "amber";
+    let color = "amber";
     let pillText = "NO SIMULATOR";
     let head = "No verified simulator for this project";
     let body = (info && info.detail) || "Only certified feasible runs that pass the offline BLAKE3 audit are archived as simulators.";
-    if (status.includes("INFEASIBILITY")) {
-      kind = "indigo";
+    if (kind === "loading") {
+      pillText = "LOADING";
+      head = "Loading the sealed simulator\u2026";
+      body = "Verifying the archive for the selected project.";
+      color = "muted";
+    } else if (proj && (proj.integrity === "TAMPERED" || (proj.simulator && proj.simulator.tampered)) || (info && ["AUDIT_FAILED", "ARCHIVE_TAMPERED", "ARCHIVE_STALE"].includes(info.code))) {
+      color = "crimson";
+      pillText = "LOCKED \u00B7 TAMPERED";
+      head = "Simulator refused: the sealed workspace failed verification";
+      body = String((info && info.detail) || (proj && proj.integrity_error) || "A sealed artifact no longer matches its BLAKE3 digest.");
+    } else if (status.includes("INFEASIBILITY")) {
+      color = "indigo";
       pillText = "DEFINITIVE_INFEASIBILITY_CERTIFIED";
       head = "Nothing to simulate: infeasibility is machine-certified";
       body = "This project ends in an exact Farkas proof that no network in the sealed superset satisfies the locked requirements, so there is no feasible model to archive. Revise the INIT_LOCK requirements and start a new run.";
-    } else if (info && ["AUDIT_FAILED", "ARCHIVE_TAMPERED", "ARCHIVE_STALE"].includes(info.code)) {
-      kind = "rose";
-      pillText = "TAMPER / AUDIT FAILED";
-      head = "Simulator refused: the sealed workspace failed verification";
-      body = `${info.detail}`;
     } else if (!proj || !proj.status) {
       head = "Select a certified project";
     } else if (status === "DRAFT" || status === "PENDING") {
       pillText = "UNVERIFIED DRAFT";
       head = "No verified run yet";
       body = "This project has not completed a verification run, so no model is sealed and no simulator exists. Run the pathway to a CERTIFIED_FEASIBLE verdict first.";
-    } else if (status.includes("INCONCLUSIVE") || status.includes("FRONTIER") || status.includes("FALSIF") || status.includes("REFUSED") || status.includes("FAILED") || status.includes("PAUSED") || status.includes("AWAITING")) {
+    } else if (["INCONCLUSIVE", "FRONTIER", "FALSIF", "REFUSED", "FAILED", "PAUSED", "AWAITING"].some((k) => status.includes(k))) {
       pillText = "NOT CERTIFIED";
       head = "Not certified, so no simulator was archived";
       body = `Verdict ${status} carries no sealed feasible BioIR. ${body}`;
     }
-    box.className = `sim-locked sim-locked-${kind}`;
+    box.className = `sim-locked sim-locked-${color}`;
     pill.textContent = pillText;
     title.textContent = head;
     detail.textContent = body;
     box.hidden = false;
-    $("sim-wb").hidden = true;
   }
 
   // ------------------------------------------------------------------------------------ load / header
-  async function load(projectId, proj) {
+  // Called synchronously the moment another project is selected: the previous project's plots / readouts are blanked immediately and
+  // every request still in flight for it is invalidated (its token is stale), instead of waiting for the new project's responses.
+  function beginSwitch(projectId) {
+    if (sim.projectId === projectId) return;
+    sim.seq += 1;
     sim.projectId = projectId;
-    hideGuardrail();
+    sim.proj = null;
+    sim.info = null;
+    sim.pendingSwitch = true;
+    stopTargetWatch();
+    clearPanes();
+    renderState("loading", null, null);
+  }
+
+  async function load(projectId, proj) {
+    const switched = sim.pendingSwitch || sim.projectId !== projectId;
+    sim.pendingSwitch = false;
+    const seq = ++sim.seq;
+    const prevSeal = sim.info && sim.info.manifest_seal;
+    sim.projectId = projectId;
+    sim.proj = proj || null;
+    if (sim.poll) window.clearInterval(sim.poll); // re-armed by watchTargets() once the fresh state is known
+    sim.poll = null;
+    if (switched) {
+      stopTargetWatch();
+      sim.info = null;
+      clearPanes();
+      renderState("loading", null, proj);
+      if (typeof state !== "undefined" && !state.activeRunId) setProcessingState(false);
+    }
     let info = null;
     try {
       info = await api(`/api/v1/projects/${projectId}/simulator`);
     } catch (e) {
       info = { ready: false, code: e.code || "ERROR", detail: e.message };
     }
+    if (seq !== sim.seq || projectId !== sim.projectId) return info; // a newer selection owns the pane now
     sim.info = info;
     if (!info || info.ready !== true) {
-      showLocked(info, proj);
+      clearPanes();
+      renderState("locked", info, proj);
       return info;
     }
-    $("sim-locked").hidden = true;
-    $("sim-wb").hidden = false;
+    if (!switched && prevSeal && prevSeal !== info.manifest_seal) clearPanes(); // a new certified run replaced the sealed model
+    renderState("sealed", info, proj);
     $("sim-seal-chip").textContent = `manifest blake3:${String(info.manifest_seal).slice(0, 12)}`;
     const L = info.lock || {};
     $("sim-domain-chip").textContent = `certified: uptake \u2264 ${num(L.uptake_max)} \u00B7 \u03BCmin \u2265 ${num(L.mu_min)}`;
     const nat = info.native_runtime || {};
     $("sim-native-chip").textContent = nat.available ? `cross-check: ${nat.version}` : "cross-check: native runtime unavailable";
-    resetInputs();
+    if (switched || !prevSeal || prevSeal !== info.manifest_seal) resetInputs();
     renderScopeBanner(info);
     populateOverrides(info.reactions || []);
     const tb = $("sim-traj-btn");
@@ -130,10 +233,10 @@ const SimWB = (() => {
     dis.hidden = trajOn;
     dis.textContent = trajOn ? "" : (tf.reason || "Trajectory requires the ODE_PDE archetype, which is not active for this certified model.");
     $("traj-run").disabled = !trajOn;
-    if (sim.mode === "traj" && !trajOn) {
-      // stay on a mode the model supports
-    }
+    const pref = sim.byProject.get(projectId);
+    if (pref && pref.mode && !(pref.mode === "traj" && !trajOn)) setMode(pref.mode);
     renderTargets();
+    watchTargets();
     return info;
   }
 
@@ -209,21 +312,24 @@ const SimWB = (() => {
     await runCurrent();
   }
 
+  // "Start New Verification Run with These Bounds" and "Plan with Flash" share ONE structured bounds object (app.js applyPlanBounds /
+  // readPlanBounds); nothing is started here, the user reviews the prefilled form and clicks Plan with Flash.
   function startNewRunWithBounds() {
     const L = lock();
     const ex = sim.explored || { glucose_uptake: Number($("probe-glc").value), mu_min: Number($("probe-mu").value) };
-    const glc = Number.isFinite(ex.glucose_uptake) ? ex.glucose_uptake : Number(L.uptake_max);
-    const mu = Number.isFinite(ex.mu_min) ? ex.mu_min : Number(L.mu_min);
-    const feed = $("feedstock-input");
-    const name = (feed.value.replace(/\(.*$/, "").trim()) || "D-Glucose";
-    feed.value = `${name} (${num(glc, 6)} mmol/gDW/h)`;
-    const muEl = $("mu-min");
-    muEl.value = String(Number(mu.toPrecision(6)));
-    muEl.dataset.touched = "1";
-    logSim("warning", `Plan form prefilled with explored bounds (uptake ${num(glc)}, \u03BCmin ${num(mu)}); review it and click Plan with Flash \u2014 nothing was started.`);
+    const bounds = {
+      glucose_uptake: Number.isFinite(ex.glucose_uptake) ? ex.glucose_uptake : Number(L.uptake_max),
+      mu_min: Number.isFinite(ex.mu_min) ? ex.mu_min : Number(L.mu_min),
+    };
+    const res = window.applyPlanBounds ? window.applyPlanBounds(bounds, "simulator") : { ok: false, message: "plan form unavailable" };
+    if (!res.ok) {
+      logSim("error", `Could not prefill the plan form: ${res.message}`);
+      return;
+    }
+    logSim("warning", `Plan form prefilled with explored bounds (uptake ${num(res.bounds.glucose_uptake)}, \u03BCmin ${num(res.bounds.mu_min)}); review it and click Plan with Flash \u2014 nothing was started.`);
     const card = document.querySelector(".plan-card");
     if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
-    feed.focus();
+    $("feedstock-input").focus();
   }
 
   // ------------------------------------------------------------------------------------ svg helpers
@@ -261,22 +367,24 @@ const SimWB = (() => {
 
   // ------------------------------------------------------------------------------------ point probe
   async function runProbeMode() {
-    const body = { glucose_uptake: parseFloat($("probe-glc").value), mu_min: parseFloat($("probe-mu").value) };
-    if (!Number.isFinite(body.glucose_uptake) || !Number.isFinite(body.mu_min)) {
-      $("probe-output").textContent = "PROBE FAILED: parameters must be finite numbers.";
-      return { ok: false, message: "Parameters must be finite numbers" };
+    const body = { glucose_uptake: Number($("probe-glc").value), mu_min: Number($("probe-mu").value) };
+    const bad = firstError([["probe-glc", "Glucose uptake", LIM.uptake], ["probe-mu", "\u03BCmin", LIM.mu]]);
+    if (bad) {
+      $("probe-output").textContent = `PROBE INPUT: ${bad}.`;
+      return { ok: false, message: bad };
     }
     const rxn = $("probe-ov-rxn").value;
     if (rxn) {
-      const lo = parseFloat($("probe-ov-lo").value);
-      const hi = parseFloat($("probe-ov-hi").value);
-      if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
-        $("probe-output").textContent = "PROBE FAILED: a bound override needs finite lb and ub.";
-        return { ok: false, message: "Bound override needs finite lb and ub" };
+      const lo = $("probe-ov-lo").value.trim() === "" ? NaN : Number($("probe-ov-lo").value);
+      const hi = $("probe-ov-hi").value.trim() === "" ? NaN : Number($("probe-ov-hi").value);
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo > hi) {
+        $("probe-output").textContent = "PROBE INPUT: a bound override needs finite lb \u2264 ub.";
+        return { ok: false, message: "Bound override needs finite lb <= ub" };
       }
       body.bound_overrides = { [rxn]: [lo, hi] };
     }
     const out = $("probe-output");
+    const tk = token();
     setProcessingState(true, "Simulate", "PROBING \u00B7 ZERO-TOKEN");
     try {
       const resp = await call("probe", body);
@@ -293,15 +401,17 @@ const SimWB = (() => {
       ]);
       state.probePoint = feasible ? { mu: r.mu_min, v_prod: r.v_prod_max } : { mu: r.mu_min, v_prod: null, infeasible: true };
       renderParetoChart(state.paretoPoints);
+      reveal($("probe-readout"));
       showGuardrail(resp, { glucose_uptake: body.glucose_uptake, mu_min: body.mu_min });
       const summary = feasible ? `v_prod_max=${num(r.v_prod_max, 6)}, MDF=${num(r.mdf_kj_mol, 5)} kJ/mol, ${resp.domain_status}` : `INFEASIBLE at glucose_uptake=${body.glucose_uptake}, mu_min=${body.mu_min}`;
       logSim(ood ? "warning" : feasible ? "completed" : "warning", `Point probe on sealed model ${String(resp.model_seal).slice(0, 12)}: ${summary}`);
       return { ok: true, message: summary };
     } catch (e) {
+      if (e.stale) return STALE;
       out.textContent = `PROBE FAILED: ${e.message}${e.hint ? `\n${e.hint}` : ""}`;
       return { ok: false, message: e.message };
     } finally {
-      setProcessingState(false);
+      if (!isStale(tk)) setProcessingState(false);
     }
   }
 
@@ -350,8 +460,17 @@ const SimWB = (() => {
     return `<table class="sim-table mono"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
   }
 
+  function sweepError(axis, start, stop, steps, maxSteps, label = "") {
+    const [lo, hi] = axis === "mu_min" ? LIM.mu : LIM.uptake;
+    for (const [n, v] of [["start", start], ["stop", stop]]) {
+      if (!Number.isFinite(v) || v < lo || v > hi) return `${label}${n} must be a number between ${num(lo)} and ${num(hi)} for ${axis}`;
+    }
+    if (!Number.isInteger(steps) || steps < 2 || steps > maxSteps) return `${label}steps must be a whole number between 2 and ${maxSteps}`;
+    return null;
+  }
+
   async function runSweep1d(override) {
-    const a = override || { axis: $("sw1-axis").value, start: parseFloat($("sw1-start").value), stop: parseFloat($("sw1-stop").value), steps: parseInt($("sw1-steps").value, 10) };
+    const a = override || { axis: $("sw1-axis").value, start: Number($("sw1-start").value), stop: Number($("sw1-stop").value), steps: Number($("sw1-steps").value) };
     if (override) {
       $("sw1-axis").value = a.axis;
       $("sw1-start").value = String(a.start);
@@ -359,10 +478,13 @@ const SimWB = (() => {
       $("sw1-steps").value = String(a.steps);
     }
     const box = $("sw1-result");
-    if (![a.start, a.stop, a.steps].every(Number.isFinite)) {
-      box.innerHTML = '<div class="sim-error">1D sweep needs numeric start, stop and steps.</div>';
-      return { ok: false, message: "invalid sweep arguments" };
+    const bad1 = ["sw1-start", "sw1-stop", "sw1-steps"].some((id) => $(id).value.trim() === "") ? "start, stop and steps are required" : sweepError(a.axis, a.start, a.stop, a.steps, LIM.steps1[1]);
+    $("sw1-steps").setAttribute("aria-invalid", bad1 ? "true" : "false");
+    if (bad1) {
+      box.innerHTML = `<div class="sim-error">1D sweep input: ${esc(bad1)}.</div>`;
+      return { ok: false, message: bad1 };
     }
+    const tk = token();
     setProcessingState(true, "Simulate", "SWEEPING \u00B7 ZERO-TOKEN");
     try {
       const resp = await call("sweep_1d", a);
@@ -381,15 +503,17 @@ const SimWB = (() => {
       }
       const ex = { glucose_uptake: Number(lock().uptake_max), mu_min: Number(lock().mu_min) };
       if (far !== null) ex[r.axis] = far;
+      reveal(box);
       showGuardrail(resp, ex);
       const msg = `1D sweep ${r.axis} ${num(a.start)}\u2192${num(a.stop)} (${a.steps} pts): ${nOod} out-of-domain, ${nInf} infeasible`;
       logSim(ood ? "warning" : "completed", msg);
       return { ok: true, message: msg };
     } catch (e) {
+      if (e.stale) return STALE;
       box.innerHTML = `<div class="sim-error">SWEEP FAILED: ${esc(e.message)}</div>`;
       return { ok: false, message: e.message };
     } finally {
-      setProcessingState(false);
+      if (!isStale(tk)) setProcessingState(false);
     }
   }
 
@@ -446,14 +570,19 @@ const SimWB = (() => {
 
   async function runSweep2d() {
     const a = {
-      x_axis: $("sw2-xaxis").value, x_start: parseFloat($("sw2-xstart").value), x_stop: parseFloat($("sw2-xstop").value), x_steps: parseInt($("sw2-xsteps").value, 10),
-      y_axis: $("sw2-yaxis").value, y_start: parseFloat($("sw2-ystart").value), y_stop: parseFloat($("sw2-ystop").value), y_steps: parseInt($("sw2-ysteps").value, 10),
+      x_axis: $("sw2-xaxis").value, x_start: Number($("sw2-xstart").value), x_stop: Number($("sw2-xstop").value), x_steps: Number($("sw2-xsteps").value),
+      y_axis: $("sw2-yaxis").value, y_start: Number($("sw2-ystart").value), y_stop: Number($("sw2-ystop").value), y_steps: Number($("sw2-ysteps").value),
     };
     const box = $("sw2-result");
-    if (![a.x_start, a.x_stop, a.x_steps, a.y_start, a.y_stop, a.y_steps].every(Number.isFinite) || a.x_axis === a.y_axis) {
-      box.innerHTML = '<div class="sim-error">2D sweep needs numeric ranges and two different axes.</div>';
-      return { ok: false, message: "invalid 2D sweep arguments" };
+    const empty2 = ["sw2-xstart", "sw2-xstop", "sw2-xsteps", "sw2-ystart", "sw2-ystop", "sw2-ysteps"].some((id) => $(id).value.trim() === "");
+    const bad2 = empty2 ? "all ranges and step counts are required"
+      : a.x_axis === a.y_axis ? "the two axes must differ"
+        : sweepError(a.x_axis, a.x_start, a.x_stop, a.x_steps, LIM.steps2[1], "X ") || sweepError(a.y_axis, a.y_start, a.y_stop, a.y_steps, LIM.steps2[1], "Y ");
+    if (bad2) {
+      box.innerHTML = `<div class="sim-error">2D sweep input: ${esc(bad2)}.</div>`;
+      return { ok: false, message: bad2 };
     }
+    const tk = token();
     setProcessingState(true, "Simulate", "SWEEPING \u00B7 ZERO-TOKEN");
     try {
       const resp = await call("sweep_2d", a);
@@ -472,15 +601,17 @@ const SimWB = (() => {
           if (r.y_axis === "mu_min" && c.y < ex.mu_min) ex.mu_min = c.y;
         }
       }
+      reveal(box);
       showGuardrail(resp, ex);
       const msg = `2D sweep ${r.x_axis} \u00D7 ${r.y_axis} (${r.cells.length} cells): ${nOod} out-of-domain, ${nInf} infeasible`;
       logSim(resp.domain_status === "OUT_OF_CERTIFIED_DOMAIN" ? "warning" : "completed", msg);
       return { ok: true, message: msg };
     } catch (e) {
+      if (e.stale) return STALE;
       box.innerHTML = `<div class="sim-error">SWEEP FAILED: ${esc(e.message)}</div>`;
       return { ok: false, message: e.message };
     } finally {
-      setProcessingState(false);
+      if (!isStale(tk)) setProcessingState(false);
     }
   }
 
@@ -500,6 +631,7 @@ const SimWB = (() => {
       box.innerHTML = '<div class="sim-error">Capacity levels must be numbers in [0, 1), e.g. 0, 0.25, 0.5.</div>';
       return { ok: false, message: "invalid levels" };
     }
+    const tk = token();
     setProcessingState(true, "Simulate", "SCANNING \u00B7 ZERO-TOKEN");
     try {
       const resp = await call("bound_scan", { levels: lv, glucose_uptake: Number(lock().uptake_max), mu_min: Number(lock().mu_min) });
@@ -517,44 +649,63 @@ const SimWB = (() => {
       box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">baseline v_prod_max=${num(r.baseline_v_prod_max, 5)} \u00B7 ${r.reactions.length} reactions \u00B7 ${nEss} essential</span></div>
         <div class="scan-wrap"><table class="sim-table scan-table"><thead><tr><th>Reaction</th><th>Ref. flux</th>${head}</tr></thead><tbody>${rows}</tbody></table></div>
         <p class="sim-note">${esc(r.attenuation)}. Retention = v_prod_max(limited) / v_prod_max(baseline); essential = infeasible at 0% capacity.</p>`;
+      reveal(box);
       showGuardrail(resp, null);
       const msg = `Bound scan (${r.levels.join(", ")}): ${nEss}/${r.reactions.length} reactions essential`;
       logSim("completed", msg);
       return { ok: true, message: msg };
     } catch (e) {
+      if (e.stale) return STALE;
       box.innerHTML = `<div class="sim-error">SCAN FAILED: ${esc(e.message)}</div>`;
       return { ok: false, message: e.message };
     } finally {
-      setProcessingState(false);
+      if (!isStale(tk)) setProcessingState(false);
     }
   }
 
   // ------------------------------------------------------------------------------------ sensitivity
-  function barChart(rows, title, color) {
+  // Signed diverging bars: the zero axis sits mid-plot, positive values extend right (teal), negative left (violet); value labels
+  // live in reserved margins so they never collide with the row labels. `signed:false` (shadow prices are magnitudes) draws from the left.
+  function barChart(rows, title, color, opts = {}) {
     if (!rows.length) return `<div class="sim-note">${esc(title)}: none</div>`;
+    const signed = opts.signed !== false;
+    const digits = opts.digits || 4;
     const bw = 620;
-    const rh = 22;
-    const lab = 168;
+    const rh = 24;
+    const lab = 176; // row-label gutter
+    const pad = 62; // value-label margin on each side of the plot area
+    const x0 = lab + pad;
+    const x1 = bw - pad;
+    const anyNeg = signed && rows.some((r) => r.value < 0);
+    const zero = anyNeg ? (x0 + x1) / 2 : x0;
     const vmax = Math.max(1e-12, ...rows.map((r) => Math.abs(r.value)));
-    const h = rows.length * rh + 26;
-    let g = `<text x="0" y="12" fill="${C.ice}" font-size="11.5" font-family="monospace">${esc(title)}</text>`;
+    const half = anyNeg ? (x1 - x0) / 2 : x1 - x0;
+    const top = 34; // title band: keeps the heading clear of the first bar
+    const h = top + rows.length * rh + 8;
+    let g = `<text x="2" y="16" fill="${C.ice}" font-size="11.5" font-family="monospace">${esc(title)}</text>`;
+    g += `<line class="zero-axis" x1="${zero.toFixed(1)}" y1="${top - 4}" x2="${zero.toFixed(1)}" y2="${h - 4}" stroke="${C.axis}" />`;
     rows.forEach((r, i) => {
-      const y = 22 + i * rh;
-      const w = (Math.abs(r.value) / vmax) * (bw - lab - 90);
-      g += `<text x="${lab - 8}" y="${y + 13}" text-anchor="end" fill="${C.mute}" font-size="11" font-family="monospace">${esc(r.label)}</text>`;
-      g += `<rect class="bar" x="${lab}" y="${y + 2}" width="${Math.max(w, 1.5).toFixed(1)}" height="14" rx="2" fill="${r.color || color}"><title>${esc(r.label)} = ${num(r.value, 6)}</title></rect>`;
-      g += `<text x="${(lab + Math.max(w, 1.5) + 7).toFixed(1)}" y="${y + 13}" fill="${C.ice}" font-size="11" font-family="monospace">${num(r.value, 4)}</text>`;
+      const y = top + i * rh;
+      const w = Math.max((Math.abs(r.value) / vmax) * half, 1.5);
+      const neg = signed && r.value < 0;
+      const bx = neg ? zero - w : zero;
+      const fill = r.color || (neg ? "#C4B5FD" : color);
+      g += `<text x="${lab - 8}" y="${y + 14}" text-anchor="end" fill="${C.mute}" font-size="11" font-family="monospace">${esc(r.label)}</text>`;
+      g += `<rect class="bar ${neg ? "neg" : "pos"}" x="${bx.toFixed(1)}" y="${y + 3}" width="${w.toFixed(1)}" height="14" rx="2" fill="${fill}"><title>${esc(r.label)} = ${num(r.value, 6)}</title></rect>`;
+      g += `<text x="${(neg ? bx - 6 : bx + w + 6).toFixed(1)}" y="${y + 14}" text-anchor="${neg ? "end" : "start"}" fill="${C.ice}" font-size="11" font-family="monospace">${num(r.value, digits)}</text>`;
     });
     return `<svg class="sim-svg bars" viewBox="0 0 ${bw} ${h}" role="img" aria-label="${esc(title)}">${g}</svg>`;
   }
 
   async function runSens() {
-    const args = { glucose_uptake: parseFloat($("sens-glc").value), mu_min: parseFloat($("sens-mu").value) };
+    const args = { glucose_uptake: Number($("sens-glc").value), mu_min: Number($("sens-mu").value) };
     const box = $("sens-result");
-    if (![args.glucose_uptake, args.mu_min].every(Number.isFinite)) {
-      box.innerHTML = '<div class="sim-error">Sensitivity needs a numeric operating point.</div>';
-      return { ok: false, message: "invalid operating point" };
+    const badS = firstError([["sens-glc", "Glucose uptake", LIM.uptake], ["sens-mu", "\u03BCmin", LIM.mu]]);
+    if (badS) {
+      box.innerHTML = `<div class="sim-error">Sensitivity input: ${esc(badS)}.</div>`;
+      return { ok: false, message: badS };
     }
+    const tk = token();
     setProcessingState(true, "Simulate", "SENSITIVITY \u00B7 ZERO-TOKEN");
     try {
       const resp = await call("sensitivity", args);
@@ -566,23 +717,27 @@ const SimWB = (() => {
       const sp = Object.entries(r.mdf_shadow_prices || {}).map(([k, v]) => ({ label: k, value: v })).sort((a, b) => Math.abs(b.value) - Math.abs(a.value)).slice(0, 10);
       const binding = (r.binding_constraints || []).map((b) => `<li class="mono"><strong>${esc(b.reaction)}</strong> ${esc(b.kind)} bound ${num(b.bound)} binding (flux ${num(b.flux)})</li>`).join("") || "<li class=\"mono\">no bound is active</li>";
       box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">${esc(r.fba_status)} \u00B7 v_prod_max=${num(r.v_prod_max, 5)} \u00B7 MDF=${num(r.mdf_kj_mol, 5)} kJ/mol \u00B7 ${esc(r.method || "")}</span></div>
-        ${barChart(lin, "Product-flux sensitivities (ranked by magnitude)", C.teal)}
+        ${barChart(lin, "Product-flux sensitivities (signed; ranked by magnitude)", C.teal, { signed: true, digits: 5 })}
         <div class="sim-sub micro-label">Active binding constraints</div><ul class="binding-list">${binding}</ul>
-        ${barChart(sp, "MDF shadow prices (kJ/mol per kJ/mol of \u0394G\u00B0\u2032), top 10", "#22D3EE")}`;
+        ${barChart(sp, "MDF shadow prices |\u0394MDF/\u0394(\u0394G\u00B0\u2032)|, top 10 (finite difference, step 0.001 kJ/mol)", "#22D3EE", { signed: false, digits: 5 })}`;
+      reveal(box);
       showGuardrail(resp, { glucose_uptake: args.glucose_uptake, mu_min: args.mu_min });
       const msg = `Sensitivity at uptake ${num(args.glucose_uptake)}: dv/du=${num(r.dv_du, 4)}, dv/d\u03BCmin=${num(r.dv_dmu, 4)}, ${(r.binding_constraints || []).length} binding constraint(s)`;
       logSim("completed", msg);
       return { ok: true, message: msg };
     } catch (e) {
+      if (e.stale) return STALE;
       box.innerHTML = `<div class="sim-error">SENSITIVITY FAILED: ${esc(e.message)}</div>`;
       return { ok: false, message: e.message };
     } finally {
-      setProcessingState(false);
+      if (!isStale(tk)) setProcessingState(false);
     }
   }
 
   // ------------------------------------------------------------------------------------ trajectory
-  const TRAJ_COLORS = ["#2DD4BF", "#22D3EE", "#38BDF8", "#C4B5FD", "#CBD5E1", "#A3E635"];
+  // distinct hue AND stroke pattern per series, so adp / atp / nad (and any further pool) never read as one colour
+  const TRAJ_COLORS = ["#2DD4BF", "#C4B5FD", "#A3E635", "#38BDF8", "#E2ECF5", "#F9A8D4"];
+  const TRAJ_DASH = ["", "7 4", "2 3", "10 3 2 3", "1 4", "5 2"];
 
   async function runTraj() {
     const box = $("traj-result");
@@ -590,7 +745,13 @@ const SimWB = (() => {
       box.innerHTML = "";
       return { ok: false, message: "trajectory is disabled for this model (ODE_PDE archetype not active)" };
     }
-    const args = { t_end_h: parseFloat($("traj-tend").value), steps: parseInt($("traj-steps").value, 10), perturbation: parseFloat($("traj-pert").value) };
+    const args = { t_end_h: Number($("traj-tend").value), steps: Number($("traj-steps").value), perturbation: Number($("traj-pert").value) };
+    const badT = firstError([["traj-tend", "t_end", LIM.tend], ["traj-steps", "Steps", LIM.trajSteps, true], ["traj-pert", "Perturbation", LIM.pert]]);
+    if (badT) {
+      box.innerHTML = `<div class="sim-error">Trajectory input: ${esc(badT)}.</div>`;
+      return { ok: false, message: badT };
+    }
+    const tk = token();
     setProcessingState(true, "Simulate", "TRAJECTORY \u00B7 ZERO-TOKEN");
     try {
       const resp = await call("trajectory", args);
@@ -613,7 +774,7 @@ const SimWB = (() => {
       let g = axes(t0, t1, ylo, yhi, "time (h)", "pool / reference");
       names.forEach((n, k) => {
         const pts = r.series[n].map((v, i) => `${px(r.times_h[i], t0, t1).toFixed(1)},${py(v / ref[n], ylo, yhi).toFixed(1)}`).join(" ");
-        g += `<polyline class="traj-line" fill="none" stroke="${TRAJ_COLORS[k % TRAJ_COLORS.length]}" stroke-width="2" points="${pts}"><title>${esc(n)}</title></polyline>`;
+        g += `<polyline class="traj-line" fill="none" stroke="${TRAJ_COLORS[k % TRAJ_COLORS.length]}" stroke-width="2" stroke-dasharray="${TRAJ_DASH[k % TRAJ_DASH.length]}" points="${pts}"><title>${esc(n)}</title></polyline>`;
       });
       box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="live-badge mono">LIVE \u00B7 ${esc(r.integrator)}</span></div>
         <div class="readout-grid">${readout([
@@ -624,16 +785,18 @@ const SimWB = (() => {
           ["steady-state residual", num(r.steady_state_residual_mM_h, 3)],
         ])}</div>
         <svg class="sim-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="MPRK22 pool timecourse">${g}</svg>
-        <div class="legend mono">${names.map((n, k) => `<span class="lg-swatch swatch-${k % TRAJ_COLORS.length}"></span>${esc(n)}`).join("")}</div>`;
+        <div class="legend mono">${names.map((n, k) => `<span class="lg-item"><svg class="lg-line" width="30" height="8" viewBox="0 0 30 8" aria-hidden="true"><line x1="1" y1="4" x2="29" y2="4" stroke="${TRAJ_COLORS[k % TRAJ_COLORS.length]}" stroke-width="2.4" stroke-dasharray="${TRAJ_DASH[k % TRAJ_DASH.length]}" /></svg>${esc(n)}</span>`).join("")}</div>`;
+      reveal(box);
       showGuardrail(resp, null);
       const msg = `Trajectory MPRK22(1.0): min \u03C1_conv=${num(r.min_rho_conv, 4)}, positivity ${r.positivity_ok ? "preserved" : "VIOLATED"}`;
       logSim(r.positivity_ok && r.rho_conv_ok ? "completed" : "warning", msg);
       return { ok: true, message: msg };
     } catch (e) {
+      if (e.stale) return STALE;
       box.innerHTML = `<div class="sim-error">TRAJECTORY FAILED: ${esc(e.message)}</div>`;
       return { ok: false, message: e.message };
     } finally {
-      setProcessingState(false);
+      if (!isStale(tk)) setProcessingState(false);
     }
   }
 
@@ -652,16 +815,17 @@ const SimWB = (() => {
       : "";
     const probes = par ? `<span class="mono tgt-line">${par.n_probe_points} probes (${par.n_in_domain} in / ${par.n_out_of_domain} out) \u00B7 ${par.n_sweep_points} sweep pts \u00B7 ${par.n_bound_scan_cells} scan cells</span>` : "";
     const dur = t && t.build_seconds != null ? `<span class="mono tgt-line">build ${num(t.build_seconds, 3)} s \u00B7 ${esc(t.toolchain || "")}</span>` : "";
-    const detail = t && t.detail && st !== "READY" ? `<span class="tgt-detail">${esc(t.detail)}</span>` : "";
+    const interrupted = st === "INTERRUPTED" ? "The server restarted while this build was running; nothing was sealed. Retry rebuilds it from the sealed model." : "";
+    const detail = (t && t.detail && st !== "READY") || interrupted ? `<span class="tgt-detail">${esc(interrupted || t.detail)}</span>` : "";
     const prog = st === "COMPILING" ? `<span class="mono tgt-line" id="tgt-progress-${lang}">${t.stage ? esc(t.stage) : "compiling"}${t.pct != null ? ` \u00B7 ${Math.round(t.pct * 100)}%` : ""}</span>` : "";
     const canCompile = !["UNSUPPORTED_ARCHETYPE", "UNSUPPORTED_TOOLCHAIN", "COMPILING"].includes(st);
-    const compileLabel = st === "READY" ? "Rebuild" : "Compile";
+    const compileLabel = st === "READY" ? "Rebuild" : ["INTERRUPTED", "TIMEOUT", "FAILED"].includes(st) ? "Retry" : "Compile";
     const canDownload = st === "READY" || lang === "python";
     return `<div class="target-card ${statusClass(st)}" data-lang="${lang}">
       <div class="tgt-head"><strong>${esc(label)}</strong><span class="status-pill mono ${statusClass(st)}">${esc(st)}</span></div>
       ${badge}${dur}${probes}${prog}${detail}
       <div class="btn-row">
-        <button type="button" class="btn-ghost btn-sm" data-act="compile" data-lang="${lang}" ${canCompile ? "" : "disabled"}>${compileLabel}</button>
+        <button type="button" class="btn-ghost btn-sm" data-act="compile" data-lang="${lang}" data-force="${st === "READY" ? "1" : "0"}" ${canCompile ? "" : "disabled"}>${compileLabel}</button>
         <button type="button" class="btn-ghost btn-sm" data-act="download" data-lang="${lang}" ${canDownload ? "" : "disabled"}>Download .zip</button>
       </div></div>`;
   }
@@ -677,21 +841,76 @@ const SimWB = (() => {
     box.innerHTML = TARGETS.map(([lang, label]) => targetCard(lang, label, tg[lang])).join("");
   }
 
+  const ACTIVE_STATES = new Set(["COMPILING", "QUEUED"]);
+  const anyActive = () => Object.values((sim.info && sim.info.targets) || {}).some((t) => ACTIVE_STATES.has(t.status));
+
   async function refreshTargets() {
-    if (!sim.projectId) return;
+    const t = token();
+    if (!t.pid) return;
+    const before = Object.fromEntries(Object.entries((sim.info && sim.info.targets) || {}).map(([k, v]) => [k, v.status]));
+    let info = null;
     try {
-      sim.info = await api(`/api/v1/projects/${sim.projectId}/simulator`);
+      info = await api(`/api/v1/projects/${t.pid}/simulator`);
     } catch (e) {
-      logSim("error", `Simulator refresh failed: ${e.message}`);
+      if (!isStale(t)) logSim("error", `Simulator refresh failed: ${e.message}`);
+    }
+    if (isStale(t)) return;
+    if (info) {
+      sim.info = info;
+      if (info.ready !== true) {
+        clearPanes();
+        stopTargetWatch();
+        renderState("locked", info, sim.proj);
+        return;
+      }
+      for (const [lang, st] of Object.entries(info.targets || {})) {
+        if (ACTIVE_STATES.has(before[lang]) && !ACTIVE_STATES.has(st.status) && !sim.streams.has(lang)) {
+          const p = st.parity || {};
+          logSim(st.status === "READY" ? "proof" : "warning", `${lang}: ${st.status}${st.parity ? ` \u00B7 parity ${p.status_match}/${p.status_total}` : ""}${st.detail ? ` \u00B7 ${st.detail}` : ""}`);
+        }
+      }
     }
     renderTargets();
+    watchTargets();
+  }
+
+  // SIM-07: on every hydration, reattach to builds that are already running (page reload, project switch back, post-run auto-compile) by
+  // job id, and keep a 2 s status poll as the fallback that also covers an SSE stream that 404s after a server restart.
+  function watchTargets() {
+    const t = token();
+    const tg = (sim.info && sim.info.targets) || {};
+    for (const [lang, st] of Object.entries(tg)) {
+      if (ACTIVE_STATES.has(st.status) && st.job_id && !sim.streams.has(lang)) streamCompile(lang, st.job_id);
+    }
+    if (anyActive()) {
+      if (!sim.poll) {
+        const id = window.setInterval(() => {
+          if (isStale(t) || !anyActive()) {
+            window.clearInterval(id);
+            if (sim.poll === id) sim.poll = null;
+            return;
+          }
+          refreshTargets();
+        }, 2000);
+        sim.poll = id;
+      }
+    } else if (sim.poll) {
+      window.clearInterval(sim.poll);
+      sim.poll = null;
+    }
   }
 
   function streamCompile(lang, streamId) {
     const old = sim.streams.get(lang);
     if (old) old.close();
+    const tk = token();
     const es = new EventSource(`/api/v1/runs/${streamId}/events`);
     sim.streams.set(lang, es);
+    const live = () => {
+      if (!isStale(tk)) return true;
+      es.close();
+      return false;
+    };
     const parse = (ev) => {
       try {
         return JSON.parse(ev.data);
@@ -701,17 +920,18 @@ const SimWB = (() => {
     };
     const finish = async () => {
       es.close();
-      sim.streams.delete(lang);
+      if (sim.streams.get(lang) === es) sim.streams.delete(lang);
       await refreshTargets();
     };
     es.addEventListener("sim_compile_started", () => {
+      if (!live()) return;
       logSim("active", `${lang}: compile started (bounded subprocess, process-group guarded)`);
       if (sim.info && sim.info.targets && sim.info.targets[lang]) sim.info.targets[lang].status = "COMPILING";
       renderTargets();
     });
     es.addEventListener("sim_compile_progress", (ev) => {
       const d = parse(ev);
-      if (!d) return;
+      if (!d || !live()) return;
       const el = $(`tgt-progress-${lang}`);
       if (el) el.textContent = `${d.stage} \u00B7 ${Math.round((d.pct || 0) * 100)}%`;
       else if (sim.info && sim.info.targets && sim.info.targets[lang]) {
@@ -721,27 +941,35 @@ const SimWB = (() => {
       logSim("active", `${lang}: ${d.detail || d.stage}`);
     });
     es.addEventListener("sim_compile_completed", async (ev) => {
+      if (!live()) return;
       const d = parse(ev) || {};
       const p = d.parity || {};
       logSim("proof", `${lang}: READY \u00B7 parity ${p.status_match}/${p.status_total} \u00B7 \u0394=${num(p.max_abs_err, 2)} \u00B7 ${num(d.build_seconds, 3)} s \u00B7 zip blake3:${String(d.zip_seal || "").slice(0, 12)}`);
       await finish();
     });
     es.addEventListener("sim_compile_failed", async (ev) => {
+      if (!live()) return;
       const d = parse(ev) || {};
       logSim("error", `${lang}: ${d.code || "FAILED"}: ${d.message || ""}`);
       await finish();
     });
     es.onerror = () => {
-      if (es.readyState === EventSource.CLOSED) sim.streams.delete(lang);
+      // a closed stream (404 after a server restart, or a dropped connection) is not an error state: the status poll keeps the card current
+      if (es.readyState === EventSource.CLOSED && sim.streams.get(lang) === es) {
+        sim.streams.delete(lang);
+        if (!isStale(tk)) watchTargets();
+      }
     };
   }
 
   async function compile(lang, force = false) {
     if (!sim.projectId) return { ok: false, message: "No active project" };
+    const tk = token();
     try {
       const body = { target: lang };
       if (force) body.force_rebuild = true;
-      const res = await api(`/api/v1/projects/${sim.projectId}/simulator/compile`, { method: "POST", body: JSON.stringify(body) });
+      const res = await api(`/api/v1/projects/${tk.pid}/simulator/compile`, { method: "POST", body: JSON.stringify(body) });
+      if (isStale(tk)) return STALE;
       if (res.cache_hit) {
         // same sealed model + toolchain + emitter version: the parity-checked zip is already built (use Rebuild to force)
         logSim("proof", `${lang}: READY (cache hit) \u00B7 sealed zip unchanged; use Rebuild to force a fresh build`);
@@ -749,11 +977,13 @@ const SimWB = (() => {
         return { ok: true, message: `${lang} already built (cache hit)` };
       }
       logSim("active", `${lang}: compile queued (${res.job_id})`);
-      if (sim.info && sim.info.targets && sim.info.targets[lang]) sim.info.targets[lang].status = "COMPILING";
+      if (sim.info && sim.info.targets && sim.info.targets[lang]) Object.assign(sim.info.targets[lang], { status: "COMPILING", job_id: res.job_id });
       renderTargets();
       streamCompile(lang, res.stream_id);
+      watchTargets();
       return { ok: true, message: `compile queued for ${lang} (${res.job_id})`, stream_id: res.stream_id };
     } catch (e) {
+      if (isStale(tk)) return STALE;
       logSim("error", `${lang}: ${e.code || "ERROR"}: ${e.message}`);
       return { ok: false, message: `${e.code || "ERROR"}: ${e.message}` };
     }
@@ -862,12 +1092,12 @@ const SimWB = (() => {
     $("sim-targets").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-act]");
       if (!btn || btn.disabled) return;
-      if (btn.dataset.act === "compile") compile(btn.dataset.lang, btn.textContent.trim() === "Rebuild");
+      if (btn.dataset.act === "compile") compile(btn.dataset.lang, btn.dataset.force === "1");
       else download(btn.dataset.lang);
     });
   }
 
-  return { init, load, slash, runProbeMode, setMode, isCertified: certified, compile, download };
+  return { init, load, beginSwitch, slash, runProbeMode, setMode, isCertified: certified, compile, download };
 })();
 
 window.SimWB = SimWB;

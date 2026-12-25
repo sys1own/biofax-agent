@@ -881,6 +881,11 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
 .sim-locked-indigo .sim-locked-pill { color: var(--verdict-proof-fg); border-color: var(--verdict-proof-bd); }
 .sim-locked-rose { border-color: var(--verdict-stall-bd); border-left-color: var(--verdict-stall-fg); background: var(--verdict-stall-bg); }
 .sim-locked-rose .sim-locked-pill { color: var(--verdict-stall-fg); border-color: var(--verdict-stall-bd); }
+.sim-locked-crimson { border-color: var(--verdict-err-bd); border-left-color: var(--verdict-err-fg); background: var(--verdict-err-bg); }
+.sim-locked-crimson .sim-locked-pill { color: var(--verdict-err-fg); border-color: var(--verdict-err-bd); }
+.sim-locked-muted { border-color: var(--verdict-refused-bd); border-left-color: var(--verdict-refused-fg); background: var(--verdict-refused-bg); }
+.sim-locked-muted .sim-locked-pill { color: var(--verdict-refused-fg); border-color: var(--verdict-refused-bd); }
+.seal-pill[data-state="locked"], .seal-pill[data-state="loading"] { filter: grayscale(1); opacity: 0.6; }
 
 .target-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 1100px) { .target-grid { grid-template-columns: 1fr; } }
@@ -911,3 +916,9 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
 .scope-banner[hidden] { display: none; }
 .scope-text { flex: 1 1 320px; font-size: 12px; line-height: 1.5; color: #FDE68A; }
 .scope-text p { margin: 0 0 4px; }
+
+/* SIM-19: inline validation, trajectory legend patterns, signed bars */
+.mono-input.invalid { border-color: var(--verdict-err-fg); box-shadow: 0 0 0 1px var(--verdict-err-bd); }
+.lg-item { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px; }
+.lg-line { flex: none; }
+.bars .zero-axis { shape-rendering: crispEdges; }

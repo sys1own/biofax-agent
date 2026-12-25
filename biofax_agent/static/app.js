@@ -247,6 +247,23 @@ function showAwaiting(d, projectId) {
   document.getElementById("assumptions-card").hidden = false;
 }
 
+// Re-hydrate the Simulator Workbench for a project whose state just changed (run finished, failed, paused, awaiting approval) without a reload.
+async function refreshWorkbenchFor(projectId, { retryUntilReady = false } = {}) {
+  if (!window.SimWB) return;
+  for (let attempt = 0; attempt < (retryUntilReady ? 4 : 1); attempt += 1) {
+    if (state.activeProjectId !== projectId) return;
+    try {
+      const proj = await api(`/api/v1/projects/${projectId}`);
+      if (state.activeProjectId !== projectId) return;
+      const info = await SimWB.load(projectId, proj);
+      if (!retryUntilReady || (info && info.ready === true)) return;
+    } catch {
+      return;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 1500)); // Tier-1 sealing is sub-second; this only covers a slow disk
+  }
+}
+
 function subscribeRunEvents(runId, projectId) {
   closeEventSource();
   state.activeRunId = runId;
@@ -291,8 +308,10 @@ function subscribeRunEvents(runId, projectId) {
     else setStageProgress("none", false, state.lastStage || "Evaluate");
     setTelemetry({ cycle: d.cycles, spent_usd: d.spent_usd, cap_usd: d.cap_usd });
     showRunError(null);
-    if (projectId && state.activeProjectId === projectId) await selectProject(projectId, { keepLogs: true });
-    else await refreshProjects();
+    if (projectId && state.activeProjectId === projectId) {
+      await selectProject(projectId, { keepLogs: true });
+      if (String(d.verdict || "").startsWith("CERTIFIED") && window.SimWB && !SimWB.isCertified()) await refreshWorkbenchFor(projectId, { retryUntilReady: true });
+    } else await refreshProjects();
   });
   es.addEventListener("run_failed", async (ev) => {
     const d = parse(ev) || {};
@@ -302,6 +321,7 @@ function subscribeRunEvents(runId, projectId) {
     showRunError({ code: d.code, message: d.message, hint: d.hint });
     appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "error", message: `${d.code}: ${d.message}` });
     await refreshProjects();
+    if (projectId) await refreshWorkbenchFor(projectId);
   });
   es.addEventListener("run_paused", async (ev) => {
     const d = parse(ev) || {};
@@ -313,6 +333,7 @@ function subscribeRunEvents(runId, projectId) {
     const rb = document.getElementById("resume-run-btn");
     if (rb) rb.hidden = false;
     await refreshProjects();
+    if (projectId) await refreshWorkbenchFor(projectId);
   });
   es.addEventListener("awaiting_assumptions", async (ev) => {
     const d = parse(ev) || {};
@@ -322,6 +343,7 @@ function subscribeRunEvents(runId, projectId) {
     appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Paused: ${(d.assumptions || []).length} LLM-inferred assumption(s) await your approval` });
     showAwaiting(d, projectId);
     await refreshProjects();
+    if (projectId) await refreshWorkbenchFor(projectId);
   });
   es.onerror = () => {
     // EventSource reconnects automatically (sending Last-Event-ID); only a hard close ends the stream.
@@ -591,9 +613,24 @@ async function refreshProjects() {
   }
 }
 
+function hideAssumptionsCard() {
+  document.getElementById("assumptions-card").hidden = true;
+  document.getElementById("assumptions-list").innerHTML = "";
+}
+
 async function selectProject(projectId, opts = {}) {
+  const switched = state.activeProjectId !== projectId;
   state.activeProjectId = projectId;
+  if (switched) {
+    // a pending "Approve Empirical Assumptions Ledger" card belongs to the previous project / form, never to this one (re-shown below
+    // when THIS project is the one awaiting approval)
+    hideAssumptionsCard();
+    state.awaiting = null;
+    state.planDigest = null;
+    if (window.SimWB) SimWB.beginSwitch(projectId); // blank the Workbench NOW; the previous project's plots must not linger while this one loads
+  }
   const proj = await api(`/api/v1/projects/${projectId}`);
+  if (state.activeProjectId !== projectId) return; // the user already clicked another project while this one was loading
   document.getElementById("dossier-render").innerHTML = renderMarkdownWithKatex(proj.dossier_md || "*No sealed dossier yet.*");
   document.getElementById("spec-render").innerHTML = renderMarkdownWithKatex(proj.metabolic_spec_md || "*Complete a run, then click Generate / Refresh Spec*");
   document.getElementById("log-render").textContent = proj.progress_log_md || "No log entries yet.";
@@ -792,6 +829,50 @@ function readMuMin() {
   const v = parseFloat(document.getElementById("mu-min").value);
   return Number.isFinite(v) ? v : 0.2;
 }
+
+// One structured operating-bounds object ({feedstock_name, glucose_uptake, mu_min}) is the single path between the Plan form and the
+// Simulator Workbench's "Start New Verification Run with These Bounds": the form is parsed into it and written from it, never
+// string-patched, so an explored value can never reach Plan with Flash as exponent notation or a half-edited feedstock label.
+const FEED_RE = /^\s*(.*?)\s*\(\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(?:mmol\s*\/\s*gDW\s*\/\s*h)?\s*\)\s*$/;
+const BOUNDS_LIMITS = { glucose_uptake: [0, 1000], mu_min: [0, 10] };
+
+function plainDecimal(x) {
+  // shortest plain-decimal text of a finite number (no exponent), at most 6 significant digits
+  const t = Number(Number(x).toPrecision(6));
+  const txt = String(t);
+  if (!/e/i.test(txt)) return txt;
+  return t.toFixed(12).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+function readPlanBounds() {
+  const raw = document.getElementById("feedstock-input").value;
+  const m = FEED_RE.exec(raw);
+  const name = (m ? m[1] : raw.replace(/\(.*$/, "")).trim() || "D-Glucose";
+  return { feedstock_name: name, glucose_uptake: m ? Number(m[2]) : null, mu_min: readMuMin() };
+}
+
+function planFeedstockText(b) {
+  return b.glucose_uptake == null ? b.feedstock_name : `${b.feedstock_name} (${plainDecimal(b.glucose_uptake)} mmol/gDW/h)`;
+}
+
+function applyPlanBounds(bounds, source) {
+  const cur = readPlanBounds();
+  const next = { feedstock_name: cur.feedstock_name, glucose_uptake: Number(bounds.glucose_uptake), mu_min: Number(bounds.mu_min) };
+  for (const k of ["glucose_uptake", "mu_min"]) {
+    const [lo, hi] = BOUNDS_LIMITS[k];
+    if (!Number.isFinite(next[k]) || next[k] < lo || next[k] > hi) return { ok: false, message: `${k} must be a finite number between ${lo} and ${hi}` };
+  }
+  document.getElementById("feedstock-input").value = planFeedstockText(next);
+  const muEl = document.getElementById("mu-min");
+  muEl.value = plainDecimal(next.mu_min);
+  muEl.dataset.touched = "1";
+  // a ledger reviewed for the old bounds no longer matches the form: drop it (the server would refuse the digest anyway)
+  state.planDigest = null;
+  if (!state.awaiting) document.getElementById("assumptions-card").hidden = true;
+  state.planBounds = { ...next, source: source || "form" };
+  return { ok: true, bounds: next };
+}
+window.applyPlanBounds = applyPlanBounds;
 
 // Reload mid-run: re-attach to the persisted run; the SSE endpoint replays from the start and appendLogEntry de-dups by event id.
 async function reattachActiveRun() {
@@ -1082,15 +1163,16 @@ window.addEventListener("DOMContentLoaded", async () => {
     showRunError(null);
     renderClarifications(null);
     appendLogEntry({ stage: "PLANNER", status: "active", message: "Calling Flash planner (live LLM, metered)..." });
+    const planBounds = readPlanBounds();
     try {
       const plan = await api("/api/v1/plan", {
         method: "POST",
         body: JSON.stringify({
           chassis_profile: document.getElementById("chassis-select").value,
           aeration_regime: document.getElementById("aeration-regime").value,
-          feedstock: document.getElementById("feedstock-input").value,
+          feedstock: planFeedstockText(planBounds),
           target_product: document.getElementById("target-product").value,
-          mu_min: readMuMin(),
+          mu_min: planBounds.mu_min,
           directive: document.getElementById("directive-input").value,
           budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "0.75"),
         }),

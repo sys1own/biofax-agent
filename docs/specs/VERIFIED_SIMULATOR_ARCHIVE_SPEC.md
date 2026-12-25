@@ -238,8 +238,8 @@ Preserves Biofax-Agent's Obsidian (`#070B12` / `#101829`) + Bio-Teal (`#2DD4BF`)
 
 | Failure Mode | Detection Mechanism | Mitigation & Recovery Behavior | Verified in Prototype? |
 |---|---|---|---|
-| **Infeasible / inconclusive / draft project attempts archival** | `verify_archive_eligibility()` checks `verdict in CERTIFIED_SIM_VERDICTS` | Fail-closed HTTP **`422 VERDICT_NOT_CERTIFIED_FEASIBLE`** or `AUDIT_CHECKSUM_MISMATCH`; zero `sim_archive/` directory created. | Yes (`test_sim_archive.py`) |
-| **Tampered `PATHWAY_DOSSIER.md`, `bioir.json`, `SIM_ARCHIVE_MANIFEST.json`, or `.zip`** | Offline `audit_workspace()` + `verify_sim_archive_manifest()` recomputing BLAKE3 tags `0x01/0x07/0x10/0x16/0x24/0x30/0x31/0x34` | Fail-closed HTTP **`422 AUDIT_CHECKSUM_MISMATCH`** or **`SIM_ARCHIVE_CHECKSUM_MISMATCH`** before any simulation or download proceeds. | Yes (`test_sim_archive.py`) |
+| **Infeasible / inconclusive / draft project attempts archival** | `verify_archive_eligibility()` checks `verdict in CERTIFIED_SIM_VERDICTS` | Fail-closed HTTP **`422 NOT_CERTIFIED`** (or `AUDIT_FAILED` when the offline audit fails); zero `sim_archive/` directory created. | Yes (`test_sim_archive.py`) |
+| **Tampered `PATHWAY_DOSSIER.md`, `bioir.json`, `SIM_ARCHIVE_MANIFEST.json`, or `.zip`** | Offline `audit_workspace()` + `verify_sim_archive_manifest()` recomputing BLAKE3 tags `0x01/0x07/0x10/0x16/0x24/0x30/0x31/0x34` | Fail-closed HTTP **`422 AUDIT_FAILED`** (workspace files) or **`422 ARCHIVE_TAMPERED`** (anything under `sim_archive/`: manifest, `model_spec.json`, the sealed zips, or a manifest whose bytes differ from its canonical serialization) before any simulation or download proceeds; `biofax audit` exits `6`, `/audit` answers `ok:false`, and `/export/bundle` answers `409`. | Yes (`test_sim_archive.py`) |
 | **Build or parity hang / infinite loop** | `run_bounded_process()` enforces monotonic wall-clock `timeout_s` inside `start_new_session=True` | Kills entire process group (`os.killpg(pid, SIGKILL)`), records `TIMEOUT` in SQLite `sim_compile_jobs`, updates manifest, emits SSE `sim_compile_failed`, returns HTTP **`504 SIM_BUILD_TIMEOUT`**. | Yes (`test_sim_archive.py`) |
 | **Missing host C++20 compiler (`g++`/`clang++`) or `cargo`** | `probe_toolchains()` + `shutil.which()` check per target | Graceful per-target `UNSUPPORTED_TOOLCHAIN` status recorded in manifest & SQLite; other targets (`python`, in-app) remain 100% operational. | Yes (`test_sim_archive.py`) |
 | **Rustup shim fails under scrubbed env (`/opt/cargo`, `/opt/rustup`)** | Discovered empirically during Phase 2 benchmarks | `_rust_toolchain_env()` forwards non-secret `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN` strictly to `cargo`/`rustc` compiler invocations while keeping simulator runtime envs fully scrubbed. | Yes (fixed & verified) |
@@ -314,13 +314,12 @@ global-infeasibility certificates, assumption-approval pause). Everything newer 
 | Spec | Shipped |
 |---|---|
 | `GET /simulator` returns `422` for non-certified | Returns **`200 {ready:false, state:"LOCKED", code, detail}`** so the UI shows an honest locked state without a console error. `run`, `compile` and `download` return the typed `422`. |
-| compile body `{target_lang, timeout_s, force_rebuild}` | `{target \| target_lang \| lang, wait, timeout_s}`; `202` with `stream_id = simjob_<project>_<lang>_<ms>`; `wait:true` blocks and returns `{status, state}`. |
+| compile body `{target_lang, timeout_s, force_rebuild}` | `{target \| target_lang \| lang, wait, timeout_s, force_rebuild}`; `202` with `stream_id = simjob_<project>_<lang>_<ms>` when queued; `wait:true` blocks and returns **`200`** `{status, state, cache_hit}`. A `READY` target whose `cache_key` (`model_spec_seal \| toolchain version \| emitter version`) is unchanged is a **cache hit** (`200`, `cache_hit:true`, milliseconds, no new job); `force_rebuild:true` rebuilds anyway. A second request for a target that is already building joins that job. |
 | SSE events | `sim_compile_queued`, `sim_compile_started`, `sim_compile_progress`, `sim_compile_completed`, `sim_compile_failed` (terminal), replayed with `Last-Event-ID`. |
 | disabled function | `422 SIM_FUNCTION_DISABLED` (e.g. `trajectory` without `ODE_PDE`). |
 | download of an unbuilt Rust/C++20 target | `409 SIM_TARGET_NOT_BUILT`; the Python zip is built on demand (<1 s). |
 | errors | `ArchiveAdmissionError`/`SimArchetypeUnsupportedError` -> 422, `SimBuildTimeoutError` -> 504, `ExportLeakDetectedError` -> 409. |
-- `/api/v1/projects/{id}/probe` and `/export/sim?lang=python|sbml|bundle` are unchanged. `/export/sim?lang=rust|cpp20` still answers `501` (capabilities keep
-  `exports.rust/cpp20 = false`); the compiled, parity-gated zips live under `/simulator/*`. `/api/v1/capabilities` gains `simulator_archive`.
+- `/api/v1/projects/{id}/probe` is unchanged. The legacy `/export/sim?lang=python|rust|cpp20` and `biofax export-sim --lang ...` now serve the **sealed archive zip** (`application/zip`, byte-identical to `/simulator/download/{lang}`); an unbuilt Rust/C++20 target is `409 SIM_TARGET_NOT_BUILT`, an unknown language `400`, a failing audit `409`. `/api/v1/capabilities.exports.{python,rust,cpp20}` is derived from the real toolchain probe and `/api/v1/capabilities` carries `simulator_archive`.
 
 ### 9.3 Runtime semantics worth knowing
 - `FIXED_POINT` and `MONTE_CARLO` are covered by the LP ABI only (no dedicated entry points).
@@ -334,12 +333,12 @@ global-infeasibility certificates, assumption-approval pause). Everything newer 
   The UI badge shows `32/32 · Δ=<max|Δ|>` when every comparison matched (tooltip: `85/85 comparisons`).
 - Standalone `verify_parity.py` builds Rust with an explicit `--target-dir <bundle>/target`, so a user-level `CARGO_TARGET_DIR` cannot redirect the binary.
 - Cache GC: `biofax sim-archive gc --max-cache-mb 512` takes both the cache lock and the shared cargo-target lock, never touches project workspaces, sealed
-  `sim_archive/*.zip`, or the shared `biofax_sim_cli`; order: stale temp dirs (>10 min) -> superseded runtime stages -> crate stage -> incremental/debug -> standalone target.
+  `sim_archive/*.zip`, or the shared `biofax_sim_cli`; order: stale temp dirs (>10 min) -> superseded runtime stages -> crate stage -> the standalone target's own build artifacts (binary, deps, fingerprints, incremental) -> the whole standalone target as a last resort.
 
 ### 9.4 UI (Section 5.2)
 Shipped as `static/simulator.js` (new module, `window.SimWB`) + wiring in `app.js` + `styles.css`; no inline script, no `on*=`, no external URL, SVG built from strings
 (no namespace URL literal). The Workbench keeps `pareto-chart`, `probe-glc`, `probe-mu`, `run-probe-btn`, `probe-output` for compatibility. Non-certified projects get
-a locked card (Proof Indigo for `DEFINITIVE_INFEASIBILITY_CERTIFIED`, Amber for inconclusive/draft, Rose for tamper). Sweep ranges re-clamp to the certified box on
+a locked card (Proof Indigo for `DEFINITIVE_INFEASIBILITY_CERTIFIED`, Amber for inconclusive/draft, Crimson for tamper). Sweep ranges re-clamp to the certified box on
 *Reset to Certified Bounds*. `/pareto` now says "Switched to Simulator Workbench."; `/export sim rust|cpp20` points to `/sim compile <lang>`.
 
 ### 9.5 Measured on this machine (4 vCPU, Ubuntu 24.04, rustc 1.97, g++ 13.3, fresh cache)
@@ -352,3 +351,25 @@ a locked card (Proof Indigo for `DEFINITIVE_INFEASIBILITY_CERTIFIED`, Amber for 
 | C++20 target | 5.1 s, parity 85/85, max abs err 6.75e-14 |
 | `biofax_sim_cli --version` with an open stdin | ~2 ms |
 | External `CARGO_TARGET_DIR=/tmp/biofax_ext_cargo_target`, cwd `/tmp/biofax_ext_cwd` | binary resolved there, Tier-1 + Rust + C++20 compiled, nothing written to the cwd |
+
+### 9.6 Reconciliation after the SIM-01 ... SIM-19 audit fixes (as implemented)
+- **Integrity.** `biofax audit`, `/audit` and `/export/bundle` verify `sim_archive/` (BLAKE3 `0x30`-`0x34`) with the verifier shared with `biofax sim-archive verify`
+  (`service/archive_integrity.py`): `ARCHIVE_TAMPERED` -> exit `6` / `ok:false` / `409`. A non-empty `sim_archive/` without `SIM_ARCHIVE_MANIFEST.json` is
+  `ARCHIVE_TAMPERED` and nothing is deleted; only `seal --force` re-seals destructively. The manifest must equal its canonical serialization byte for byte and rejects
+  unknown keys, so a renamed defaulted key cannot slip past the seal. A corrupted `run_results.json` opens as `200` with `integrity:"TAMPERED"` (Crimson rail pill and
+  locked card, never `SIM READY`).
+- **Strict argument contract** (identical in-app, `python`, `rust`, `cpp20`; enforced by the negative-vector gate, 62 vectors, inside every compile): float arguments are
+  finite JSON numbers (no `null`, booleans, strings, `NaN`, `Infinity`, overflow literals such as `1e999`); `steps` / `n_points` are JSON integers within range;
+  `bound_overrides` is an object of `reaction -> [lb, ub]` with finite `lb <= ub`. Violations are `BAD_ARGUMENT` (`400` in-app); a non-object request is `BAD_REQUEST`.
+  `verify_parity.py` prints the full stderr of a failed build and exits `3` (`INTEGRITY_SKIPPED`) when `blake3` is absent unless `--allow-skip-integrity` is given.
+- **Portability.** The Rust runtime crate lives in the package (`biofax_agent/sim/rust_runtime`, shipped as package-data). `sim_rust.zip` carries a pruned runtime-only
+  `Cargo.lock` (no `biofax_hypo_native`) and builds with `cargo build --release --locked`; the first build needs crates.io (or `cargo vendor`). Emission failures are typed `FAILED`
+  outcomes, failed C++ builds leak no `cpp_sim_*` staging directory, sealed zips are `0644`.
+- **Scope honesty.** The manifest records `growth_model` (`gam_atp_proxy` | `none`) and a chassis-specific `scope_qualifier`; with `growth_model:"none"` `mu_min` is
+  informational and every response says so (`growth_note`, `mu_min_binding:false`). Responses for models carrying `MILP_THERMO_LOOPLESS` / `CHEMO_GRAPH_RULE_CHECK` include
+  `scope_caveat` (LP-only evaluation) and the Workbench shows an Amber banner; the standalone targets stay fail-closed `422`.
+- **Leak scanner.** Besides host paths (`/home/`, `/Users/`, `/root/`, `/tmp/`, `/content/`, `file://`, `C:\Users\`), credential regexes and symlink / unsafe-path members, it flags
+  provider environment assignments such as `DEEPSEEK_API_KEY=` and the workspace, its parent, the packs directory and `$HOME` as literals.
+- **Workbench state.** Every response is applied only if its `{projectId, seq}` token is still current; switching project blanks all result panes immediately. A
+  `COMPILING`/`QUEUED` target is reattached by job id on hydration with a 2 s status-poll fallback (also after a server restart); `INTERRUPTED` offers Retry. Sweep /
+  sensitivity / trajectory inputs are range-checked client-side with the same limits as the server.
