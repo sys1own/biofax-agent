@@ -3,8 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#090E18" />
   <title>Biofax-Agent Workspace</title>
-  <link rel="icon" href="data:," />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="/styles.css" />
   <script defer src="/vendor/katex/katex.min.js"></script>
@@ -13,109 +15,242 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">Biofax-Agent <span class="badge">Offline Formal Verification</span></div>
+    <div class="topbar-left">
+      <button id="sidebar-toggle" class="icon-btn" type="button" title="Toggle Projects Rail (Ctrl+B)" aria-label="Toggle Projects Rail">&#9776;</button>
+      <div class="brand">
+        <img src="/biofax-emblem.svg" alt="Biofax-Agent emblem" width="32" height="32" />
+        <div class="brand-lockup">
+          <strong>BIOFAX</strong>
+          <span>AGENT</span>
+        </div>
+        <span class="badge">Offline Formal Verification</span>
+      </div>
+    </div>
     <div class="controls">
-      <label for="chassis-select">Chassis Profile</label>
-      <select id="chassis-select" aria-label="Chassis Profile"></select>
-      <span id="audit-badge" class="audit-badge pending">Audit: Pending</span>
+      <label class="micro-label" for="chassis-select">Chassis Profile</label>
+      <select id="chassis-select" class="mono-select" aria-label="Chassis Profile"></select>
+      <span id="audit-badge" class="audit-badge pending">
+        <svg class="badge-glyph" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+          <polygon points="8,1 14,4.5 14,11.5 8,15 2,11.5 2,4.5" fill="currentColor" opacity="0.22" stroke="currentColor" stroke-width="1.3" />
+          <polyline points="5.2,8.2 7.2,10.2 11,6.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span id="audit-badge-text">AUDIT: PENDING</span>
+      </span>
     </div>
   </header>
 
-  <main class="layout">
-    <aside class="rail" aria-label="Projects Rail">
+  <main id="app-layout" class="layout">
+    <aside id="projects-rail" class="rail" aria-label="Projects Rail">
       <div class="rail-header">
-        <h2>Projects</h2>
-        <input id="project-filter" type="search" placeholder="Filter projects..." />
+        <span class="micro-label">Projects</span>
+        <input id="project-filter" type="search" placeholder="Filter @project or name..." />
       </div>
       <div class="tag-bar">
-        <select id="project-action-mode" aria-label="Tag Action Mode">
+        <div class="segmented" role="group" aria-label="Project Action Mode">
+          <button type="button" class="seg-btn active" data-mode="Auto">Auto</button>
+          <button type="button" class="seg-btn" data-mode="Resume">Resume</button>
+          <button type="button" class="seg-btn" data-mode="Iterate">Iterate</button>
+          <button type="button" class="seg-btn" data-mode="Ask">Ask</button>
+        </div>
+        <select id="project-action-mode" class="sr-only" aria-label="Tag Action Mode">
           <option value="Auto">Auto</option>
           <option value="Resume">Resume</option>
           <option value="Iterate">Iterate</option>
           <option value="Ask">Ask</option>
         </select>
-        <button id="undo-trash-btn" type="button" hidden>Undo Trash</button>
+        <button id="undo-trash-btn" type="button" class="btn-ghost btn-sm" hidden>Undo Trash</button>
       </div>
       <ul id="projects-list" class="projects-list"></ul>
     </aside>
 
     <section class="workspace">
-      <div class="card plan-card">
-        <h2>Plan with Flash (6-Field Interview)</h2>
-        <div class="form-grid">
-          <input id="proj-name" type="text" value="Anaerobic Ethanol Route" placeholder="Project name" />
-          <input id="aeration-regime" type="text" value="anaerobic_batch" placeholder="Aeration / batch regime" />
-          <input id="feedstock-input" type="text" value="D-Glucose (10.0 mmol/gDW/h)" placeholder="Feedstock + uptake ceiling" />
-          <input id="target-product" type="text" value="Ethanol (CHEBI:16236)" placeholder="Target product (ChEBI/InChIKey)" />
-          <input id="mu-min" type="number" step="0.05" value="0.2" placeholder="mu_min (h^-1)" />
-          <input id="budget-cap" type="number" step="0.5" value="2.5" placeholder="Budget cap (USD)" />
+      <!-- 7-Stage CEGIS Run Strip -->
+      <div class="card cegis-strip" aria-label="CEGIS Verification Pipeline">
+        <div class="cegis-nodes" id="cegis-nodes">
+          <div class="cegis-node done" data-stage="Understand"><span class="node-dot"></span><span class="node-label">Understand</span></div>
+          <div class="cegis-conn done"></div>
+          <div class="cegis-node done" data-stage="Diagnose"><span class="node-dot"></span><span class="node-label">Diagnose</span></div>
+          <div class="cegis-conn done"></div>
+          <div class="cegis-node done" data-stage="Propose"><span class="node-dot"></span><span class="node-label">Propose</span></div>
+          <div class="cegis-conn done"></div>
+          <div class="cegis-node active" data-stage="Verify"><span class="node-dot"></span><span class="node-label">Verify</span></div>
+          <div class="cegis-conn"></div>
+          <div class="cegis-node" data-stage="Integrate"><span class="node-dot"></span><span class="node-label">Integrate</span></div>
+          <div class="cegis-conn"></div>
+          <div class="cegis-node" data-stage="Simulate"><span class="node-dot"></span><span class="node-label">Simulate</span></div>
+          <div class="cegis-conn"></div>
+          <div class="cegis-node" data-stage="Evaluate"><span class="node-dot"></span><span class="node-label">Evaluate</span></div>
         </div>
-        <textarea id="directive-input" rows="2">Verify anaerobic glucose to ethanol pathway with exact conservation</textarea>
+        <div class="cegis-telemetry">
+          <span id="telemetry-mode" class="telemetry-pill mono">MODE: EXPLORE</span>
+          <span id="telemetry-cycles" class="telemetry-metric mono">Cycle 0</span>
+          <span id="telemetry-spend" class="telemetry-metric mono">$0.00 / $2.50</span>
+        </div>
+      </div>
+
+      <!-- 6-Field Plan with Flash Interview -->
+      <div class="card plan-card">
+        <div class="card-head">
+          <h2 class="section-title">Plan with Flash <span class="title-sub">6-Field Structured Interview</span></h2>
+          <span class="micro-label">INIT_LOCK Pre-Flight</span>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span class="micro-label">Project Name</span>
+            <input id="proj-name" type="text" value="Anaerobic Ethanol Route" placeholder="Project name" />
+          </label>
+          <label class="field">
+            <span class="micro-label">Aeration / Batch Regime</span>
+            <input id="aeration-regime" type="text" value="anaerobic_batch" placeholder="Aeration / batch regime" />
+          </label>
+          <label class="field">
+            <span class="micro-label">Feedstock + Uptake Ceiling</span>
+            <input id="feedstock-input" type="text" value="D-Glucose (10.0 mmol/gDW/h)" placeholder="Feedstock + uptake ceiling" />
+          </label>
+          <label class="field">
+            <span class="micro-label">Target Product (ChEBI / InChIKey)</span>
+            <input id="target-product" type="text" value="Ethanol (CHEBI:16236)" placeholder="Target product (ChEBI/InChIKey)" />
+          </label>
+          <label class="field">
+            <span class="micro-label">Minimum Growth <span class="no-upper">&mu;</span><sub>min</sub> (h<sup>&minus;1</sup>)</span>
+            <input id="mu-min" class="mono-input" type="number" step="0.05" value="0.2" placeholder="mu_min (h^-1)" />
+          </label>
+          <label class="field">
+            <span class="micro-label">Budget Cap (USD)</span>
+            <input id="budget-cap" class="mono-input" type="number" step="0.5" value="2.5" placeholder="Budget cap (USD)" />
+          </label>
+        </div>
+        <div class="directive-wrap">
+          <div class="directive-head">
+            <label class="micro-label" for="directive-input">Modeling Directive</label>
+            <span id="directive-counter" class="char-counter mono">0 / 8000</span>
+          </div>
+          <textarea id="directive-input" rows="2" maxlength="8000" placeholder="Specify stoichiometric, thermodynamic (MDF), or growth-coupled pathway objective...">Verify anaerobic glucose to ethanol pathway with exact conservation</textarea>
+        </div>
         <div class="btn-row">
-          <button id="plan-flash-btn" type="button">Plan with Flash</button>
+          <button id="plan-flash-btn" type="button" class="btn-ghost">Plan with Flash</button>
           <button id="autofill-run-btn" type="button" class="primary">Auto-fill &amp; Run</button>
         </div>
         <div id="assumptions-card" class="assumptions-card" hidden>
-          <h3>Approve Empirical Assumptions Ledger</h3>
+          <div class="assumptions-head">
+            <h3>Approve Empirical Assumptions Ledger</h3>
+            <span class="unsealed-pill">ASSUMPTIONS PENDING</span>
+          </div>
           <ul id="assumptions-list"></ul>
           <button id="approve-run-btn" type="button" class="primary">Approve Assumptions &amp; Run</button>
         </div>
       </div>
 
+      <!-- Unified Zero-Token Slash Command Strip -->
       <div class="card slash-card">
-        <input id="slash-input" type="text" placeholder="Zero-token slash command: /status /audit /dossier /spec /log /pareto /probe /export" />
-        <button id="slash-run-btn" type="button">Run Command</button>
-        <pre id="slash-output" class="slash-output"></pre>
+        <div class="slash-bar">
+          <span class="slash-prefix mono">/</span>
+          <input id="slash-input" class="mono-input" type="text" placeholder="/status  /audit  /dossier  /spec  /log  /pareto  /probe  /export" />
+          <span class="zero-token-badge">Zero-token</span>
+          <button id="slash-run-btn" type="button" class="btn-ghost">Run</button>
+        </div>
+        <pre id="slash-output" class="slash-output" hidden></pre>
       </div>
 
+      <!-- 5-Tab Evidence Inspector -->
       <div class="card inspector">
         <nav class="tabs" role="tablist">
-          <button class="tab active" data-tab="dossier" role="tab">Pathway Dossier</button>
-          <button class="tab" data-tab="spec" role="tab">Metabolic Spec</button>
+          <button class="tab active" data-tab="dossier" role="tab">
+            <span class="tab-dot dot-teal"></span>Pathway Dossier
+          </button>
+          <button class="tab" data-tab="spec" role="tab">
+            <span class="tab-dot dot-amber"></span>Metabolic Spec
+          </button>
           <button class="tab" data-tab="log" role="tab">Progress &amp; Tree Log</button>
           <button class="tab" data-tab="pareto" role="tab">Pareto &amp; Probe</button>
           <button class="tab" data-tab="audit" role="tab">Audit &amp; Export</button>
         </nav>
 
         <div id="tab-dossier" class="tab-panel active">
-          <div class="panel-head">
-            <span class="seal-pill">BLAKE3 Sealed (0x16)</span>
+          <div class="trust-box trust-sealed">
+            <div class="panel-head">
+              <div class="pill-group">
+                <span class="seal-pill">SEALED &middot; BLAKE3 0x16</span>
+                <span id="dossier-hash-chip" class="hash-chip mono">awaiting seal</span>
+              </div>
+              <span class="micro-label">Cryptographic Evidence Boundary</span>
+            </div>
+            <div id="dossier-render" class="markdown-body"></div>
           </div>
-          <div id="dossier-render" class="markdown-body"></div>
         </div>
 
         <div id="tab-spec" class="tab-panel">
-          <div class="panel-head">
-            <span class="unsealed-pill">UNSEALED / EXPLORATORY</span>
-            <button id="gen-spec-btn" type="button">Generate / Refresh Spec</button>
+          <div class="trust-box trust-unsealed">
+            <div class="panel-head">
+              <span class="unsealed-pill">UNSEALED &middot; EXPLORATORY</span>
+              <button id="gen-spec-btn" type="button" class="btn-ghost btn-sm">Generate / Refresh Spec</button>
+            </div>
+            <div class="unsealed-notice">
+              Unsealed guidance only &mdash; not covered by BLAKE3 <code>0x16</code> verification seal. Use <strong>Pathway Dossier</strong> for certified mathematical facts.
+            </div>
+            <div id="spec-render" class="markdown-body"></div>
           </div>
-          <div id="spec-render" class="markdown-body"></div>
         </div>
 
         <div id="tab-log" class="tab-panel">
-          <pre id="log-render" class="log-body"></pre>
+          <pre id="log-render" class="log-body mono"></pre>
         </div>
 
         <div id="tab-pareto" class="tab-panel">
-          <svg id="pareto-chart" viewBox="0 0 420 220" width="420" height="220" class="pareto-svg"></svg>
-          <div class="probe-controls">
-            <label>Glucose uptake <input id="probe-glc" type="number" value="10.0" step="1" /></label>
-            <label>mu_min <input id="probe-mu" type="number" value="0.2" step="0.05" /></label>
-            <button id="run-probe-btn" type="button">Zero-Token Probe</button>
+          <div class="pareto-grid">
+            <div class="pareto-plot-wrap">
+              <div class="panel-head">
+                <span class="micro-label">Growth-Coupled Pareto Frontier (<span class="no-upper">&mu;</span> vs <span class="no-upper">v</span><sub>prod</sub>)</span>
+                <span class="micro-label mono">NSGA-II / Exact LP</span>
+              </div>
+              <svg id="pareto-chart" viewBox="0 0 460 240" width="460" height="240" class="pareto-svg"></svg>
+            </div>
+            <div class="probe-panel">
+              <span class="micro-label">Zero-Token Point Probe</span>
+              <div class="probe-controls">
+                <label class="field">
+                  <span class="micro-label">Glucose Uptake (mmol/gDW/h)</span>
+                  <input id="probe-glc" class="mono-input" type="number" value="10.0" step="1" />
+                </label>
+                <label class="field">
+                  <span class="micro-label"><span class="no-upper">&mu;</span><sub>min</sub> (h<sup>&minus;1</sup>)</span>
+                  <input id="probe-mu" class="mono-input" type="number" value="0.2" step="0.05" />
+                </label>
+                <button id="run-probe-btn" type="button" class="primary">Zero-Token Probe</button>
+              </div>
+              <pre id="probe-output" class="slash-output mono"></pre>
+            </div>
           </div>
-          <pre id="probe-output" class="slash-output"></pre>
         </div>
 
         <div id="tab-audit" class="tab-panel">
-          <div class="btn-row">
-            <button id="run-audit-btn" type="button">Run Live Audit</button>
-            <button id="export-sbml-btn" type="button">Export SBML L3</button>
-            <button id="export-bundle-btn" type="button">Export Sanitized Bundle (.zip)</button>
-            <button id="export-sim-py-btn" type="button">Export Sim (Python)</button>
-            <button id="export-sim-rs-btn" type="button">Export Sim (Rust)</button>
-            <button id="export-sim-cpp-btn" type="button">Export Sim (C++20)</button>
+          <div class="export-grid">
+            <button id="run-audit-btn" type="button" class="export-card">
+              <strong>Run Live Audit</strong>
+              <span>Verify BLAKE3 0x16 &amp; SQLite billing chain</span>
+            </button>
+            <button id="export-sbml-btn" type="button" class="export-card">
+              <strong>Export SBML L3</strong>
+              <span>SBML Level 3 v2 FBC XML</span>
+            </button>
+            <button id="export-bundle-btn" type="button" class="export-card">
+              <strong>Export Audit Bundle (.zip)</strong>
+              <span>Sanitized sealed dossier &amp; manifest</span>
+            </button>
+            <button id="export-sim-py-btn" type="button" class="export-card">
+              <strong>Standalone Sim (Python)</strong>
+              <span>Deterministic offline oracle</span>
+            </button>
+            <button id="export-sim-rs-btn" type="button" class="export-card">
+              <strong>Standalone Sim (Rust)</strong>
+              <span>Clarabel / MPRK22 runtime</span>
+            </button>
+            <button id="export-sim-cpp-btn" type="button" class="export-card">
+              <strong>Standalone Sim (C++20)</strong>
+              <span>Header-only numerical kernel</span>
+            </button>
           </div>
-          <pre id="audit-output" class="slash-output"></pre>
+          <pre id="audit-output" class="slash-output mono"></pre>
         </div>
       </div>
     </section>

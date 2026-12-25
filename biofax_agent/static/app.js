@@ -16,6 +16,15 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function verdictClass(status) {
+  const s = (status || "").toUpperCase();
+  if (s.includes("INFEASIBILITY")) return "verdict-proof";
+  if (s.includes("CERTIFIED") || s.includes("ACHIEVED") || s.includes("CONVERGED")) return "verdict-ok";
+  if (s.includes("TAMPER") || s.includes("FATAL")) return "verdict-err";
+  if (s.includes("STALL") || s.includes("BREAKER")) return "verdict-stall";
+  return "verdict-warn";
+}
+
 function renderMarkdownWithKatex(md) {
   let html = window.marked ? window.marked.parse(md || "") : (md || "");
   if (window.katex) {
@@ -30,28 +39,51 @@ function renderMarkdownWithKatex(md) {
   return html;
 }
 
-function renderParetoChart(points) {
+function renderParetoChart(points, activeIdx = 0) {
   const svg = document.getElementById("pareto-chart");
   const pts = points && points.length ? points : [{ mu: 0.2, v_prod: 18 }, { mu: 0.5, v_prod: 15 }, { mu: 0.8, v_prod: 12 }];
   const maxMu = Math.max(...pts.map((p) => p.mu), 1.0);
   const maxV = Math.max(...pts.map((p) => p.v_prod), 20.0);
-  const coords = pts.map((p) => ({
-    x: 45 + (p.mu / maxMu) * 340,
-    y: 185 - (p.v_prod / maxV) * 150,
+  const coords = pts.map((p, idx) => ({
+    x: 52 + (p.mu / maxMu) * 375,
+    y: 200 - (p.v_prod / maxV) * 165,
     p,
+    idx,
   }));
+  const gridY = [0.25, 0.5, 0.75, 1.0]
+    .map((f) => {
+      const y = (200 - f * 165).toFixed(1);
+      return `<line x1="52" y1="${y}" x2="435" y2="${y}" stroke="rgba(148,163,184,0.12)" stroke-dasharray="3,3" />`;
+    })
+    .join("");
   const poly = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
   const circles = coords
-    .map((c) => `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="5" fill="#38bdf8"><title>mu=${c.p.mu}, v_prod=${c.p.v_prod}</title></circle>`)
+    .map((c) => {
+      const isAct = c.idx === activeIdx;
+      const fill = isAct ? "#E2ECF5" : "#2DD4BF";
+      const r = isAct ? "6" : "4.5";
+      return `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#070B12" stroke-width="1.5"><title>mu=${c.p.mu}, v_prod=${c.p.v_prod}</title></circle>`;
+    })
     .join("");
   svg.innerHTML = `
-    <line x1="45" y1="185" x2="395" y2="185" stroke="#475569" />
-    <line x1="45" y1="25" x2="45" y2="185" stroke="#475569" />
-    <text x="200" y="210" fill="#94a3b8" font-size="11">Growth Rate mu (h^-1)</text>
-    <text x="8" y="105" fill="#94a3b8" font-size="11" transform="rotate(-90 12 105)">v_prod</text>
-    <polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${poly}" />
+    ${gridY}
+    <line x1="52" y1="200" x2="435" y2="200" stroke="rgba(148,163,184,0.28)" />
+    <line x1="52" y1="25" x2="52" y2="200" stroke="rgba(148,163,184,0.28)" />
+    <text x="220" y="226" fill="#94A3B8" font-size="11" font-family="monospace">Growth Rate mu (h^-1)</text>
+    <text x="14" y="120" fill="#94A3B8" font-size="11" font-family="monospace" transform="rotate(-90 14 120)">v_prod</text>
+    <polyline fill="none" stroke="#2DD4BF" stroke-width="2" points="${poly}" />
     ${circles}
   `;
+}
+
+function updateDirectiveCounter() {
+  const ta = document.getElementById("directive-input");
+  const counter = document.getElementById("directive-counter");
+  if (ta && counter) counter.textContent = `${ta.value.length} / 8000`;
+}
+
+function toggleRail() {
+  document.getElementById("app-layout").classList.toggle("rail-collapsed");
 }
 
 async function loadCapabilities() {
@@ -71,25 +103,37 @@ async function refreshProjects() {
     if (filter && !p.name.toLowerCase().includes(filter) && !p.project_id.toLowerCase().includes(filter)) continue;
     const li = document.createElement("li");
     if (p.project_id === state.activeProjectId) li.className = "selected";
-    const info = document.createElement("span");
+
+    const meta = document.createElement("div");
+    meta.className = "proj-meta";
+
     const strong = document.createElement("strong");
     strong.textContent = p.name;
-    const br = document.createElement("br");
-    const small = document.createElement("small");
-    small.textContent = `@project:${p.project_id} [${p.status}]`;
-    info.append(strong, br, small);
-    li.appendChild(info);
+
+    const idSpan = document.createElement("span");
+    idSpan.className = "proj-id";
+    idSpan.textContent = `@project:${p.project_id}`;
+
+    const pill = document.createElement("span");
+    pill.className = `verdict-pill ${verdictClass(p.status)}`;
+    pill.textContent = p.status || "PENDING";
+
+    meta.append(strong, idSpan, pill);
+    li.appendChild(meta);
+
     const trashBtn = document.createElement("button");
+    trashBtn.type = "button";
+    trashBtn.className = "trash-btn";
     trashBtn.textContent = "Trash";
-    trashBtn.onclick = async (e) => {
+    trashBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
       await api(`/api/v1/projects/${p.project_id}/trash`, { method: "POST" });
       state.lastTrashedId = p.project_id;
       document.getElementById("undo-trash-btn").hidden = false;
       await refreshProjects();
-    };
+    });
     li.appendChild(trashBtn);
-    li.onclick = () => selectProject(p.project_id);
+    li.addEventListener("click", () => selectProject(p.project_id));
     ul.appendChild(li);
   }
 }
@@ -109,8 +153,11 @@ async function runAudit() {
   if (!state.activeProjectId) return;
   const res = await api(`/api/v1/projects/${state.activeProjectId}/audit`);
   const badge = document.getElementById("audit-badge");
-  badge.textContent = res.ok ? "Audit: VERIFIED (0x16)" : "Audit: TAMPER / MISSING";
+  const badgeText = document.getElementById("audit-badge-text");
+  badgeText.textContent = res.ok ? "AUDIT: VERIFIED · 0x16" : "AUDIT: TAMPER / MISSING";
   badge.className = `audit-badge ${res.ok ? "ok" : "fail"}`;
+  const chip = document.getElementById("dossier-hash-chip");
+  if (chip) chip.textContent = res.dossier_seal ? `blake3:${String(res.dossier_seal).slice(0, 12)}` : "unverified";
   document.getElementById("audit-output").textContent = JSON.stringify(res, null, 2);
 }
 
@@ -133,6 +180,7 @@ function switchTab(name) {
 async function handleSlashCommand(raw) {
   const cmd = (raw || "").trim().split(/\s+/)[0];
   const out = document.getElementById("slash-output");
+  out.hidden = false;
   if (cmd === "/status") {
     out.textContent = JSON.stringify({ activeProjectId: state.activeProjectId, totalProjects: state.projects.length });
   } else if (cmd === "/audit") {
@@ -157,13 +205,14 @@ async function handleSlashCommand(raw) {
     out.textContent = "Zero-token probe executed.";
   } else if (cmd === "/export") {
     switchTab("audit");
-    out.textContent = "Use Export buttons in Audit & Export tab.";
+    out.textContent = "Use Export cards in Audit & Export tab.";
   } else {
     out.textContent = `Unknown slash command: ${cmd}`;
   }
 }
 
 async function createAndRunProject() {
+  const cap = parseFloat(document.getElementById("budget-cap").value || "2.5");
   const proj = await api("/api/v1/projects", {
     method: "POST",
     body: JSON.stringify({
@@ -176,16 +225,36 @@ async function createAndRunProject() {
     method: "POST",
     body: JSON.stringify({
       project_id: proj.project_id,
-      budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "2.5"),
+      budget_cap_usd: cap,
       assumptions_approved: true,
     }),
   });
+  document.getElementById("telemetry-cycles").textContent = "Cycle 1";
+  document.getElementById("telemetry-spend").textContent = `$0.00 / $${cap.toFixed(2)}`;
   await selectProject(proj.project_id);
 }
 
 window.addEventListener("DOMContentLoaded", async () => {
   await loadCapabilities();
   await refreshProjects();
+  updateDirectiveCounter();
+
+  document.getElementById("sidebar-toggle").addEventListener("click", toggleRail);
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      toggleRail();
+    }
+  });
+
+  document.getElementById("directive-input").addEventListener("input", updateDirectiveCounter);
+
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      document.getElementById("project-action-mode").value = btn.dataset.mode;
+    });
+  });
 
   document.querySelectorAll(".tab").forEach((b) => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
@@ -236,6 +305,9 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("run-audit-btn").addEventListener("click", runAudit);
   document.getElementById("slash-run-btn").addEventListener("click", () => {
     handleSlashCommand(document.getElementById("slash-input").value);
+  });
+  document.getElementById("slash-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") handleSlashCommand(e.target.value);
   });
 
   document.getElementById("export-sbml-btn").addEventListener("click", () => {
