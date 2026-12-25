@@ -83,3 +83,13 @@ def test_probe_readout_never_tiles_hardware_setpoints() -> None:
     body = JS.split("function hybridTiles")[1].split("function lock")[0]
     assert "hwNames" in body and "hwNames.has(k)" in body
     assert "hardware_vars" in body
+
+
+def test_hybrid_toggle_on_without_a_known_domain_fails_closed_in_the_ui() -> None:
+    body = APP.split("function withHybridFields")[1].split("function invalidateHybridPlan")[0]
+    assert "HYBRID_DOMAIN_REQUIRED" in body and "if (!info) throw" in body  # never a silent metered pure-metabolic run
+
+
+def test_hybrid_probe_tiles_precede_the_metabolic_tiles_so_solved_outputs_stay_above_the_fold() -> None:
+    seg = JS.split('$("probe-readout").innerHTML = domainChip(resp)')[1][:260]
+    assert seg.index("hybridReadout(") < seg.index("readout([")

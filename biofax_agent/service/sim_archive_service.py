@@ -220,7 +220,7 @@ def scope_fields(manifest: SimArchiveManifest) -> dict[str, Any]:
     }
 
 
-def run_archived_simulator(pdir: Path, packs_dir: Path | None, function: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+def _run_archived_core(pdir: Path, packs_dir: Path | None, function: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
     manifest, spec = verify_sim_archive_manifest(pdir, packs_dir)
     fn_ok = {f.name: f for f in manifest.functions}
     if function in fn_ok and not fn_ok[function].enabled:
@@ -236,6 +236,48 @@ def run_archived_simulator(pdir: Path, packs_dir: Path | None, function: str, ar
     resp["certified_domain"] = manifest.domain_box.model_dump(mode="json")
     resp.update(scope_fields(manifest))
     return resp
+
+
+def run_archived_simulator(pdir: Path, packs_dir: Path | None, function: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The single entry point of every surface (HTTP, CLI, slash commands): hybrid projects additionally couple the zero-token
+    process-system probe (with optional hardware setpoints) to the metabolic probe; default-off projects are untouched."""
+    hyb = _hybrid_blocks(pdir)
+    if hyb is None:
+        return _run_archived_core(pdir, packs_dir, function, args)
+    a = dict(args) if isinstance(args, dict) else {}
+    hardware = a.pop("hardware", None)
+    if hardware is not None and not isinstance(hardware, dict):
+        raise ValueError("BAD_ARGUMENT: 'hardware' must be an object of {name: number}")
+    out = _run_archived_core(pdir, packs_dir, function, a)
+    if function == "probe" and out.get("ok") and isinstance(out.get("result"), dict):
+        res = out["result"]
+        v, mu = res.get("v_prod_max"), res.get("mu_min", 0.0)
+        if v is None:
+            res["hybrid"] = {"solve_status": "SKIPPED", "reason": f"metabolic model is {res.get('fba_status')} at this operating point", "llm_tokens_used": 0}
+        else:
+            hp = run_hybrid_probe(hyb[0], float(v), float(mu), hardware)
+            res["hybrid"] = hp
+            if hp["domain_status"] == OUT_OF_DOMAIN:
+                dc = out.get("domain_check") or {}
+                dc["in_certified_domain"], dc["status_tag"] = False, OUT_OF_DOMAIN
+                dc["violations"] = [*dc.get("violations", []), *hp["violations"]]
+                out["domain_check"], out["domain_status"] = dc, OUT_OF_DOMAIN
+    return out
+
+
+def _hybrid_blocks(pdir: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """(hybrid IR json, run_results hybrid block) for a certified hybrid project; None for every default-off project."""
+    ir_p, res_p = pdir / "model" / "hybrid_ir.json", pdir / "run_results.json"
+    if not (ir_p.is_file() and res_p.is_file()):
+        return None
+    try:
+        hyb = json.loads(res_p.read_text(encoding="utf-8")).get("hybrid")
+        if not hyb or hyb.get("status") != "PASS":
+            return None
+        return json.loads(ir_p.read_text(encoding="utf-8")), hyb
+    except (OSError, ValueError):
+        return None
+
 
 
 # ------------------------------------------------------------------------------------------- compilation
@@ -455,43 +497,12 @@ class SimArchiveService:
 
     @staticmethod
     def _hybrid_of(pdir: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        """(hybrid IR json, run_results hybrid block) for a certified hybrid project; None for every default-off project."""
-        ir_p, res_p = pdir / "model" / "hybrid_ir.json", pdir / "run_results.json"
-        if not ir_p.is_file() or not res_p.is_file():
-            return None
-        try:
-            hyb = json.loads(res_p.read_text(encoding="utf-8")).get("hybrid")
-            if not hyb or hyb.get("status") != "PASS":
-                return None
-            return json.loads(ir_p.read_text(encoding="utf-8")), hyb
-        except (OSError, ValueError):
-            return None
+        return _hybrid_blocks(pdir)
 
     def run(self, project_id: str, function: str, args: dict[str, Any] | None) -> dict[str, Any]:
         pdir = self._pdir(project_id)
         self.ensure_archive(project_id)
-        hyb = self._hybrid_of(pdir)
-        if hyb is None:
-            return run_archived_simulator(pdir, self._packs_dir(), function, args)
-        a = dict(args) if isinstance(args, dict) else {}
-        hardware = a.pop("hardware", None)
-        if hardware is not None and not isinstance(hardware, dict):
-            raise ValueError("BAD_ARGUMENT: 'hardware' must be an object of {name: number}")
-        out = run_archived_simulator(pdir, self._packs_dir(), function, a)
-        if function == "probe" and out.get("ok") and isinstance(out.get("result"), dict):
-            res = out["result"]
-            v, mu = res.get("v_prod_max"), res.get("mu_min", 0.0)
-            if v is None:
-                res["hybrid"] = {"solve_status": "SKIPPED", "reason": f"metabolic model is {res.get('fba_status')} at this operating point", "llm_tokens_used": 0}
-            else:
-                hp = run_hybrid_probe(hyb[0], float(v), float(mu), hardware)
-                res["hybrid"] = hp
-                if hp["domain_status"] == OUT_OF_DOMAIN:
-                    dc = out.get("domain_check") or {}
-                    dc["in_certified_domain"], dc["status_tag"] = False, OUT_OF_DOMAIN
-                    dc["violations"] = [*dc.get("violations", []), *hp["violations"]]
-                    out["domain_check"], out["domain_status"] = dc, OUT_OF_DOMAIN
-        return out
+        return run_archived_simulator(pdir, self._packs_dir(), function, args)
 
     def _rail_signature(self, pdir: Path) -> tuple[Any, ...]:
         """Cache key over every input the rail verdict depends on, incl. the SQLite WAL and the sealed data packs."""

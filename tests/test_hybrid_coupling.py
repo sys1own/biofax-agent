@@ -132,6 +132,21 @@ def test_h3_out_of_scope_domain_is_refused_unsuitable_at_zero_spend(tmp_path: Pa
     assert h.providers == []
 
 
+@pytest.mark.parametrize("limit", [-5, 0])
+def test_h3_non_positive_upper_limit_is_refused_before_any_provider_call(tmp_path: Path, limit: float) -> None:
+    """Live-discovered (L5): a negative hardware limit was accepted by plan/preflight and only a wasted planner call hinted at it."""
+    h = Harness(tmp_path, [MIXED_ACID_NETWORK])
+    body = {**SPEC, "hybrid_mode": True, "hybrid_domain": "BIOREACTOR_TRANSPORT", "hybrid_overrides": {"A_jacket_max_m2": limit}}
+    for path in ("/api/v1/projects", "/api/v1/plan"):
+        r = h.client.post(path, json=body)
+        assert r.status_code == 400 and r.json()["error"] == "BAD_REQUEST", (path, r.status_code, r.text)
+        assert "upper limit must be a positive number" in r.text
+    assert h.providers == []  # $0.00
+    with pytest.raises(ValueError):
+        build_hybrid_contract("BIOREACTOR_TRANSPORT", None, {"A_jacket_max_m2": limit})
+    assert build_hybrid_contract("BIOREACTOR_TRANSPORT", None, {"A_jacket_max_m2": 0.005}).contract_seal  # tiny but positive is fine
+
+
 # ------------------------------------------------------------------------------------- H4 safe expression language
 def test_h4_json_ast_evaluator_is_closed_and_never_executes_text() -> None:
     expr = {"op": "add", "args": [{"op": "var", "name": "x"}, {"op": "const", "value": 2.0, "unit": "dimensionless"}]}
@@ -369,3 +384,24 @@ def test_hybrid_modules_contain_no_dynamic_code_execution() -> None:
         tree = ast.parse((REPO / "biofax_agent" / rel).read_text())
         calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
         assert not calls & {"eval", "exec", "compile", "__import__"}, rel
+
+
+# ------------------------------------------------------------- live-discovered: CLI probe must be hybrid-aware (L3)
+def test_cli_sim_archive_run_accepts_hardware_setpoints_like_the_http_surface(tmp_path: Path) -> None:
+    """Regression (found live in L3): `biofax sim-archive run --args '{"hardware": ...}'` used to bypass the hybrid coupling and
+    answer BAD_ARGUMENT, because only the HTTP service wrapped run_archived_simulator. Every surface now shares one entry point."""
+    h = Harness(tmp_path, [MIXED_ACID_NETWORK])
+    pid = _hybrid_project(h, "BIOREACTOR_TRANSPORT")
+    _run_certified(h, pid)
+    runner = CliRunner()
+    ok = runner.invoke(cli_main, ["sim-archive", "run", "--project", str(h.pdir(pid)), "--function", "probe", "--args", '{"hardware": {"V_reactor_m3": 2.0}}'])
+    assert ok.exit_code == 0, ok.output
+    body = json.loads(ok.stdout)
+    assert body["domain_status"] == "IN_CERTIFIED_DOMAIN" and body["result"]["hybrid"]["solve_status"] == "OK"
+    oob = runner.invoke(cli_main, ["sim-archive", "run", "--project", str(h.pdir(pid)), "--function", "probe", "--args", '{"hardware": {"V_reactor_m3": 5000}}'])
+    assert oob.exit_code == 0 and json.loads(oob.stdout)["domain_status"] == "OUT_OF_CERTIFIED_DOMAIN"
+    plain = Harness(tmp_path / "plain", [MIXED_ACID_NETWORK])
+    ppid = plain.project()
+    _run_certified(plain, ppid)
+    bad = runner.invoke(cli_main, ["sim-archive", "run", "--project", str(plain.pdir(ppid)), "--function", "probe", "--args", '{"hardware": {"V_reactor_m3": 2.0}}'])
+    assert bad.exit_code != 0  # default-off projects keep rejecting hardware setpoints

@@ -999,7 +999,8 @@ function hybridLimitValue() {
 function withHybridFields(body, forPlan = false) {
   if (!state.hybrid.enabled) return body;
   const info = hybridDomainInfo(byId("hybrid-domain-select").value);
-  if (!info) return body;
+  // fail closed: with the toggle ON a missing / unknown domain must never degrade into a silent pure-metabolic (metered) run
+  if (!info) throw Object.assign(new Error("Hybrid mode is on but no supported process domain is selected."), { code: "HYBRID_DOMAIN_REQUIRED" });
   const overrides = { ...state.hybrid.overrides };
   const lim = hybridLimitValue();
   if (lim !== null) overrides[info.limit] = lim;

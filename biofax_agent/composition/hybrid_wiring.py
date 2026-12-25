@@ -748,7 +748,12 @@ def apply_overrides(contract: HybridCouplingContract, overrides: dict[str, Any] 
                 pool[i] = hv.model_copy(update={"lo": lo, "hi": hi, "default_value": df})
     for i, c in enumerate(cons):
         if c.constraint_id in ov:
-            cons[i] = c.model_copy(update={"threshold": num(c.constraint_id, ov.pop(c.constraint_id))})
+            thr = num(c.constraint_id, ov.pop(c.constraint_id))
+            if c.comparator == "<=" and thr <= 0.0:
+                # every upper-limit metric in the allow-listed templates is a non-negative physical quantity: a limit at or
+                # below zero can never be met, so refuse it up front (zero cost) instead of "proving" infeasibility of nonsense
+                raise ValueError(f"override '{c.constraint_id}': an upper limit must be a positive number (got {thr:g})")
+            cons[i] = c.model_copy(update={"threshold": thr})
     for i, b in enumerate(bridges):
         fac = list(b.conversion_factors)
         changed = False

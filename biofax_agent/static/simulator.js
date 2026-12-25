@@ -470,12 +470,13 @@ const SimWB = (() => {
       out.textContent = JSON.stringify(resp, null, 2);
       const feasible = r.fba_status === "OPTIMAL" && r.v_prod_max !== null;
       const ood = resp.domain_status === "OUT_OF_CERTIFIED_DOMAIN";
-      $("probe-readout").innerHTML = domainChip(resp) + readout([
+      // solved coupled outputs (constraints / objectives) come first so they stay above the fold; metabolic tiles follow
+      $("probe-readout").innerHTML = domainChip(resp) + (hy && r.hybrid ? hybridReadout(r.hybrid, hy) : "") + readout([
         ["v_prod_max", feasible ? num(r.v_prod_max, 6) : r.fba_status, feasible ? (ood ? "amber" : "teal") : "rose"],
         ["exact residual", r.residual === null || r.residual === undefined ? "\u2014" : num(r.residual, 3)],
         ["MDF (kJ/mol)", r.mdf_kj_mol === null || r.mdf_kj_mol === undefined ? (r.mdf_status || "\u2014") : num(r.mdf_kj_mol, 5)],
         ["parity \u0394 (HiGHS vs Rust)", np.available ? num(np.max_abs_err, 3) : "n/a"],
-      ]) + (hy && r.hybrid ? hybridReadout(r.hybrid, hy) : "");
+      ]);
       state.probePoint = feasible ? { mu: r.mu_min, v_prod: r.v_prod_max } : { mu: r.mu_min, v_prod: null, infeasible: true };
       renderParetoChart(state.paretoPoints);
       reveal($("probe-readout"));
