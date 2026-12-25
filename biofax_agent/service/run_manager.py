@@ -183,8 +183,20 @@ def render_dossier(run_id: str, outcome: RunOutcome, pdir: Path, loader: DataPac
             f"{len(outcome.flux)} reactions carry flux at the optimum.",
             *_flux_table(outcome),
         ]))
-        sections.append(("Epistemic Gates", [f"`{g['gate']}`: {'PASS' if g['passed'] else 'FAIL'} — {g['detail']}" for g in outcome.gates]))
+        sections.append(("Epistemic Gates", [f"`{g['gate']}`: {g.get('status') or ('PASS' if g['passed'] else 'FAIL')} — {g['detail']}" for g in outcome.gates]))
         sections.append(("Assumptions Ledger", _ledger_lines(outcome)))
+    if outcome.global_bound.get("certificate"):
+        gbd = outcome.global_bound
+        cert = gbd["certificate"]
+        terms = ", ".join(f"`{k}`: {v[0]}/{v[1]}" for k, v in sorted(cert["dual_ray"].items()))
+        sections.append(("Global Infeasibility Proof (exact rational Farkas certificate)", [
+            gbd["detail"],
+            f"Farkas ray y >= 0 with y^T A >= 0 and y^T b = {cert['rhs_dot_product'][0]}/{cert['rhs_dot_product'][1]} < 0, "
+            f"verified exactly over the rationals by the frozen verifier; certificate seal `{gbd['certificate_seal']}` (0x20).",
+            f"Support ({len(cert['support_constraints'])} constraints): {terms}",
+            "No LLM was consulted and no money was spent: the proof is candidate-independent (every reaction in the sealed superset "
+            "is relaxed to reversible and unbounded).",
+        ]))
     sections.append(("CEGIS History", [
         f"Cycle {c['cycle']}: **{c['status']}** at {c['stage']}" + (f" — {c['reasons'][0]}" if c["reasons"] else "") + f" (${c['cost_usd']:.5f})"
         for c in outcome.cycle_log
@@ -197,11 +209,12 @@ def render_dossier(run_id: str, outcome: RunOutcome, pdir: Path, loader: DataPac
         f"Settled spend ${outcome.spent_usd:.6f} of hard cap ${outcome.cap_usd:.2f}; tokens prompt={outcome.tokens.get('prompt', 0)}, "
         f"cached={outcome.tokens.get('cached', 0)}, completion={outcome.tokens.get('completion', 0)}.",
     ]))
-    sections.append(("Certification Scope", [
-        f"Scope: `{CERT_SCOPE_PATHWAY_ONLY}` — the proposed pathway block was verified (exact conservation, flux feasibility, MDF, "
-        "32-point parity); the chassis is represented only by its sealed energy / cofactor / baseline pack, NOT by a genome-scale "
-        "reaction table, so presence of these reactions in the host genome is unchecked.",
-    ]))
+    if outcome.verdict == "CERTIFIED_FEASIBLE":
+        sections.append(("Certification Scope", [
+            f"Scope: `{CERT_SCOPE_PATHWAY_ONLY}` — the proposed pathway block was verified (exact conservation, flux feasibility, MDF, "
+            "32-point parity); the chassis is represented only by its sealed energy / cofactor / baseline pack, NOT by a genome-scale "
+            "reaction table, so presence of these reactions in the host genome is unchecked.",
+        ]))
     sections.append(("Scope Statement", [
         "Verification covers the LLM-proposed core network plus deterministic boundary reactions; the bundled prototype pack carries no "
         "genome-scale reaction table, so reaction presence in the host genome is not cross-checked. Growth is an ATP-demand proxy.",
@@ -250,6 +263,7 @@ def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPa
         "product_flux": outcome.product_flux, "flux": outcome.flux, "mdf": outcome.mdf, "parity": outcome.parity,
         "pareto": outcome.pareto, "gates": outcome.gates, "cycle_log": outcome.cycle_log,
         "refutations": outcome.refutations, "stop_reason": outcome.stop_reason, "exploratory_notes": outcome.exploratory_notes,
+        "global_bound": outcome.global_bound,
     }
     _atomic_write_json(pdir / RESULTS_FILE, results)
     results_seal = seal_results_bytes((pdir / RESULTS_FILE).read_bytes())

@@ -7,7 +7,13 @@ from typing import Any
 
 from biofax_agent.schemas.bioir import BioIR
 from biofax_agent.sim.native_runtime import NativeRuntimeUnavailable, native_status, solve_lp_batch_native
-from biofax_agent.sim.network_lp import BIG_M, build_flux_model, mdf_analysis, solve_lp, to_native_problem
+from biofax_agent.sim.network_lp import (
+    build_flux_model,
+    mdf_analysis,
+    operating_point_model,
+    solve_lp,
+    to_native_problem,
+)
 
 EXCHANGE_PREFIX = "EX_"
 PROBE_PARAMS = frozenset({"glucose_uptake", "mu_min"})
@@ -42,7 +48,7 @@ def run_model_probe(bioir_json: dict[str, Any], lock: dict[str, Any], params: di
         raise ValueError("glucose_uptake and mu_min must be numbers") from exc
     if not (0.0 <= uptake <= 1000.0) or not (0.0 <= mu_min <= 10.0):
         raise ValueError("glucose_uptake must be in [0, 1000] and mu_min in [0, 10]")
-    probe_model = model.with_bounds({feed_ex: (-uptake, 0.0), "ATPM_DEMAND": (ngam + gam * mu_min, BIG_M)})
+    probe_model = operating_point_model(model, feed_ex, uptake, "ATPM_DEMAND", ngam, gam, mu_min)
 
     py = solve_lp(probe_model, {prod_ex: 1.0}, maximize=True)
     out: dict[str, Any] = {

@@ -27,6 +27,8 @@ from biofax_agent.composition.gem_wiring import wire_pathway_to_chassis
 from biofax_agent.consistency.level2_ranges import check_level2_ranges
 from biofax_agent.consistency.level3_network import check_energy_and_thermo_cycles
 from biofax_agent.control.context_builder import EpochContextCompiler
+from biofax_agent.control.global_bound import CERTIFIED as GLOBAL_CERTIFIED
+from biofax_agent.control.global_bound import INORGANIC_EXCHANGE, attempt_global_bound
 from biofax_agent.control.llm_two_stage import (
     COFACTOR_SPECIES,
     STAGE_B_INSTRUCTION,
@@ -75,7 +77,9 @@ from biofax_agent.sim.network_lp import (
     build_flux_model,
     exact_residual,
     find_exact_farkas_certificate,
+    max_growth_rate,
     mdf_analysis,
+    operating_point_model,
     single_species_repairs,
     solve_lp,
     to_native_problem,
@@ -85,7 +89,6 @@ from biofax_agent.storage.sealing import SealTag, seal_jcs
 from biofax_agent.storage.state_db import StateDB
 
 STAGES = ("Understand", "Diagnose", "Propose", "Verify", "Integrate", "Simulate", "Evaluate")
-INORGANIC_EXCHANGE = ("h2o_c", "h_c", "pi_c", "co2_c")
 EXCHANGE_PREFIX = "EX_"
 ATPM_ID = "ATPM_DEMAND"
 PROD_EPS = 1e-6
@@ -208,6 +211,7 @@ class RunOutcome:
     exploratory_notes: list[str] = field(default_factory=list)
     stop_reason: str = ""
     assumption_approval: dict[str, Any] = field(default_factory=dict)
+    global_bound: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -404,6 +408,26 @@ class LiveVerificationPipeline:
             )
         gam = float(gam or 0.0)
         self.db.set_metadata("init_lock", lock.as_dict(), tag=SealTag.INIT_LOCK)
+
+        # ---- Stage 2a: Diagnose / global bound (zero tokens, before any provider or budget object exists) ----
+        self._step("Diagnose", "active", "Candidate-independent global-bound proof over the sealed reaction superset", 0)
+        gb = attempt_global_bound(
+            chassis=lock.chassis_profile, gem=gem, species_index=species_index, feedstock=lock.feedstock, product=lock.product,
+            uptake_max=lock.uptake_max, prod_min=lock.prod_min, mu_min=lock.mu_min,
+        )
+        if gb.status == GLOBAL_CERTIFIED and gb.certificate is not None and not control.resume:
+            self._step("Diagnose", "proof", f"DEFINITIVE_INFEASIBILITY_CERTIFIED: {gb.detail}", 0)
+            return RunOutcome(
+                verdict=AbsorbingVerdict.DEFINITIVE_INFEASIBILITY_CERTIFIED.value,
+                exit_code=int(VERDICT_EXIT_CODE[AbsorbingVerdict.DEFINITIVE_INFEASIBILITY_CERTIFIED]),
+                cycles=0, spent_usd=0.0, cap_usd=lock.budget_cap_usd, lock=lock.as_dict(), init_lock_seal=init_seal,
+                data_packs_seal=packs_seal,
+                refutations=[{"cycle": 0, "cert_type": gb.certificate.cert_type, "seal": gb.certificate.seal(), "detail": gb.detail}],
+                global_bound={"status": gb.status, "detail": gb.detail, "certificate": gb.certificate.model_dump(mode="json"),
+                              "certificate_seal": gb.certificate.seal(), "required_atp": gb.required_atp, "n_reactions": gb.n_reactions},
+                stop_reason="Global relaxed-LP infeasibility proved before any LLM call",
+            )
+        self._step("Diagnose", "completed" if gb.status != GLOBAL_CERTIFIED else "warning", f"Global bound: {gb.status} - {gb.detail}", 0)
         gov = BudgetGovernor(self.db, cap_usd=lock.budget_cap_usd)
         try:
             provider = self.provider_factory(gov)
@@ -956,7 +980,16 @@ class LiveVerificationPipeline:
                 "require_gain_over_baseline": lock.require_gain and native_product is not None,
             }
         )
-        outcome.gates = [{"gate": g.gate, "passed": g.passed, "detail": g.detail} for g in report.results]
+        gain_enforced = lock.require_gain and native_product is not None
+        outcome.gates = []
+        for g in report.results:
+            rec = {"gate": g.gate, "passed": g.passed, "detail": g.detail, "status": "PASS" if g.passed else "FAIL"}
+            if g.gate == "Phi_nontrivial" and not gain_enforced:
+                # the frozen gate is vacuous without require_gain: never present a non-check as a pass
+                why = "lock.require_gain is false" if not lock.require_gain else "the sealed pack has no native baseline for this product"
+                rec.update(status="NOT_REQUIRED", detail=f"NOT_REQUIRED ({why}); {g.detail}; gain over the host baseline was not demanded or checked")
+            outcome.gates.append(rec)
+        n_enforced = sum(1 for g in outcome.gates if g["status"] != "NOT_REQUIRED")
         if not report.all_passed:
             failed = [g for g in report.results if not g.passed]
             raise _CycleFailure(
@@ -1000,7 +1033,9 @@ class LiveVerificationPipeline:
             f"Under INIT_LOCK (uptake ≤ {lock.uptake_max} mmol/gDW/h, mu_min = {lock.mu_min} h⁻¹ via ATP-demand proxy ≥ {model.lb[model.col(asm.atpm)]:.4g} mmol ATP/gDW/h) "
             f"the maximum {lock.product} flux is **{v_prod:.6g} mmol/gDW/h** at feedstock uptake {feed_up:.6g} (HiGHS LP, exact |S·v| residual {resid:.2e}).",
             f"Python HiGHS oracle and compiled Rust runtime agree on 32 deterministic uptake points (max |Δ| = {parity.max_abs_err:.2e}; parity seal `{parity.seal_hex}`).",
-            "All eight epistemic gates passed: " + ", ".join(g.gate for g in report.results) + ".",
+            f"{n_enforced} of {len(outcome.gates)} epistemic gates were enforced and all passed: "
+            + ", ".join(g["gate"] for g in outcome.gates if g["status"] != "NOT_REQUIRED") + "."
+            + "".join(f" {g['gate']} is NOT_REQUIRED for this lock (no gain over the host baseline was demanded)." for g in outcome.gates if g["status"] == "NOT_REQUIRED"),
         ]
         outcome.conditional_facts = [
             f"Thermodynamic driving force MDF = **{mdf['mdf_kj_mol']:.4g} kJ/mol** over {mdf['n_active_reactions']} flux-carrying reactions at pinned cofactor ratios "
@@ -1022,16 +1057,19 @@ class LiveVerificationPipeline:
     def _pareto(self, model: Any, asm: _Assembled, lock: RunLock, n: int = 8) -> list[dict[str, float]]:
         if asm.gam <= 0:
             return []
-        top = solve_lp(model.with_bounds({asm.atpm: (asm.ngam, BIG_M)}), {asm.atpm: 1.0}, maximize=True)
-        if top["status"] != "OPTIMAL":
+        # identical constraint set to /probe (operating_point_model): the frontier's upper mu IS the probe's feasibility boundary
+        mu_max = max_growth_rate(model, asm.feed_ex, lock.uptake_max, asm.atpm, asm.ngam, asm.gam)
+        if mu_max is None:
             return []
-        mu_max = max(0.0, (float(top["objective"]) - asm.ngam) / asm.gam)
         pts: list[dict[str, float]] = []
         for k in range(n):
-            mu = round(mu_max * k / (n - 1), 6)
-            r = solve_lp(model.with_bounds({asm.atpm: (asm.ngam + asm.gam * mu, BIG_M)}), {asm.prod_ex: 1.0}, maximize=True)
+            mu = mu_max * k / (n - 1)
+            if k == n - 1:
+                mu = mu_max * (1.0 - 1e-9)  # numerically interior: the exact endpoint sits on the infeasibility boundary
+            pm = operating_point_model(model, asm.feed_ex, lock.uptake_max, asm.atpm, asm.ngam, asm.gam, mu)
+            r = solve_lp(pm, {asm.prod_ex: 1.0}, maximize=True)
             if r["status"] == "OPTIMAL":
-                pts.append({"mu": mu, "v_prod": round(float(r["objective"]), 6), "atp_demand": round(asm.ngam + asm.gam * mu, 6)})
+                pts.append({"mu": round(mu, 9), "v_prod": round(float(r["objective"]), 6), "atp_demand": round(asm.ngam + asm.gam * mu, 6)})
         return pts
 
     @staticmethod

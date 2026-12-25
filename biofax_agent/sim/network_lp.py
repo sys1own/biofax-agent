@@ -67,6 +67,25 @@ def build_flux_model(table: FrozenBioSymbolTable) -> FluxModel:
     return FluxModel(species, tuple(r.rxn_id for r in rxns), tuple(tuple(row) for row in S), tuple(lb), tuple(ub))
 
 
+def operating_point_model(model: FluxModel, feed_ex: str, uptake: float, atpm_id: str, ngam: float, gam: float, mu_min: float) -> FluxModel:
+    """The ONE constraint set for an (uptake, mu_min) operating point, shared by the Pareto sweep and /probe.
+
+    Feedstock uptake ceiling + the ATP-demand growth proxy lower bound (NGAM + GAM * mu_min); every other bound is the sealed model's own
+    (including the locked product floor).  Using a single definition keeps the frontier's upper mu identical to /probe's feasibility boundary.
+    """
+    return model.with_bounds({feed_ex: (-uptake, 0.0), atpm_id: (ngam + gam * mu_min, BIG_M)})
+
+
+def max_growth_rate(model: FluxModel, feed_ex: str, uptake: float, atpm_id: str, ngam: float, gam: float) -> float | None:
+    """Largest mu (1/h) for which the operating-point LP stays feasible: maximise ATP demand under the same bounds /probe applies."""
+    if gam <= 0:
+        return None
+    top = solve_lp(operating_point_model(model, feed_ex, uptake, atpm_id, ngam, gam, 0.0), {atpm_id: 1.0}, maximize=True)
+    if top["status"] != "OPTIMAL":
+        return None
+    return max(0.0, (float(top["objective"]) - ngam) / gam)
+
+
 def solve_lp(model: FluxModel, objective: dict[str, float], maximize: bool = True) -> dict[str, Any]:
     """Deterministic HiGHS solve of  max/min c.v  s.t.  S v = 0, lb <= v <= ub."""
     n = len(model.rxn_ids)
