@@ -11,6 +11,7 @@ from typing import Any
 
 from biofax_agent.composition.hybrid_wiring import (
     DOMAIN_BLURBS,
+    EXACT_SI_CONSTANTS,
     build_hybrid_contract,
     contract_from_dict,
 )
@@ -114,7 +115,7 @@ def contract_preview(contract: HybridCouplingContract) -> dict[str, Any]:
         "objectives": [{"objective_id": o.objective_id, "metric_var": o.metric_var, "direction": o.direction, "unit": o.unit} for o in contract.objectives],
         "overridable": sorted(
             {h.name for h in contract.hardware_vars} | {p.name for p in contract.empirical_priors} | {c.constraint_id for c in contract.constraints}
-            | {n for b in contract.port_bridges for n, _m, _u in b.conversion_factors}
+            | {n for b in contract.port_bridges for n, _m, _u in b.conversion_factors if n not in EXACT_SI_CONSTANTS}
         ),
     }
 

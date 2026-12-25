@@ -15,13 +15,16 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
 
 from biofax_agent.composition.tarjan_scc import find_sccs
 from biofax_agent.hypo_verify.ir.unit_algebra import UNIT_REGISTRY, BioUnit
 from biofax_agent.schemas.errors import (
+    HybridConstantOverrideError,
     HybridPortCollisionError,
+    HybridScaleMismatchError,
     HybridUnitMismatchError,
     PreflightRefusalError,
 )
@@ -57,7 +60,27 @@ def _u(**e: int | Fraction) -> BioUnit:
     return BioUnit(tuple(Fraction(e.get(k, 0)) for k in _DIM_ORDER))  # type: ignore[arg-type]
 
 
-HYBRID_SI_UNIT_REGISTRY: dict[str, BioUnit] = {
+@dataclass(frozen=True)
+class HybridUnit:
+    """A registered unit: exact rational Q^7 dimension plus the exact positive rational multiplier to coherent SI base units.
+
+    `dim` is what the frozen core's Q^7 algebra can check; `scale` is what it cannot (mmol/gDW/h and mol/kg/s share a dimension but
+    differ by exactly 1/3600), so a bridge's numeric multipliers are closed against it in exact rationals (`verify_port_bridge_q7`).
+    """
+
+    dim: BioUnit
+    scale: Fraction = Fraction(1)
+
+
+_SCALED: dict[str, Fraction] = {  # every unit not listed here is already coherent SI (scale 1)
+    "mmol_gdw_inv_h_inv": Fraction(1, 3600),  # (1e-3 mol) / (1e-3 kg) / (3600 s) = (1/3600) mol kg^-1 s^-1
+    "h_inv": Fraction(1, 3600),
+    "mol_L_inv": Fraction(1000),  # 1 mol/L = 1000 mol/m^3
+    "kJ_mol_inv": Fraction(1000),  # 1 kJ/mol = 1000 J/mol
+    "mV": Fraction(1, 1000),
+}
+
+_DIM_ONLY: dict[str, BioUnit] = {
     **UNIT_REGISTRY,
     "h_inv": _u(T=-1),
     "s": _u(T=1),
@@ -92,18 +115,62 @@ HYBRID_SI_UNIT_REGISTRY: dict[str, BioUnit] = {
     "mol_m_inv2_s_inv": _u(L=-2, T=-1, N=1),
     "mol_s_inv": _u(T=-1, N=1),
     "m3_s_inv": _u(L=3, T=-1),
+    "mol_inv": _u(N=-1),
+    "C": _u(T=1, I=1),
+    "J_K_inv": _u(M=1, L=2, T=-2, Th=-1),
+    "J_s": _u(M=1, L=2, T=-1),
 }
 
-R_GAS = 8.314462618  # J mol^-1 K^-1 (exact SI)
-FARADAY = 96485.33212  # C mol^-1
+HYBRID_SI_UNIT_REGISTRY: dict[str, HybridUnit] = {k: HybridUnit(v, _SCALED.get(k, Fraction(1))) for k, v in _DIM_ONLY.items()}
+
+
+
+# ------------------------------------------------------------------------ exact SI-2019 constants (immutable)
+@dataclass(frozen=True)
+class ExactConstant:
+    """An SI-2019 *defined* constant: an exact rational, never a fitted or user-supplied value (`exact_si`)."""
+
+    name: str
+    value: Fraction
+    unit: str
+    exact_si: bool = True
+
+
+_N_A = Fraction(602214076) * 10**15  # 6.02214076e23 mol^-1 (exact by definition of the mole)
+_E_CH = Fraction(1602176634, 10**28)  # 1.602176634e-19 C (exact)
+_K_B = Fraction(1380649, 10**29)  # 1.380649e-23 J K^-1 (exact)
+_H_PLANCK = Fraction(662607015, 10**42)  # 6.62607015e-34 J s (exact)
+
+EXACT_SI_CONSTANTS: dict[str, ExactConstant] = {
+    c.name: c
+    for c in (
+        ExactConstant("avogadro", _N_A, "mol_inv"),
+        ExactConstant("elementary_charge", _E_CH, "C"),
+        ExactConstant("boltzmann", _K_B, "J_K_inv"),
+        ExactConstant("planck", _H_PLANCK, "J_s"),
+        ExactConstant("faraday", _N_A * _E_CH, "C_mol_inv"),  # F = N_A e = 96485.33212331... C mol^-1
+        ExactConstant("gas_constant", _N_A * _K_B, "J_mol_inv_K_inv"),  # R = N_A k_B = 8.31446261815324... J mol^-1 K^-1
+    )
+}
+R_GAS = float(EXACT_SI_CONSTANTS["gas_constant"].value)  # J mol^-1 K^-1 (exact SI-2019)
+FARADAY = float(EXACT_SI_CONSTANTS["faraday"].value)  # C mol^-1 (exact SI-2019)
 MMOL_GDW_H_TO_MOL_KG_S = 1.0 / 3600.0  # (1e-3 mol)/(1e-3 kg)/(3600 s)
+FLOAT_REL_TOL = Fraction(1, 10**12)  # a float multiplier stands for a rational: accepted within 1e-12 relative (>> 2^-52)
 
 
 def unit_dim(name: str) -> BioUnit:
+    return unit_spec(name).dim
+
+
+def unit_spec(name: str) -> HybridUnit:
     try:
         return HYBRID_SI_UNIT_REGISTRY[name]
     except KeyError as exc:
         raise HybridUnitMismatchError(f"unit '{name}' is not in the Q^7 hybrid unit registry") from exc
+
+
+def unit_scale(name: str) -> Fraction:
+    return unit_spec(name).scale
 
 
 def _fmt_dim(u: BioUnit) -> str:
@@ -329,7 +396,66 @@ def verify_port_bridge_q7(bridge: PortBridgeSpec) -> PortBridgeSpec:
             f"x factors -> {_fmt_dim(dim_out)} does not equal target {bridge.target_unit} {_fmt_dim(tgt)}",
             bridge.bridge_id,
         )
+    _verify_exact_constants(bridge)
+    _verify_scale_closure(bridge)
     return bridge.model_copy(update={"proof_status": "VERIFIED_Q7"})
+
+
+def _rel_close(value: Fraction, expected: Fraction) -> bool:
+    return abs(value - expected) <= FLOAT_REL_TOL * abs(expected)
+
+
+def _verify_exact_constants(bridge: PortBridgeSpec) -> None:
+    """A factor carrying the name of an SI-2019 exact constant must *be* that constant (`faraday = 1.0` is refused)."""
+    for name, mult, unit in bridge.conversion_factors:
+        const = EXACT_SI_CONSTANTS.get(name)
+        if const is None:
+            continue
+        if unit != const.unit or not _rel_close(Fraction(mult), const.value):
+            raise HybridConstantOverrideError(
+                f"bridge '{bridge.bridge_id}': factor '{name}' = {mult!r} [{unit}] is not the exact SI-2019 constant "
+                f"{float(const.value)!r} [{const.unit}]; defined constants cannot be overridden",
+                bridge.bridge_id,
+            )
+
+
+_MAX_PURE_NUMBER_FACTORS = 16
+
+
+def _verify_scale_closure(bridge: PortBridgeSpec) -> None:
+    """Exact-rational *scale* closure: dimensions alone cannot tell x3600 from /3600.
+
+    Runtime semantics are `target = source * prod(m_k)`. Physically `SI(target) = SI(source) * prod(SI of the physical factors)`,
+    so the unit-conversion part of the multipliers must equal `scale_src / scale_tgt * prod(scale of every dimensional factor)`
+    (all in exact rationals). A factor with a unit other than `dimensionless` is a physical quantity (its scale enters the right
+    side); `dimensionless` factors are either pure physical counts (e.g. 2 electrons) or the unit-conversion itself, so some subset of
+    them must multiply to the required conversion exactly; the rest are the counts. No subset => `E_HYBRID_SCALE_MISMATCH`."""
+    required = unit_scale(bridge.source_unit) / unit_scale(bridge.target_unit)
+    pure: list[Fraction] = []
+    for _name, mult, unit in bridge.conversion_factors:
+        if unit == "dimensionless":
+            pure.append(Fraction(mult))
+        else:
+            required *= unit_scale(unit)
+    if len(pure) > _MAX_PURE_NUMBER_FACTORS:
+        raise HybridScaleMismatchError(
+            f"bridge '{bridge.bridge_id}': more than {_MAX_PURE_NUMBER_FACTORS} dimensionless factors; cannot close the unit scale", bridge.bridge_id
+        )
+    for mask in range(1 << len(pure)):
+        prod = Fraction(1)
+        for i, m in enumerate(pure):
+            if mask >> i & 1:
+                prod *= m
+        if _rel_close(prod, required):
+            return
+    raise HybridScaleMismatchError(
+        f"bridge '{bridge.bridge_id}': {bridge.source_unit} (x{unit_scale(bridge.source_unit)}) -> {bridge.target_unit} "
+        f"(x{unit_scale(bridge.target_unit)}) closes in dimension but not in scale: the unit-conversion multipliers must multiply to "
+        f"exactly {required} (= {float(required):.12g}); declared dimensionless factors "
+        f"{[f'{n}={m!r}' for n, m, u in bridge.conversion_factors if u == 'dimensionless']} contain no such product "
+        f"(a x3600 where /3600 is meant fails here)",
+        bridge.bridge_id,
+    )
 
 
 def bridge_factor(bridge: PortBridgeSpec) -> float:
@@ -800,6 +926,12 @@ def apply_overrides(contract: HybridCouplingContract, overrides: dict[str, Any] 
     if not overrides:
         return contract
     ov = dict(overrides)
+    for key in sorted(ov):  # SI-2019 defined constants are immutable: they are not tunable parameters of any contract
+        if key in EXACT_SI_CONSTANTS:
+            raise HybridConstantOverrideError(
+                f"override '{key}' targets an exact SI-2019 constant ({float(EXACT_SI_CONSTANTS[key].value)!r} "
+                f"{EXACT_SI_CONSTANTS[key].unit}); defined constants cannot be overridden"
+            )
     hardware, priors, cons, bridges = list(contract.hardware_vars), list(contract.empirical_priors), list(contract.constraints), list(contract.port_bridges)
 
     def num(key: str, val: Any) -> float:

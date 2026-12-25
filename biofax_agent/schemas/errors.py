@@ -137,7 +137,7 @@ class HybridScaleMismatchError(HybridUnitMismatchError):
     code = "E_HYBRID_SCALE_MISMATCH"
 
 
-class HybridConstantOverrideError(HybridUnitMismatchError):
+class HybridConstantOverrideError(HybridUnitMismatchError, ValueError):
     """An exact SI-2019 constant (N_A, e, k_B, h and the exact F = N_A e, R = N_A k_B) may not be overridden or redefined."""
 
     code = "E_HYBRID_CONSTANT_OVERRIDE"

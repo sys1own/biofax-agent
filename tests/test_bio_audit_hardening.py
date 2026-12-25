@@ -7,26 +7,42 @@ Every test names the audit finding it pins (`G<n>`) so a regression points strai
 from __future__ import annotations
 
 import json
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from biofax_agent.composition.hybrid_wiring import (
+    EXACT_SI_CONSTANTS,
+    FARADAY,
+    R_GAS,
     apply_chassis_guard,
+    apply_overrides,
     build_hybrid_contract,
     domain_template,
+    unit_dim,
+    unit_scale,
     verify_contract_q7,
+    verify_port_bridge_q7,
     wire_hybrid_system,
 )
 from biofax_agent.consistency.hybrid_gate import run_hybrid_consistency_gates
-from biofax_agent.schemas.errors import HybridPortCollisionError, HybridUnitMismatchError
-from biofax_agent.schemas.hybrid import HybridEquationSpec
+from biofax_agent.schemas.errors import (
+    HybridConstantOverrideError,
+    HybridPortCollisionError,
+    HybridScaleMismatchError,
+    HybridUnitMismatchError,
+)
+from biofax_agent.schemas.hybrid import ALLOWLISTED_HYBRID_DOMAINS, HybridEquationSpec, PortBridgeSpec
 from biofax_agent.service.audit import audit_workspace
-from biofax_agent.sim.hybrid_runtime import extract_joint_pareto
+from biofax_agent.service.hybrid_service import contract_preview
+from biofax_agent.sim.hybrid_runtime import extract_joint_pareto, port_inputs, run_hybrid_32pt_parity
 from tests.support_llm import MIXED_ACID_NETWORK
 from tests.test_hybrid_coupling import _hybrid_project, _run_certified
 from tests.test_live_run_pipeline import Harness
+
+DOMAINS = [d.value for d in ALLOWLISTED_HYBRID_DOMAINS]
 
 
 # ============================================================================================= M1 / G3
@@ -180,3 +196,91 @@ def test_cell_free_continuous_flow_end_to_end_certifies_and_audits(tmp_path: Pat
 
 def test_unit_mismatch_error_family_is_one_typed_hierarchy() -> None:
     assert issubclass(HybridPortCollisionError, HybridUnitMismatchError)
+
+
+# ============================================================================================= M2 / G10
+def _bridge(**over: Any) -> PortBridgeSpec:
+    base: dict[str, Any] = dict(
+        bridge_id="br_t", source_model_port="v_prod", source_unit="mmol_gdw_inv_h_inv", target_engineering_var="v_si",
+        target_unit="mol_kg_inv_s_inv", conversion_factors=(("mmol_gdw_h_to_mol_kg_s", 1.0 / 3600.0, "dimensionless"),),
+    )
+    base.update(over)
+    return PortBridgeSpec(**base)
+
+
+def test_q7_scale_and_exact_si_constant_guards() -> None:
+    """G10: dimension-only Q^7 accepted x3600 and faraday = 1.0; the scale-aware registry refuses both with typed codes."""
+    assert verify_port_bridge_q7(_bridge()).proof_status == "VERIFIED_Q7"
+    with pytest.raises(HybridScaleMismatchError) as inv:  # the inversion the audit demonstrated (x3600 instead of /3600)
+        verify_port_bridge_q7(_bridge(conversion_factors=(("mmol_gdw_h_to_mol_kg_s", 3600.0, "dimensionless"),)))
+    assert inv.value.code == "E_HYBRID_SCALE_MISMATCH" and isinstance(inv.value, HybridUnitMismatchError)
+    with pytest.raises(HybridScaleMismatchError):  # a missing conversion is the same error, not a silent pass
+        verify_port_bridge_q7(_bridge(conversion_factors=()))
+    with pytest.raises(HybridScaleMismatchError):  # off by 1 %
+        verify_port_bridge_q7(_bridge(conversion_factors=(("c", 1.01 / 3600.0, "dimensionless"),)))
+    # the dimension check still comes first and keeps its own code
+    with pytest.raises(HybridUnitMismatchError) as dim:
+        verify_port_bridge_q7(_bridge(target_unit="s_inv"))
+    assert dim.value.code == "E_HYBRID_UNIT_MISMATCH"
+
+    # exact constants: the template's own Faraday factor verifies; 1.0 / a rounded value / a wrong unit do not
+    ec = domain_template("ELECTROCHEMICAL_CELL")
+    i_spec = next(b for b in ec.port_bridges if b.bridge_id == "br_i_spec")
+    assert verify_port_bridge_q7(i_spec).proof_status == "VERIFIED_Q7"
+    for bad in (1.0, 96485.0, 96485.33):
+        facs = tuple((n, bad if n == "faraday" else m, u) for n, m, u in i_spec.conversion_factors)
+        with pytest.raises(HybridConstantOverrideError) as exc:
+            verify_port_bridge_q7(i_spec.model_copy(update={"conversion_factors": facs}))
+        assert exc.value.code == "E_HYBRID_CONSTANT_OVERRIDE"
+    with pytest.raises(HybridConstantOverrideError) as ov:  # the user-facing override path (`apply_overrides`)
+        build_hybrid_contract("ELECTROCHEMICAL_CELL", overrides={"faraday": 1.0})
+    assert ov.value.code == "E_HYBRID_CONSTANT_OVERRIDE" and isinstance(ov.value, ValueError)
+    with pytest.raises(HybridConstantOverrideError):  # even the correct value: the constant is not a tunable parameter
+        apply_overrides(ec, {"faraday": float(EXACT_SI_CONSTANTS["faraday"].value)})
+    with pytest.raises(HybridConstantOverrideError):
+        apply_overrides(ec, {"gas_constant": 8.3})
+
+    # all five canonical templates pass with 32/32 parity intact
+    for dom in DOMAINS:
+        c = build_hybrid_contract(dom)
+        assert all(b.proof_status == "VERIFIED_Q7" for b in c.port_bridges)
+        ir = wire_hybrid_system(c)
+        rec = run_hybrid_32pt_parity(ir, port_inputs(ir, 8.0, 0.2))
+        assert rec.n_points == 32 and rec.passed and rec.status_match, dom
+
+
+def test_exact_si_constants_are_exact_rationals() -> None:
+    n_a, e, k_b, h = (EXACT_SI_CONSTANTS[k].value for k in ("avogadro", "elementary_charge", "boltzmann", "planck"))
+    assert n_a == Fraction(602214076) * 10**15 and e == Fraction(1602176634, 10**28)
+    assert k_b == Fraction(1380649, 10**29) and h == Fraction(662607015, 10**42)
+    assert EXACT_SI_CONSTANTS["faraday"].value == n_a * e and EXACT_SI_CONSTANTS["gas_constant"].value == n_a * k_b
+    assert all(c.exact_si for c in EXACT_SI_CONSTANTS.values())
+    assert FARADAY == float(n_a * e) and abs(FARADAY - 96485.33212331001) < 1e-9 and abs(R_GAS - 8.31446261815324) < 1e-12
+    # the registry dimension of every constant closes (F = N_A e, R = N_A k_B in Q^7)
+    assert unit_dim("C_mol_inv") == unit_dim("C") * unit_dim("mol_inv")
+    assert unit_dim("J_mol_inv_K_inv") == unit_dim("J_K_inv") * unit_dim("mol_inv")
+    with pytest.raises(Exception):  # the dataclass is frozen: a constant cannot be mutated in place
+        EXACT_SI_CONSTANTS["faraday"].value = Fraction(1)  # type: ignore[misc]
+
+
+def test_unit_registry_carries_exact_scales() -> None:
+    assert unit_scale("mmol_gdw_inv_h_inv") == Fraction(1, 3600) == unit_scale("h_inv") and unit_scale("mol_kg_inv_s_inv") == 1
+    assert unit_scale("mol_L_inv") == 1000 and unit_scale("kJ_mol_inv") == 1000 and unit_scale("mV") == Fraction(1, 1000)
+    litre = _bridge(source_unit="mol_L_inv", target_unit="mol_m_inv3", conversion_factors=(("mol_per_L_to_mol_per_m3", 1000.0, "dimensionless"),))
+    assert verify_port_bridge_q7(litre).proof_status == "VERIFIED_Q7"
+    for wrong in (1.0, 1e-3):
+        with pytest.raises(HybridScaleMismatchError):
+            verify_port_bridge_q7(litre.model_copy(update={"conversion_factors": (("x", wrong, "dimensionless"),)}))
+    # a dimensional factor's registered scale enters the closure: mol/s x (dG in kJ/mol) -> W needs exactly x1000
+    power = dict(source_model_port="v_prod", source_unit="mol_s_inv", target_unit="W", bridge_id="br_p")
+    ok_p = _bridge(**power, conversion_factors=(("dg", 1.0, "kJ_mol_inv"), ("kJ_to_J", 1000.0, "dimensionless")))
+    assert verify_port_bridge_q7(ok_p).proof_status == "VERIFIED_Q7"
+    for wrong in (1.0, 1e-3):
+        with pytest.raises(HybridScaleMismatchError):
+            verify_port_bridge_q7(_bridge(**power, conversion_factors=(("dg", 1.0, "kJ_mol_inv"), ("kJ_to_J", wrong, "dimensionless"))))
+    # the contract-level gate refuses a mis-scaled bridge at Level 1, so no solve ever runs on it
+    bad = domain_template("BIOREACTOR_TRANSPORT")
+    bad = bad.model_copy(update={"port_bridges": (_bridge(conversion_factors=(("k", 3600.0, "dimensionless"),)),)})
+    gate = run_hybrid_consistency_gates(bad, None, 8.0, 0.2)
+    assert gate.status == "INCONCLUSIVE" and gate.levels[0].level == 1 and "E_HYBRID_SCALE_MISMATCH" in gate.levels[0].detail
+    assert "faraday" not in contract_preview(build_hybrid_contract("ELECTROCHEMICAL_CELL"))["overridable"]
