@@ -38,6 +38,13 @@ CONCISE_RETRY_NOTE = (
     "principles; write each reaction once, check its balance once, and move on to the final answer."
 )
 
+# First-attempt framing: routine textbook pathways must not burn tens of thousands of reasoning tokens re-deriving what the sealed packs
+# and the INIT_LOCK already fix. It restricts nothing the verifier checks: every number still passes the frozen exact gates.
+EFFICIENCY_NOTE = (
+    "\n\n[EFFICIENCY] This is a textbook pathway. Do not re-derive stoichiometry or thermodynamics from first principles: write each "
+    "reaction once, check its balance once, state any required free-energy value as a declared assumption, and move on to the final answer."
+)
+
 ProgressFn = Callable[[str], None]
 CancelFn = Callable[[], bool]
 
@@ -613,7 +620,7 @@ class DeepSeekLiveProvider:
         b_reserve = self._stage_b_reserve(fast, system, stage_b_instruction)
         attempts: list[tuple[int, str | None, str]] = (
             [
-                (STAGE_A_MAX_TOKENS_CEILING, STAGE_A_REASONING_EFFORT, ""),
+                (STAGE_A_MAX_TOKENS_CEILING, STAGE_A_REASONING_EFFORT, EFFICIENCY_NOTE),
                 (STAGE_A_RETRY_MAX_TOKENS_CEILING, STAGE_A_RETRY_REASONING_EFFORT, CONCISE_RETRY_NOTE),
             ]
             if use_reasoner

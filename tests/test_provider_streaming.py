@@ -203,6 +203,9 @@ def test_truncation_gets_exactly_one_bounded_retry_and_never_leaks_partial_outpu
     assert a1["reasoning_effort"] == "medium" and a2["reasoning_effort"] == "low"
     assert a2["max_tokens"] >= a1["max_tokens"]
     assert "efficiently" in json.dumps(a2["messages"]) and "efficiently" not in json.dumps(a1["messages"])
+    # the first attempt carries the short efficiency framing (no first-principles re-derivation) but never the retry notice
+    assert "[EFFICIENCY]" in json.dumps(a1["messages"]) and "[RETRY NOTICE]" not in json.dumps(a1["messages"])
+    assert "[RETRY NOTICE]" in json.dumps(a2["messages"])
     assert "PARTIAL" not in json.dumps(b) and res.stage_a_text == "good analysis"  # truncated output / reasoning_content never reach Stage B
     assert any("retrying once" in m for m in beats)
     assert sum(1 for u in res.usages if u.model == "deepseek-v4-pro") == 2  # the discarded attempt's real spend is on the result
