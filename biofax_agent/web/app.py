@@ -61,7 +61,10 @@ def create_app(
             response = JSONResponse(status_code=409, content={"error": "AUDIT_FAILED", "detail": exc.detail, "kind": exc.kind,
                                                               "hint": "Restore the workspace; exports are refused until `biofax audit` passes."})
         except RunConflictError as exc:
-            response = JSONResponse(status_code=409, content={"error": "RUN_IN_PROGRESS", "detail": str(exc)})
+            msg = str(exc)
+            head = msg.split(":", 1)[0]
+            code = head if head.isupper() and head.replace("_", "").isalpha() else ("RUN_IN_PROGRESS" if "in progress" in msg else "RUN_STATE_CONFLICT")
+            response = JSONResponse(status_code=409, content={"error": code, "detail": msg})
         except ExportUnsupportedError as exc:
             response = JSONResponse(status_code=501, content={"error": "EXPORT_UNSUPPORTED", "detail": str(exc)})
         except FileNotFoundError as exc:

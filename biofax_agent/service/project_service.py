@@ -431,8 +431,9 @@ class ProjectService:
         meta = self._read_meta(project_id)
         if meta is None:
             raise FileNotFoundError(f"Project not found: {project_id}")
-        if not assumptions_approved:
-            raise ValueError("Empirical assumptions_ledger requires explicit approval before certification")
+        # `assumptions_approved` is a legacy, non-authoritative acknowledgement and is NOT a gate: approval is (a) the server-held digest of
+        # the /plan ledger the user reviewed (checked below) and (b) the in-run pause that blocks certification until the LLM-inferred
+        # priors a candidate actually introduces are approved with their digest.
         planned = meta.get("plan_digest")
         if planned:  # the ledger the user reviewed lives on the server; approval must name exactly that ledger
             if not assumptions_digest:
@@ -491,6 +492,11 @@ class ProjectService:
         events = self.sse.replay_since(run_id, 0)
         terminal = next((e for e in events if e.terminal), None)
         state = self.runs.get(run_id)
+        if terminal is None and state is None:
+            # no live worker and no terminal event: seal the run as interrupted (exactly once), reconcile its holds, update the project
+            self.orphan_terminal(run_id)
+            events = self.sse.replay_since(run_id, 0)
+            terminal = next((e for e in events if e.terminal), None)
         out: dict[str, Any] = {
             "run_id": run_id,
             "status": "RUNNING" if terminal is None else terminal.event_type.upper(),

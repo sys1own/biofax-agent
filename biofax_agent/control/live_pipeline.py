@@ -952,7 +952,7 @@ class LiveVerificationPipeline:
         )
 
         # ------------------------------------------------------------------------------ Evaluate
-        self._step("Evaluate", "active", "Evaluating all eight epistemic gates", c)
+        self._step("Evaluate", "active", "Evaluating the eight frozen epistemic gates", c)
         het = {r.rxn_id: flux.get(r.rxn_id, 0.0) for r in table.reactions if r.is_heterologous}
         receipt_body = {
             "init_lock": init_seal, "bioir_seal": bioir.bioir_seal, "system_ir_seal": sys_seal,
@@ -1051,7 +1051,9 @@ class LiveVerificationPipeline:
                 f"({'above' if v_prod > native_product + 1e-6 else 'not above'} baseline)."
             )
         outcome.exploratory_notes = self._exploratory_notes(table, flux, mdf, asm, lock, v_prod)
-        self._step("Evaluate", "proof", f"CERTIFIED_FEASIBLE: 8/8 gates; verification receipt {receipt[:12]}", c)
+        self._step("Evaluate", "proof", f"CERTIFIED_FEASIBLE: {n_enforced}/{len(outcome.gates)} gates enforced and passed"
+            + "".join(f" ({g['gate']} NOT_REQUIRED)" for g in outcome.gates if g["status"] == "NOT_REQUIRED")
+            + f"; verification receipt {receipt[:12]}", c)
 
     # ------------------------------------------------------------------------------------- helpers
     def _pareto(self, model: Any, asm: _Assembled, lock: RunLock, n: int = 8) -> list[dict[str, float]]:

@@ -602,8 +602,20 @@ async function runAudit() {
   }
   const badge = document.getElementById("audit-badge");
   const badgeText = document.getElementById("audit-badge-text");
-  badgeText.textContent = res.ok ? "AUDIT: VERIFIED \u00B7 0x16" : "AUDIT: MISSING / FAILED";
-  badge.className = `audit-badge ${res.ok ? "ok" : "fail"}`;
+  // Rose/crimson is reserved for real failures (tamper, or a finished project whose sealed files went missing).
+  // A project that has not sealed anything yet (draft / running / paused / awaiting approval / failed before sealing) is just "no sealed run".
+  const proj = state.projects.find((p) => p.project_id === state.activeProjectId);
+  const unsealedYet = !res.ok && res.kind === "missing" && (!proj || ["DRAFT", "RUNNING", "RUN_PAUSED", "AWAITING_ASSUMPTIONS", "RUN_FAILED", "PENDING"].includes(String(proj.status)));
+  if (res.ok) {
+    badgeText.textContent = "AUDIT: VERIFIED \u00B7 0x16";
+    badge.className = "audit-badge ok";
+  } else if (unsealedYet) {
+    badgeText.textContent = "AUDIT: NO SEALED RUN YET";
+    badge.className = "audit-badge pending";
+  } else {
+    badgeText.textContent = res.kind === "tamper" ? "AUDIT: TAMPER DETECTED" : "AUDIT: MISSING / FAILED";
+    badge.className = "audit-badge fail";
+  }
   const chip = document.getElementById("dossier-hash-chip");
   if (chip) chip.textContent = res.dossier_seal ? `blake3:${String(res.dossier_seal).slice(0, 12)}` : "unverified";
   document.getElementById("audit-output").textContent = JSON.stringify(res, null, 2);
@@ -717,6 +729,12 @@ async function handleSlashCommand(raw) {
       out.textContent = `EXPORT MODE ERROR: unknown simulator language '${args[1]}' (python | rust | cpp20)`;
       return;
     }
+    const simLang = (path.split("lang=")[1] || "").toLowerCase();
+    if (simLang && state.caps && state.caps.exports && state.caps.exports[simLang] === false) {
+      // advertised as unsupported by /capabilities: refuse locally instead of provoking a 501
+      out.textContent = `EXPORT UNSUPPORTED: a standalone ${simLang} simulator is not implemented in this release (fail-closed); use \`/export sim\` (python) or \`/export sbml\`.`;
+      return;
+    }
     await downloadExport(path, name);
     out.textContent = document.getElementById("audit-output").textContent;
   } else {
@@ -759,6 +777,10 @@ async function reattachActiveRun() {
       return;
     }
     if (st.status !== "RUNNING") {
+      if (st.status === "RUN_FAILED" && st.result) {
+        showRunError({ code: st.result.code, message: st.result.message, hint: st.result.hint });
+        setStageProgress("none", false, "Verify");
+      }
       clearPersistedRun();
       return;
     }

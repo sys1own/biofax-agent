@@ -265,3 +265,33 @@ def test_planner_clarification_chips_are_deterministic_sealed_species(tmp_path: 
     opts = r["clarifications"][0]["options"]
     species = set(h.client.get("/api/v1/capabilities").json().get("species", [o["symbol"] for o in opts]))
     assert opts and {o["symbol"] for o in opts} <= species
+
+
+def test_audit_badge_reserves_rose_for_real_failures() -> None:
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "NO SEALED RUN YET" in js and "AUDIT: TAMPER DETECTED" in js and 'res.kind === "missing"' in js
+
+
+def test_unplanned_run_needs_no_client_flag_but_cannot_certify_without_in_run_approval(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [MIXED_ACID_NETWORK])
+    pid = h.project()
+    r = h.client.post("/api/v1/runs", json={"project_id": pid, "budget_cap_usd": 0.75})  # no client-asserted approval flag at all
+    assert r.status_code == 200
+    st = h.wait(r.json()["run_id"])
+    assert st["status"] == "AWAITING_ASSUMPTIONS"  # the real gate is the in-run pause, not a client boolean
+
+
+def test_polling_an_orphaned_run_seals_it_once_and_updates_the_project(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [MIXED_ACID_NETWORK])
+    pid = h.project()
+    rid = "run_orphan0002"
+    meta_p = h.pdir(pid) / "project_meta.json"
+    meta = json.loads(meta_p.read_text())
+    meta.update(status="RUNNING", last_run_id=rid)
+    meta_p.write_text(json.dumps(meta))
+    SSEEventBroker(h.projects / ".events").publish(rid, "run_started", {"run_id": rid})
+    st = h.client.get(f"/api/v1/runs/{rid}").json()
+    assert st["status"] == "RUN_FAILED" and st["result"]["code"] == "RUN_INTERRUPTED"
+    assert h.client.get(f"/api/v1/projects/{pid}").json()["status"] == "RUN_FAILED"  # project no longer claims RUNNING
+    assert [e[1] for e in h.events(rid)].count("run_failed") == 1
+    assert h.client.get(f"/api/v1/runs/{rid}").json()["status"] == "RUN_FAILED"
