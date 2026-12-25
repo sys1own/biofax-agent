@@ -10,7 +10,11 @@ from pathlib import Path
 
 import click
 
-from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope, run_species_preflight
+from biofax_agent.control.preflight_scope import (
+    pack_species_terms,
+    run_preflight_scope,
+    run_species_preflight,
+)
 from biofax_agent.data_packs.registry import get_default_loader
 from biofax_agent.docs_writer.metabolic_spec import write_metabolic_spec
 from biofax_agent.schemas.errors import PreflightRefusalError

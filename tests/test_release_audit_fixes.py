@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
+from biofax_agent.cli import main as cli_main
 from biofax_agent.storage.state_db import StateDB
 from tests.support_llm import ETHANOL_ONLY_NETWORK, MIXED_ACID_NETWORK, UNBALANCED_NETWORK
 from tests.test_live_run_pipeline import Harness
+from tests.test_task_composer_api import PLAN_REQ, _harness, _spec
 
 pytestmark = pytest.mark.usefixtures("native_runtime")
 
@@ -65,11 +73,6 @@ def test_r02_old_checkpoints_without_carry_still_resume(tmp_path: Any) -> None:
 
 
 # --------------------------------------------------------------------------------------------------- R-03
-import os  # noqa: E402
-import shutil  # noqa: E402
-import subprocess  # noqa: E402
-import sys  # noqa: E402
-from pathlib import Path  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -81,7 +84,11 @@ def test_r03_packaged_pricing_equals_repo_root_copy() -> None:
 
 
 def test_r03_default_pricing_resolution_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from biofax_agent.control.deepseek_provider import PRICING_ENV_VAR, default_pricing_path, load_deepseek_pricing
+    from biofax_agent.control.deepseek_provider import (
+        PRICING_ENV_VAR,
+        default_pricing_path,
+        load_deepseek_pricing,
+    )
 
     monkeypatch.delenv(PRICING_ENV_VAR, raising=False)
     packaged = default_pricing_path()
@@ -129,10 +136,6 @@ def test_r03_non_editable_wheel_install_is_ready_without_a_pricing_flag(tmp_path
 
 
 # --------------------------------------------------------------------------------------------------- R-05 / R-14
-from click.testing import CliRunner  # noqa: E402
-
-from biofax_agent.cli import main as cli_main  # noqa: E402
-from tests.test_task_composer_api import PLAN_REQ, PLANNER, _harness, _spec  # noqa: E402
 
 IMPOSSIBLE = {"prod_min": 500.0, "feedstock": "D-Glucose (10 mmol/gDW/h)"}
 
