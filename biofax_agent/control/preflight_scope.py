@@ -1,6 +1,17 @@
-"""Deterministic domain-scope preflight (REFUSED_UNSUITABLE / REFUSED_IMPOSSIBLE, exit code 3)."""
+"""Deterministic domain-scope preflight (REFUSED_UNSUITABLE / REFUSED_IMPOSSIBLE, exit code 3).
+
+Two independent gates must both pass before any paid call is made:
+
+1. a **positive** gate: the directive must express a constraint-based metabolic-modeling intent (a recognised modeling
+   term, or the name of a species from the sealed metabolite pack), so unrelated requests are refused rather than being
+   forced through the glucose-to-ethanol defaults;
+2. a **negative** gate: wet-lab / biosecurity terms are refused outright.
+"""
 
 from __future__ import annotations
+
+import re
+from collections.abc import Iterable
 
 from biofax_agent.schemas.bioir import ALLOWLISTED_CHASSIS_PROFILES
 from biofax_agent.schemas.errors import PreflightRefusalError
@@ -14,6 +25,38 @@ _NON_MODELING_KEYWORDS = (
     "weapon",
 )
 
+# Recognised constraint-based metabolic-modeling vocabulary (whole-word-prefix match, case-insensitive).
+_MODELING_INTENT = re.compile(
+    r"\b(metabol\w*|pathway\w*|flux\w*|fba|fva|ecfba|stoichiometr\w*|conservation|"
+    r"glycoly\w*|ferment\w*|anaerob\w*|aerob\w*|respirat\w*|biosynth\w*|catabol\w*|anabol\w*|"
+    r"yield\w*|titer|titre|growth|biomass|mu_?min|maintenance|ngam|"
+    r"thermodynam\w*|mdf|gibbs|delta-?g\w*|driving\s+force|cofactor\w*|redox|nad\w*|atp|adp|"
+    r"enzyme\w*|proteome|kcat|k_cat|chassis|genome-?scale|feedstock|"
+    r"glucose|xylose|glycerol|acetate|ethanol|lactate|succinate|formate|pyruvate|butanol|citrate|malate|fumarate)\b",
+    re.IGNORECASE,
+)
+
+
+def has_modeling_intent(directive: str, known_terms: Iterable[str] | None = None) -> bool:
+    """True if the directive names a metabolic-modeling concept or a sealed-pack species."""
+    if _MODELING_INTENT.search(directive):
+        return True
+    low = directive.lower()
+    for term in known_terms or ():
+        t = str(term).strip().lower()
+        if len(t) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", low):
+            return True
+    return False
+
+
+def pack_species_terms(species_index: dict[str, dict]) -> list[str]:
+    """Human-readable names and symbols from the sealed species index (used as extra positive-intent terms)."""
+    terms: list[str] = []
+    for sym, rec in species_index.items():
+        terms.append(sym)
+        terms.extend(str(n) for n in rec.get("names", []))
+    return terms
+
 
 def run_preflight_scope(
     chassis_profile: str,
@@ -22,8 +65,9 @@ def run_preflight_scope(
     target_carbons: int | None = None,
     max_feedstock_uptake: float | None = None,
     target_product_flux: float | None = None,
+    known_terms: Iterable[str] | None = None,
 ) -> None:
-    """Reject out-of-scope chassis, non-modeling queries, or impossible carbon directives."""
+    """Reject out-of-scope chassis, non-modeling queries, or impossible carbon directives (fail closed)."""
     if chassis_profile not in ALLOWLISTED_CHASSIS_PROFILES:
         raise PreflightRefusalError(
             "REFUSED_UNSUITABLE",
@@ -36,6 +80,12 @@ def run_preflight_scope(
                 "REFUSED_UNSUITABLE",
                 f"Directive contains out-of-scope non-modeling term '{kw}'",
             )
+    if not has_modeling_intent(directive, known_terms):
+        raise PreflightRefusalError(
+            "REFUSED_UNSUITABLE",
+            "Directive does not describe a constraint-based metabolic-modeling task "
+            "(no pathway, flux, yield, thermodynamic, growth or pack-species term found)",
+        )
     if (
         feedstock_carbons is not None
         and target_carbons is not None

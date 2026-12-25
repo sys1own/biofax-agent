@@ -1,10 +1,67 @@
-"""Role-aware BudgetGovernor with protected 12.5% final certification reserve and hash-chained billing."""
+"""Role-aware BudgetGovernor with protected 12.5% certification reserve, atomic call holds and hash-chained billing.
+
+Every outbound metered call is preceded by a persisted ``HOLD`` row in the SQLite hash chain carrying the call's
+worst-case USD cost. The hold is closed by a ``RELEASE`` row once the call(s) are settled (or failed before dispatch).
+A hold that is still open when a new governor opens the same ledger (crash / ``kill -9`` mid-flight) is reconciled
+conservatively: its worst-case amount is booked as settled spend (``HOLD_RECONCILED_WORST_CASE``), so provider-side
+charges for an interrupted call can never be missing from the ledger.
+"""
 
 from __future__ import annotations
 
+import json
+import uuid
+from pathlib import Path
 from typing import Any
 
 from biofax_agent.storage.state_db import StateDB
+
+KIND_HOLD = "HOLD"
+KIND_RELEASE = "RELEASE"
+KIND_RECONCILED = "HOLD_RECONCILED_WORST_CASE"
+
+
+def open_holds(db: StateDB) -> dict[str, dict[str, Any]]:
+    """Holds that have no RELEASE row yet (hold_id -> payload)."""
+    holds: dict[str, dict[str, Any]] = {}
+    for r in db._conn.execute("SELECT payload_jcs FROM billing_chain ORDER BY seq ASC").fetchall():  # noqa: SLF001
+        p = json.loads(r["payload_jcs"])
+        kind = p.get("kind")
+        if kind == KIND_HOLD:
+            holds[p["hold_id"]] = p
+        elif kind in (KIND_RELEASE, KIND_RECONCILED):
+            holds.pop(p.get("hold_id", ""), None)
+    return holds
+
+
+def reconcile_orphaned_holds(db: StateDB) -> float:
+    """Book every still-open hold at its worst-case amount (idempotent). Returns the USD reconciled."""
+    total = 0.0
+    for hold_id, p in open_holds(db).items():
+        amount = round(float(p.get("amount_usd", 0.0)), 8)
+        db.append_billing(
+            {
+                "kind": KIND_RECONCILED,
+                "hold_id": hold_id,
+                "cycle": p.get("cycle", 0),
+                "role": p.get("role", "SEARCH"),
+                "tier": p.get("tier", "unknown"),
+                "amount_usd": amount,
+                "settled": True,
+                "note": "interrupted before settlement; worst-case booked",
+            }
+        )
+        total += amount
+    return round(total, 8)
+
+
+def reconcile_workspace_holds(db_path: str | Path) -> float:
+    """Reconcile orphaned holds of a workspace's ledger (used after an interrupted run). No-op if there is no ledger."""
+    p = Path(db_path)
+    if not p.exists():
+        return 0.0
+    with StateDB(p) as db:
+        return reconcile_orphaned_holds(db)
 
 
 class BudgetGovernor:
@@ -14,7 +71,9 @@ class BudgetGovernor:
         self.db = db
         self.cap_usd = cap_usd
         self.reserve_usd = cap_usd * reserve_fraction
-        self.spent_usd = 0.0
+        reconcile_orphaned_holds(db)
+        self.spent_usd = db.billing_total_usd()
+        self._held: dict[str, float] = {}
 
     @property
     def search_cap_usd(self) -> float:
@@ -22,13 +81,18 @@ class BudgetGovernor:
 
     @property
     def remaining_total_usd(self) -> float:
-        return max(0.0, self.cap_usd - self.spent_usd)
+        return max(0.0, self.cap_usd - self.spent_usd - self.held_usd)
+
+    @property
+    def held_usd(self) -> float:
+        return sum(self._held.values())
 
     def can_spend(self, amount_usd: float, role: str = "SEARCH") -> bool:
-        """Reserve check: SEARCH roles cannot dip into the 12.5% CERTIFY reserve."""
+        """Reserve check: SEARCH roles cannot dip into the 12.5% CERTIFY reserve; open holds count as committed."""
+        committed = self.spent_usd + self.held_usd
         if role == "CERTIFY":
-            return (self.spent_usd + amount_usd) <= self.cap_usd + 1e-9
-        return (self.spent_usd + amount_usd) <= self.search_cap_usd + 1e-9
+            return (committed + amount_usd) <= self.cap_usd + 1e-9
+        return (committed + amount_usd) <= self.search_cap_usd + 1e-9
 
     def charge(self, amount_usd: float, role: str, tier: str, cycle: int) -> bool:
         if not self.can_spend(amount_usd, role=role):
@@ -46,8 +110,40 @@ class BudgetGovernor:
         return True
 
     def reserve(self, worst_case_usd: float, role: str = "SEARCH") -> bool:
-        """Pre-flight reservation: True only if the worst-case cost of a metered call fits under the cap."""
+        """Non-persistent check that a worst-case cost fits under the cap (compat); prefer `hold`."""
         return self.can_spend(max(0.0, worst_case_usd), role=role)
+
+    # ------------------------------------------------------------------------------------- holds
+    def hold(self, worst_case_usd: float, role: str, tier: str, cycle: int, label: str = "call") -> str | None:
+        """Atomically reserve a worst-case amount and persist a pending HOLD row BEFORE any outbound dispatch.
+
+        Returns the hold id, or None when the amount does not fit under the cap (nothing is written then).
+        """
+        amount = max(0.0, float(worst_case_usd))
+        if not self.can_spend(amount, role=role):
+            return None
+        hold_id = uuid.uuid4().hex[:16]
+        self.db.append_billing(
+            {
+                "kind": KIND_HOLD,
+                "hold_id": hold_id,
+                "cycle": cycle,
+                "role": role,
+                "tier": tier,
+                "label": label,
+                "amount_usd": round(amount, 8),
+                "settled": False,
+            }
+        )
+        self._held[hold_id] = amount
+        return hold_id
+
+    def release(self, hold_id: str | None, reason: str = "settled") -> None:
+        """Close a hold (after its calls were settled, or because dispatch never happened)."""
+        if hold_id is None or hold_id not in self._held:
+            return
+        self._held.pop(hold_id)
+        self.db.append_billing({"kind": KIND_RELEASE, "hold_id": hold_id, "reason": reason, "settled": False, "amount_usd": 0.0})
 
     def settle(
         self,
@@ -56,10 +152,12 @@ class BudgetGovernor:
         tier: str,
         cycle: int,
         usage: dict[str, Any] | None = None,
+        hold_id: str | None = None,
+        finish_reason: str | None = None,
     ) -> float:
         """Record the *actual* provider-reported cost of a completed call on the hash-chained ledger.
 
-        Real spend is never dropped: a settled call is always recorded (the preceding `reserve` is what
+        Real spend is never dropped: a settled call is always recorded (the preceding hold/reserve is what
         enforces the hard cap). Returns the cumulative settled USD.
         """
         amount = max(0.0, float(actual_usd))
@@ -72,6 +170,10 @@ class BudgetGovernor:
             "spent_usd": round(self.spent_usd, 8),
             "settled": True,
         }
+        if hold_id:
+            payload["hold_id"] = hold_id
+        if finish_reason:
+            payload["finish_reason"] = finish_reason
         if usage:
             payload["usage"] = usage
         self.db.append_billing(payload)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from fractions import Fraction
 
+import pytest
+
 from biofax_agent.consistency import (
     check_level1_stoich,
     check_level3_network,
@@ -252,6 +254,7 @@ def test_b_pc5_certified_thermodynamic_infeasibility_exact_farkas() -> None:
 
 def test_b_pc6_chemo_graph_smarts_and_z3_reconciliation() -> None:
     """B-PC6: RDKit SMARTS rule check + Z3 formula reconciliation + CDS anti-rescaling."""
+    pytest.importorskip("rdkit")  # optional chemistry extra; absent RDKit must skip, not fail
     smarts_res = check_smarts_rule(
         substrate_smiles="CCO",
         product_smiles="CC=O",

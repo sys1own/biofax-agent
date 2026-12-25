@@ -42,6 +42,9 @@
   --verdict-stall-bg: rgba(244, 63, 94, 0.12);
   --verdict-stall-bd: rgba(251, 113, 133, 0.35);
 
+  --verdict-refused-fg: #CBD5E1;
+  --verdict-refused-bg: rgba(148, 163, 184, 0.12);
+  --verdict-refused-bd: rgba(148, 163, 184, 0.55);
   --verdict-err-fg: #FEE2E2;
   --verdict-err-bg: rgba(239, 68, 68, 0.85);
   --verdict-err-bd: #EF4444;
@@ -281,6 +284,7 @@ body {
 .verdict-proof { color: var(--verdict-proof-fg); background: var(--verdict-proof-bg); border-color: var(--verdict-proof-bd); }
 .verdict-warn { color: var(--verdict-warn-fg); background: var(--verdict-warn-bg); border-color: var(--verdict-warn-bd); }
 .verdict-stall { color: var(--verdict-stall-fg); background: var(--verdict-stall-bg); border-color: var(--verdict-stall-bd); }
+.verdict-refused { color: var(--verdict-refused-fg); background: var(--verdict-refused-bg); border-color: var(--verdict-refused-bd); border-style: dashed; }
 .verdict-err { color: var(--verdict-err-fg); background: var(--verdict-err-bg); border-color: var(--verdict-err-bd); }
 
 .trash-btn {
@@ -752,5 +756,7 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
   line-height: 1.45;
 }
 .run-error[hidden] { display: none; }
+.run-error.is-refused { color: var(--verdict-refused-fg); background: var(--verdict-refused-bg); border-color: var(--verdict-refused-bd); border-style: dashed; }
+.run-error.is-refused .run-error-hint { color: var(--verdict-refused-fg); }
 .run-error-hint { margin-top: 4px; color: #fda4af; opacity: 0.9; }
 .export-card:disabled { opacity: 0.45; cursor: not-allowed; }

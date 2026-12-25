@@ -132,6 +132,7 @@ function showRunError(err) {
   }
   box.hidden = false;
   box.textContent = "";
+  box.classList.toggle("is-refused", String(err.code || "").startsWith("REFUSED"));
   const code = document.createElement("strong");
   code.textContent = err.code || "ERROR";
   const msg = document.createElement("span");
@@ -238,18 +239,70 @@ async function api(path, opts = {}) {
 function verdictClass(status) {
   const s = (status || "").toUpperCase();
   if (s.includes("INFEASIBILITY")) return "verdict-proof";
+  if (s.startsWith("REFUSED")) return "verdict-refused";
   if (s.includes("CERTIFIED") || s.includes("ACHIEVED") || s.includes("CONVERGED")) return "verdict-ok";
   if (s.includes("TAMPER") || s.includes("FATAL")) return "verdict-err";
-  if (s.includes("STALL") || s.includes("BREAKER")) return "verdict-stall";
+  if (s.includes("FAILED") || s.includes("STALL") || s.includes("BREAKER")) return "verdict-stall";  // Rose; Amber is reserved for unsealed / paused / inconclusive
   return "verdict-warn";
+}
+
+// ---- strict DOM allow-list sanitizer (marked output may contain raw HTML from user-supplied text) ------------------
+const SAFE_TAGS = new Set([
+  "a", "p", "br", "hr", "em", "strong", "b", "i", "u", "s", "del", "code", "pre", "blockquote", "ul", "ol", "li",
+  "h1", "h2", "h3", "h4", "h5", "h6", "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption", "span", "div", "sup", "sub",
+  // KaTeX (HTML + MathML + SVG glyph helpers)
+  "math", "semantics", "mrow", "mi", "mo", "mn", "ms", "mtext", "mspace", "msup", "msub", "msubsup", "mfrac", "msqrt", "mroot",
+  "mover", "munder", "munderover", "mtable", "mtr", "mtd", "mstyle", "mpadded", "mphantom", "menclose", "annotation",
+  "svg", "path", "line", "g",
+]);
+const SAFE_ATTRS = new Set([
+  "class", "style", "colspan", "rowspan", "align", "aria-hidden", "title", "encoding", "mathvariant", "stretchy", "fence",
+  "separator", "lspace", "rspace", "width", "height", "viewbox", "preserveaspectratio", "d", "x1", "y1", "x2", "y2",
+  "xmlns", "display", "columnalign", "rowspacing", "columnspacing", "linethickness", "scriptlevel", "displaystyle",
+]);
+
+function safeStyle(v) {
+  return !/url\s*\(|expression|@import|javascript:|behavior|-moz-binding/i.test(v);
+}
+
+function sanitizeHtml(html) {
+  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");  // inert: no script/img loading
+  const walk = (node) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) continue;
+      if (child.nodeType !== Node.ELEMENT_NODE) { child.remove(); continue; }
+      const tag = child.localName.toLowerCase();
+      if (!SAFE_TAGS.has(tag)) {
+        // drop dangerous containers wholesale; keep the text of harmless unknown wrappers as plain text
+        const text = document.createTextNode(child.textContent || "");
+        child.replaceWith(text);
+        continue;
+      }
+      for (const attr of Array.from(child.attributes)) {
+        const name = attr.name.toLowerCase();
+        const val = attr.value;
+        if (name === "href" && tag === "a" && /^(https?:\/\/|#)/i.test(val.trim())) {
+          child.setAttribute("rel", "noopener noreferrer");
+          continue;
+        }
+        if (name === "style" && safeStyle(val)) continue;
+        if (!SAFE_ATTRS.has(name) || name.startsWith("on")) child.removeAttribute(attr.name);
+      }
+      walk(child);
+    }
+  };
+  walk(doc.body);
+  return doc.body.innerHTML;
 }
 
 function renderMarkdownWithKatex(md) {
   let html = window.marked ? window.marked.parse(md || "") : (md || "");
+  html = sanitizeHtml(html);
   if (window.katex) {
     html = html.replace(/\$\$([^$]+)\$\$/g, (_, tex) => {
       try {
-        return window.katex.renderToString(tex.trim(), { displayMode: true, throwOnError: false });
+        // KaTeX output is generated locally from escaped TeX; it is sanitized again to keep one trust boundary
+        return sanitizeHtml(window.katex.renderToString(tex.trim(), { displayMode: true, throwOnError: false }));
       } catch {
         return tex;
       }

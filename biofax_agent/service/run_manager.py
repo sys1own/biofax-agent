@@ -33,7 +33,7 @@ from biofax_agent.control.llm_two_stage import LLMProvider, ProviderError
 from biofax_agent.data_packs.loader import DataPackLoader
 from biofax_agent.data_packs.registry import BUNDLED_PACKS_DIR
 from biofax_agent.docs_writer.metabolic_spec import write_metabolic_spec
-from biofax_agent.docs_writer.pathway_dossier import write_pathway_dossier
+from biofax_agent.docs_writer.pathway_dossier import inline_code, write_pathway_dossier
 from biofax_agent.docs_writer.progress_log import append_progress_log
 from biofax_agent.governance.budget_governor import BudgetGovernor
 from biofax_agent.schemas.errors import PreflightRefusalError
@@ -164,7 +164,7 @@ def render_dossier(run_id: str, outcome: RunOutcome, pdir: Path, loader: DataPac
         facts[0] += " $$E \\cdot S_{\\text{int}} = 0$$"
     sections: list[tuple[str, list[str]]] = [
         ("Directive & Locked Requirements (INIT_LOCK)", [
-            f"Directive: {lock['directive']}",
+            f"Directive: {inline_code(lock['directive'])}",
             f"Feedstock `{lock['feedstock']}` (uptake ≤ {lock['uptake_max']} mmol/gDW/h) → product `{lock['product']}`; "
             f"mu_min = {lock['mu_min']} h⁻¹ (ATP-demand growth proxy); minimum product flux {lock['prod_min']}.",
         ]),

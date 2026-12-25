@@ -15,6 +15,12 @@ import httpx
 from biofax_agent.control.llm_two_stage import CallUsage, ProviderError, TwoStageJsonResult
 from biofax_agent.governance.budget_governor import BudgetGovernor
 
+# Stage-A (reasoner) completion budget. deepseek-reasoner counts its chain-of-thought inside `max_tokens`; the former
+# 8000 cap was routinely exhausted before any answer was produced. A truncated call is rejected (PROVIDER_TRUNCATED).
+STAGE_A_MAX_TOKENS = 24000
+STAGE_A_CHAT_MAX_TOKENS = 4000
+STAGE_B_MAX_TOKENS = 4000
+
 
 @dataclass(frozen=True)
 class ModelPricing:
@@ -181,18 +187,36 @@ class DeepSeekLiveProvider:
         max_tokens: int = 1024,
         json_mode: bool = False,
         role: str = "SEARCH",
+        cycle: int | None = None,
+        hold_id: str | None = None,
     ) -> tuple[str, LiveCallUsage, str]:
+        """One metered call. With `hold_id` the caller already holds the worst case (A+B bundle); otherwise a hold is
+        taken here, persisted to the hash chain before dispatch, and released after settlement."""
         if model not in self.pricing:
             raise ProviderError("PROVIDER_MODEL_UNPRICED", f"Unknown model '{model}' in pricing.json")
-        worst = self._worst_case_usd(self.pricing[model], messages, max_tokens)
-        if not self.budget.reserve(worst, role=role):
-            raise ProviderError(
-                "BUDGET_EXHAUSTED",
-                f"BudgetGovernor cannot reserve worst-case ${worst:.4f} for {model} "
-                f"(spent ${self.budget.spent_usd:.4f} of ${self.budget.cap_usd:.2f}).",
-                "Raise the run budget cap or reduce cycles; the hard cap is never bypassed.",
-            )
+        cyc = self._cycle if cycle is None else cycle
+        own_hold: str | None = None
+        if hold_id is None:
+            worst = self._worst_case_usd(self.pricing[model], messages, max_tokens)
+            own_hold = self.budget.hold(worst, role=role, tier=model, cycle=cyc, label="single")
+            if own_hold is None:
+                raise self._budget_error(model, worst)
+        try:
+            return self._dispatch(model, messages, max_tokens, json_mode, role, cyc, hold_id or own_hold)
+        finally:
+            self.budget.release(own_hold, reason="call_closed")
 
+    def _budget_error(self, model: str, worst: float) -> ProviderError:
+        return ProviderError(
+            "BUDGET_EXHAUSTED",
+            f"BudgetGovernor cannot hold worst-case ${worst:.4f} for {model} "
+            f"(spent ${self.budget.spent_usd:.4f} of ${self.budget.cap_usd:.2f}).",
+            "Raise the run budget cap or reduce cycles; the hard cap is never bypassed.",
+        )
+
+    def _dispatch(
+        self, model: str, messages: list[dict[str, str]], max_tokens: int, json_mode: bool, role: str, cyc: int, hold_id: str | None
+    ) -> tuple[str, LiveCallUsage, str]:
         body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": max_tokens}
         if json_mode and model == self.roles["fast"]:
             body["response_format"] = {"type": "json_object"}
@@ -202,7 +226,8 @@ class DeepSeekLiveProvider:
         try:
             choice = data["choices"][0]
             message = choice["message"]
-            content = str(message.get("content") or message.get("reasoning_content") or "")
+            # Only the model's final answer is ever used. `reasoning_content` is chain-of-thought and is NEVER substituted.
+            content = str(message.get("content") or "")
             finish = str(choice.get("finish_reason") or "stop")
         except (KeyError, IndexError, TypeError) as exc:
             raise ProviderError("PROVIDER_BAD_RESPONSE", "response lacks choices[0].message") from exc
@@ -217,13 +242,23 @@ class DeepSeekLiveProvider:
             raise ProviderError("PROVIDER_NO_USAGE", "provider reported no token usage; refusing to settle $0")
         cost_usd = self.pricing[model].compute_usd(prompt_tok, cached_tok, comp_tok)
         self._cycle += 1
+        # real spend is settled (with the finish reason) BEFORE a truncated answer is rejected
         self.budget.settle(
             cost_usd,
             role=role,
             tier=model,
-            cycle=self._cycle,
+            cycle=cyc,
             usage={"prompt_tokens": prompt_tok, "cached_tokens": cached_tok, "completion_tokens": comp_tok},
+            hold_id=hold_id,
+            finish_reason=finish,
         )
+        if finish == "length":
+            raise ProviderError(
+                "PROVIDER_TRUNCATED",
+                f"{model} stopped at the {max_tokens}-token completion limit (finish_reason=length); the partial output was "
+                f"discarded and ${cost_usd:.5f} was settled.",
+                "Retry with a larger completion budget or a narrower directive; truncated output is never used.",
+            )
         return content, LiveCallUsage(
             model=model,
             prompt_tokens=prompt_tok,
@@ -233,8 +268,11 @@ class DeepSeekLiveProvider:
         ), finish
 
     # ------------------------------------------------------------------ metered structured decoding
-    def _call(self, model: str, messages: list[dict[str, str]], max_tokens: int, json_mode: bool, role: str) -> tuple[str, CallUsage]:
-        text, u, finish = self._chat(model, messages, max_tokens=max_tokens, json_mode=json_mode, role=role)
+    def _call(
+        self, model: str, messages: list[dict[str, str]], max_tokens: int, json_mode: bool, role: str,
+        cycle: int | None = None, hold_id: str | None = None,
+    ) -> tuple[str, CallUsage]:
+        text, u, finish = self._chat(model, messages, max_tokens=max_tokens, json_mode=json_mode, role=role, cycle=cycle, hold_id=hold_id)
         return text, CallUsage(u.model, u.prompt_tokens, u.cached_tokens, u.completion_tokens, u.cost_usd, finish)
 
     def two_stage_json(
@@ -249,22 +287,37 @@ class DeepSeekLiveProvider:
     ) -> TwoStageJsonResult:
         """Stage-A (reasoning prose) -> Stage-B (fast JSON projection), every call metered and settled."""
         model_a = self.roles["reasoning" if use_reasoner else "fast"]
-        text_a, usage_a = self._call(
-            model_a,
-            [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            max_tokens=8000 if use_reasoner else 3000,
-            json_mode=False,
-            role=role,
+        fast = self.roles["fast"]
+        max_a = STAGE_A_MAX_TOKENS if use_reasoner else STAGE_A_CHAT_MAX_TOKENS
+        msgs_a = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        # Atomic A+B(+one JSON repair) worst-case hold, persisted to the hash chain BEFORE the first outbound request:
+        # Stage A can never be paid for while Stage B is unaffordable, and a crash mid-flight reconciles from the hold row.
+        proj_est = [{"role": "system", "content": system}, {"role": "user", "content": f"{stage_b_instruction}\n\nAnalysis:\n" + "x" * 12000}]
+        worst = (
+            self._worst_case_usd(self.pricing[model_a], msgs_a, max_a)
+            + 2 * self._worst_case_usd(self.pricing[fast], proj_est, STAGE_B_MAX_TOKENS)
         )
+        bundle = self.budget.hold(worst, role=role, tier=f"{model_a}+{fast}", cycle=cycle + 1, label="two_stage")
+        if bundle is None:
+            raise self._budget_error(f"{model_a}+{fast}", worst)
+        try:
+            return self._two_stage_locked(system, stage_b_instruction, msgs_a, model_a, fast, max_a, role, cycle + 1, bundle)
+        finally:
+            self.budget.release(bundle, reason="two_stage_closed")
+
+    def _two_stage_locked(
+        self, system: str, stage_b_instruction: str, msgs_a: list[dict[str, str]], model_a: str, fast: str,
+        max_a: int, role: str, cyc: int, bundle: str,
+    ) -> TwoStageJsonResult:
+        text_a, usage_a = self._call(model_a, msgs_a, max_tokens=max_a, json_mode=False, role=role, cycle=cyc, hold_id=bundle)
         if not text_a.strip():
-            raise ProviderError("PROVIDER_EMPTY_OUTPUT", f"{model_a} returned empty Stage-A content", "Retry; raise max_tokens if truncated.")
+            raise ProviderError("PROVIDER_EMPTY_OUTPUT", f"{model_a} returned empty Stage-A content", "Retry; the reasoning text is never substituted.")
         usages = [usage_a]
         proj_msgs = [
             {"role": "system", "content": system},
             {"role": "user", "content": f"{stage_b_instruction}\n\nAnalysis:\n{text_a[:12000]}"},
         ]
-        fast = self.roles["fast"]
-        text_b, usage_b = self._call(fast, proj_msgs, max_tokens=4000, json_mode=True, role=role)
+        text_b, usage_b = self._call(fast, proj_msgs, max_tokens=STAGE_B_MAX_TOKENS, json_mode=True, role=role, cycle=cyc, hold_id=bundle)
         usages.append(usage_b)
         try:
             parsed = _parse_json_strict_or_salvage(text_b)
@@ -274,7 +327,7 @@ class DeepSeekLiveProvider:
                 {"role": "assistant", "content": text_b[:4000]},
                 {"role": "user", "content": f"That was not valid JSON ({exc}). Return ONLY the complete JSON object."},
             ]
-            text_b2, usage_b2 = self._call(fast, retry_msgs, max_tokens=4000, json_mode=True, role=role)
+            text_b2, usage_b2 = self._call(fast, retry_msgs, max_tokens=STAGE_B_MAX_TOKENS, json_mode=True, role=role, cycle=cyc, hold_id=bundle)
             usages.append(usage_b2)
             try:
                 parsed = _parse_json_strict_or_salvage(text_b2)

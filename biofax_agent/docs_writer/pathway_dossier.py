@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 from biofax_agent.storage.sealing import SealTag, seal_bytes
+
+
+def inline_code(text: str, limit: int = 8000) -> str:
+    """Render untrusted text as a single-line markdown code span (HTML and markdown syntax are inert inside it)."""
+    flat = " ".join(str(text).split())[:limit]
+    longest = max((len(run) for run in re.findall(r"`+", flat)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if flat.startswith("`") or flat.endswith("`") else ""
+    return f"{fence}{pad}{flat}{pad}{fence}"
+
 
 SEAL_FOOTER_PREFIX = "<!-- BIOFAX_DOSSIER_BLAKE3_0x16:"
 

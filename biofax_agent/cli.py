@@ -9,13 +9,14 @@ from pathlib import Path
 
 import click
 
-from biofax_agent.control.preflight_scope import run_preflight_scope
+from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope
 from biofax_agent.data_packs.registry import get_default_loader
 from biofax_agent.docs_writer.metabolic_spec import write_metabolic_spec
 from biofax_agent.schemas.errors import PreflightRefusalError
 from biofax_agent.schemas.exit_codes import BiofaxExitCode
 from biofax_agent.service.audit import audit_workspace
 from biofax_agent.service.run_manager import LiveConfig, archive_previous_run
+from biofax_agent.service.validation import validate_directive
 from biofax_agent.sim.native_runtime import set_cargo_target_dir
 from biofax_agent.storage.state_db import StateDB
 
@@ -74,7 +75,16 @@ def run(
     set_cargo_target_dir(cargo_target_dir)
     live = _live_config(provider, pricing, packs)
     try:
-        run_preflight_scope(chassis_profile=chassis_profile, directive=directive)
+        _, directive = validate_directive(None, directive)
+    except ValueError as exc:
+        click.echo(f"INVALID INPUT: {exc}", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    try:
+        try:
+            terms = pack_species_terms(live.loader().species_index())
+        except Exception:  # noqa: BLE001 - pack problems are reported by readiness() below
+            terms = None
+        run_preflight_scope(chassis_profile=chassis_profile, directive=directive, known_terms=terms)
     except PreflightRefusalError as exc:
         click.echo(f"PREFLIGHT REFUSED: {exc}", err=True)
         sys.exit(int(BiofaxExitCode.PREFLIGHT_REFUSED))

@@ -38,7 +38,7 @@ from biofax_agent.control.llm_two_stage import (
     parse_network_proposal,
 )
 from biofax_agent.control.meta_controller import AdaptiveMetaController
-from biofax_agent.control.preflight_scope import run_preflight_scope
+from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope
 from biofax_agent.data_packs.loader import DataPackLoader
 from biofax_agent.governance.budget_governor import BudgetGovernor
 from biofax_agent.governance.feedback_transducer import transduce_certificate_to_rss
@@ -347,6 +347,7 @@ class LiveVerificationPipeline:
             target_carbons=int(prod_rec["formula"].get("C", 0)),
             max_feedstock_uptake=lock.uptake_max,
             target_product_flux=lock.prod_min,
+            known_terms=pack_species_terms(species_index),
         )
         status = native_status()
         if not status["available"]:

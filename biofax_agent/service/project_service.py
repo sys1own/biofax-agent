@@ -20,7 +20,7 @@ from typing import Any
 
 from biofax_agent.control.live_pipeline import RunLock
 from biofax_agent.control.llm_two_stage import PLAN_SYSTEM, ProviderError
-from biofax_agent.control.preflight_scope import run_preflight_scope
+from biofax_agent.control.preflight_scope import pack_species_terms, run_preflight_scope
 from biofax_agent.governance.budget_governor import BudgetGovernor
 from biofax_agent.hypo_verify.ir.capabilities import CERTIFIED_PROOF_MODES, UniversalArchetype
 from biofax_agent.schemas.bioir import ALLOWLISTED_CHASSIS_PROFILES, BioIR
@@ -34,12 +34,16 @@ from biofax_agent.service.audit import BIOIR_FILE, audit_workspace
 from biofax_agent.service.probe_service import run_model_probe
 from biofax_agent.service.run_manager import LiveConfig, RunManager
 from biofax_agent.service.sse_v2 import SSEEventBroker
+from biofax_agent.service.validation import validate_directive
 from biofax_agent.sim.exporters.sbml_l3 import export_sbml_l3
 from biofax_agent.sim.exporters.standalone import export_standalone_python
 from biofax_agent.sim.native_runtime import native_status
 from biofax_agent.storage.state_db import StateDB
 
-_SECRET_PATTERN = re.compile(r"(sk-[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{10,}|/home/[^/\s\"']+|/Users/[^/\s\"']+|/root/[^/\s\"']+)")
+_SECRET_PATTERN = re.compile(
+    r"(sk-[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{10,}|DEEPSEEK_API_KEY|/home/[^/\s\"']+|/Users/[^/\s\"']+|/root/[^/\s\"']+"
+    r"|/tmp/[^\s\"']+|/content/[^\s\"']+|/var/folders/[^\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+)"
+)
 _UPTAKE_RE = re.compile(r"\(\s*([0-9]*\.?[0-9]+)\s*mmol")
 SEALED_BUNDLE_FILES = ("PATHWAY_DOSSIER.md", "run_manifest.json", BIOIR_FILE)
 TEXT_BUNDLE_FILES = ("METABOLIC_SPEC.md", "PROGRESS_LOG.md", "run_results.json")
@@ -101,6 +105,13 @@ class ProjectService:
             return self.live.loader().lock.model_dump(mode="json")
         except Exception as exc:  # explicit and structured, never a silent default
             raise LiveRunBlockedError("DATA_PACKS_INVALID", f"Data packs unavailable: {exc}", "Pass --packs with a valid DATA_PACKS.lock.") from exc
+
+    def _known_terms(self) -> list[str] | None:
+        """Sealed-pack species names (extra positive scope terms); None when the packs are unavailable (tokens only)."""
+        try:
+            return pack_species_terms(self.live.loader().species_index())
+        except Exception:  # noqa: BLE001 - packs problems are reported by readiness(); scope falls back to the token gate
+            return None
 
     def _project_dir(self, project_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9_-]", "_", project_id)
@@ -175,9 +186,11 @@ class ProjectService:
         spec: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         spec = spec or {}
+        name, directive = validate_directive(name, directive)
+        name = name or "Untitled Pathway"
         feedstock = str(spec.get("feedstock", "D-Glucose (10.0 mmol/gDW/h)"))
         product = str(spec.get("target_product", "Ethanol (CHEBI:16236)"))
-        run_preflight_scope(chassis_profile=chassis_profile, directive=directive)
+        run_preflight_scope(chassis_profile=chassis_profile, directive=directive, known_terms=self._known_terms())
         pid = f"proj_{int(time.time() * 1000) % 10_000_000}_{uuid.uuid4().hex[:6]}"
         pdir = self._project_dir(pid)
         pdir.mkdir(parents=True, exist_ok=True)
@@ -233,12 +246,11 @@ class ProjectService:
     def plan_with_flash(self, req: dict[str, Any]) -> dict[str, Any]:
         """Real Flash planning call: fills the 6-field plan and a sourced assumptions ledger for sign-off."""
         chassis = str(req.get("chassis_profile", "ecoli_iML1515"))
-        directive = str(req.get("directive", ""))
-        if not directive.strip():
-            raise ValueError("directive is required")
+        _, directive = validate_directive(None, req.get("directive", ""))
         run_preflight_scope(
             chassis_profile=chassis,
             directive=directive,
+            known_terms=self._known_terms(),
             feedstock_carbons=req.get("feedstock_carbons"),
             target_carbons=req.get("target_carbons"),
             max_feedstock_uptake=req.get("max_feedstock_uptake"),
@@ -325,7 +337,7 @@ class ProjectService:
             raise FileNotFoundError(f"Project not found: {project_id}")
         if not assumptions_approved:
             raise ValueError("Empirical assumptions_ledger requires explicit approval before certification")
-        run_preflight_scope(chassis_profile=meta["chassis_profile"], directive=meta["directive"])
+        run_preflight_scope(chassis_profile=meta["chassis_profile"], directive=meta["directive"], known_terms=self._known_terms())
         ready = self.live.readiness()
         if not ready["ready"]:
             r = ready["reasons"][0]
@@ -336,6 +348,16 @@ class ProjectService:
         for label, text, sym in (("feedstock", meta["feedstock"], feed), ("target product", meta["target_product"], prod)):
             if sym is None:
                 raise PreflightRefusalError("REFUSED_UNSUITABLE", f"Cannot resolve {label} '{text}' to a species in the sealed metabolite pack")
+        idx = loader.species_index()
+        run_preflight_scope(  # deterministic pack-only refusals run synchronously (HTTP 422), never as 200-then-run_failed
+            chassis_profile=meta["chassis_profile"],
+            directive=meta["directive"],
+            feedstock_carbons=int(idx[feed]["formula"].get("C", 0)),  # type: ignore[index]
+            target_carbons=int(idx[prod]["formula"].get("C", 0)),  # type: ignore[index]
+            max_feedstock_uptake=parse_uptake(meta["feedstock"]),
+            target_product_flux=float(meta.get("prod_min", 1.0)),
+            known_terms=pack_species_terms(idx),
+        )
         if self.runs.active_run(project_id) is not None:
             raise RunConflictError(f"A run is already in progress for {project_id}")
         attempt = int(meta.get("run_count", 0)) + 1
