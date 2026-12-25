@@ -584,8 +584,10 @@ class ProjectService:
         return self.sim.run(project_id, function, args)
 
     def compile_simulator(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        lang = str(payload.get("target", payload.get("lang", "python")))
-        return self.sim.compile(project_id, lang, wait=bool(payload.get("wait", False)))
+        lang = str(payload.get("target", payload.get("target_lang", payload.get("lang", "python"))))
+        t = payload.get("timeout_s")
+        timeout_s = float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 else None
+        return self.sim.compile(project_id, lang, wait=bool(payload.get("wait", False)), timeout_s=timeout_s)
 
     def _sim_job_key(self, job_id: str) -> tuple[str, str]:
         head, lang, _ts = job_id.rsplit("_", 2)

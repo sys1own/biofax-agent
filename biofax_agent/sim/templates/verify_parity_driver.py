@@ -22,9 +22,10 @@ def build():
         cargo = shutil.which("cargo")
         if cargo is None:
             sys.exit("SKIP: cargo not found (needed to build the rust simulator)")
-        res = _run([cargo, "build", "--release", "--offline"], timeout=TIMEOUT_S)
+        tdir = os.path.join(HERE, "target")  # explicit, so a user-level CARGO_TARGET_DIR cannot redirect the binary
+        res = _run([cargo, "build", "--release", "--offline", "--target-dir", tdir], timeout=TIMEOUT_S)
         if res.returncode != 0:
-            res = _run([cargo, "build", "--release"], timeout=TIMEOUT_S)
+            res = _run([cargo, "build", "--release", "--target-dir", tdir], timeout=TIMEOUT_S)
         if res.returncode != 0:
             sys.exit("BUILD FAILED:\n" + res.stderr.decode("utf-8", "replace")[-2000:])
         return [os.path.join(HERE, "target", "release", "biofax_sim_standalone")]
