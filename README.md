@@ -8,14 +8,6 @@
 
 Biofax-Agent is a local, offline-first workspace that uses an AI assistant to propose metabolic pathway designs and a completely separate, checksum-locked mathematical engine to verify every proposal against conservation laws, thermodynamics, and cellular resource limits. It exists because AI systems are good at suggesting biochemical routes and bad at proving they are physically possible, so the proposing and the proving are kept strictly apart.
 
-<p>
-  <img src="https://img.shields.io/badge/SEALED-0x16%20%7C%20PATHWAY__DOSSIER-14B8A6?style=flat-square&labelColor=0B1220" alt="Sealed 0x16 Pathway Dossier">
-  &nbsp;
-  <img src="https://img.shields.io/badge/DEFINITIVE_INFEASIBILITY-EXIT%202-6366F1?style=flat-square&labelColor=0B1220" alt="Definitive Infeasibility Exit 2">
-  &nbsp;
-  <img src="https://img.shields.io/badge/UNSEALED-EXPLORATORY-F59E0B?style=flat-square&labelColor=0B1220" alt="Unsealed Exploratory">
-</p>
-
 ---
 
 ## 1. What Biofax-Agent Is (Plain-English Overview)
