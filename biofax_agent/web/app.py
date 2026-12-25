@@ -11,12 +11,16 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from biofax_agent.schemas.errors import (
+    ArchiveAdmissionError,
     AssumptionsMismatchError,
     AuditFailedError,
+    ExportLeakDetectedError,
     ExportUnsupportedError,
     LiveRunBlockedError,
     PreflightRefusalError,
     RunConflictError,
+    SimArchetypeUnsupportedError,
+    SimBuildTimeoutError,
 )
 from biofax_agent.service.project_service import ProjectService
 from biofax_agent.service.run_manager import LiveConfig
@@ -41,9 +45,10 @@ def create_app(
     projects_dir: str | Path = "./biofax_projects",
     max_run_usd: float | None = None,
     live: LiveConfig | None = None,
+    auto_compile_sim: str = "python",
 ) -> FastAPI:
     app = FastAPI(title="Biofax-Agent Workspace", version="0.1.0")
-    svc = ProjectService(projects_dir=projects_dir, max_run_usd=max_run_usd, live=live)
+    svc = ProjectService(projects_dir=projects_dir, max_run_usd=max_run_usd, live=live, auto_compile_sim=auto_compile_sim)
     app.state.service = svc
 
     @app.middleware("http")
@@ -60,6 +65,18 @@ def create_app(
         except AuditFailedError as exc:
             response = JSONResponse(status_code=409, content={"error": "AUDIT_FAILED", "detail": exc.detail, "kind": exc.kind,
                                                               "hint": "Restore the workspace; exports are refused until `biofax audit` passes."})
+        except ArchiveAdmissionError as exc:
+            response = JSONResponse(status_code=422, content={"error": exc.code, "detail": exc.detail,
+                                                              "hint": "Only certified, audit-clean projects have a verified simulator archive."})
+        except SimArchetypeUnsupportedError as exc:
+            response = JSONResponse(status_code=422, content={"error": exc.code, "detail": exc.detail, "target": exc.target,
+                                                              "archetypes": list(exc.archetypes),
+                                                              "hint": "This target fails closed for these archetypes; use the Python or Rust simulator."})
+        except SimBuildTimeoutError as exc:
+            response = JSONResponse(status_code=504, content={"error": exc.code, "detail": exc.detail, "timeout_s": exc.timeout_s})
+        except ExportLeakDetectedError as exc:
+            response = JSONResponse(status_code=409, content={"error": exc.code, "detail": exc.detail,
+                                                              "hint": "The tainted archive was deleted; nothing was exported."})
         except RunConflictError as exc:
             msg = str(exc)
             head = msg.split(":", 1)[0]
@@ -173,11 +190,14 @@ def create_app(
         if not svc.sse.has_run(run_id):
             raise HTTPException(status_code=404, detail="Run not found")
         cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
+        if run_id.startswith("simjob_"):  # simulator compile stream: alive while the bounded queue still holds the job
+            alive = lambda: svc.sim_job_alive(run_id)  # noqa: E731
+            orphan = lambda: svc.sim_job_orphan(run_id)  # noqa: E731
+        else:
+            alive = lambda: svc.runs.is_running(run_id)  # noqa: E731
+            orphan = lambda: svc.orphan_terminal(run_id)  # noqa: E731
         return StreamingResponse(
-            svc.sse.stream(
-                run_id, last_event_id=cursor,
-                is_alive=lambda: svc.runs.is_running(run_id), on_orphan=lambda: svc.orphan_terminal(run_id),
-            ),
+            svc.sse.stream(run_id, last_event_id=cursor, is_alive=alive, on_orphan=orphan),
             headers=SSE_HEADERS,
             media_type="text/event-stream",
         )
@@ -189,6 +209,23 @@ def create_app(
     @app.post("/api/v1/projects/{project_id}/probe")
     def probe_project(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         return svc.probe_project(project_id, payload)
+
+    @app.get("/api/v1/projects/{project_id}/simulator")
+    def get_simulator(project_id: str) -> dict[str, Any]:
+        return svc.get_simulator(project_id)
+
+    @app.post("/api/v1/projects/{project_id}/simulator/run")
+    def run_simulator(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return svc.run_simulator(project_id, payload)
+
+    @app.post("/api/v1/projects/{project_id}/simulator/compile", status_code=202)
+    def compile_simulator(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return svc.compile_simulator(project_id, payload)
+
+    @app.get("/api/v1/projects/{project_id}/simulator/download/{lang}")
+    def download_simulator(project_id: str, lang: str) -> Response:
+        fname, data = svc.download_simulator_zip(project_id, lang)
+        return Response(content=data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
     @app.get("/api/v1/projects/{project_id}/audit")
     def audit_project(project_id: str) -> dict[str, Any]:

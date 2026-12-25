@@ -364,6 +364,8 @@ def audit(workspace: Path, packs: Path | None) -> None:
 @click.option("--max-run-usd", type=float, default=None, help="Server-side hard ceiling for any single run's budget.")
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", type=int, default=8000, show_default=True)
+@click.option("--auto-compile-sim", type=click.Choice(["none", "python", "all"]), default="python", show_default=True,
+              help="Targets compiled + parity-checked automatically after a certified run (Tier-2 of the verified simulator archive).")
 def serve(
     projects_dir: Path,
     provider: str,
@@ -373,6 +375,7 @@ def serve(
     max_run_usd: float | None,
     host: str,
     port: int,
+    auto_compile_sim: str,
 ) -> None:
     """Launch the local Biofax-Agent FastAPI + zero-bundler web workspace wired to the live provider."""
     import uvicorn
@@ -387,8 +390,106 @@ def serve(
         click.echo(f"WARNING {r['code']}: {r['message']} ({r['hint']}) -- Run will fail closed until fixed.", err=True)
     if ready["native_runtime"]["available"]:
         click.echo(f"native runtime: {ready['native_runtime']['version']}")
-    app = create_app(projects_dir=projects_dir, max_run_usd=max_run_usd, live=live)
+    app = create_app(projects_dir=projects_dir, max_run_usd=max_run_usd, live=live, auto_compile_sim=auto_compile_sim)
     uvicorn.run(app, host=host, port=port, log_level="info")
+
+
+@main.group("sim-archive")
+def sim_archive() -> None:
+    """Verified multi-function simulator archive (`biofax.sim_archive.v1`): seal, run, compile, gc."""
+
+
+def _sim_exit(exc: Exception) -> None:
+    code = getattr(exc, "code", type(exc).__name__)
+    click.echo(f"{code}: {getattr(exc, 'detail', None) or exc}", err=True)
+    sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+
+
+@sim_archive.command("seal")
+@click.option("--project", "workspace", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)
+@click.option("--packs", type=click.Path(path_type=Path), default=None)
+@click.option("--force", is_flag=True, default=False, help="Re-seal even if a (possibly stale or tampered) manifest exists; admission is still re-audited.")
+def sim_archive_seal(workspace: Path, packs: Path | None, force: bool) -> None:
+    """Tier-1: audit the workspace and seal sim_archive/ (model spec + SIM_ARCHIVE_MANIFEST.json). Exit 1 if not admissible."""
+    from biofax_agent.schemas.errors import ArchiveAdmissionError
+    from biofax_agent.service.sim_archive_service import seal_tier1_archive
+
+    try:
+        m = seal_tier1_archive(workspace, workspace.name, LiveConfig.resolve_packs_dir(packs), force=force)
+    except ArchiveAdmissionError as exc:
+        _sim_exit(exc)
+    click.echo(json.dumps({"sealed": True, "manifest_seal": m.manifest_seal, "functions": m.enabled_functions(),
+                           "targets": {k: v.status for k, v in m.targets.items()}, "tier1_seconds": m.tier1_seconds}))
+
+
+@sim_archive.command("run")
+@click.option("--project", "workspace", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)
+@click.option("--function", "function", default="probe", show_default=True, help="info|probe|sweep_1d|sweep_2d|sensitivity|bound_scan|trajectory|pareto_query")
+@click.option("--args", "args_json", default="{}", show_default=True, help="JSON object of function arguments.")
+@click.option("--packs", type=click.Path(path_type=Path), default=None)
+def sim_archive_run(workspace: Path, function: str, args_json: str, packs: Path | None) -> None:
+    """Run one simulator function against the sealed archive. Out-of-domain queries print domain_status=OUT_OF_CERTIFIED_DOMAIN."""
+    from biofax_agent.schemas.errors import ArchiveAdmissionError
+    from biofax_agent.service.sim_archive_service import run_archived_simulator, seal_tier1_archive
+
+    try:
+        args = json.loads(args_json)
+        if not isinstance(args, dict):
+            raise ValueError("--args must be a JSON object")
+        packs_dir = LiveConfig.resolve_packs_dir(packs)
+        if not (workspace / "sim_archive" / "SIM_ARCHIVE_MANIFEST.json").is_file():
+            seal_tier1_archive(workspace, workspace.name, packs_dir)
+        resp = run_archived_simulator(workspace, packs_dir, function, args)
+    except (ArchiveAdmissionError, ValueError) as exc:
+        _sim_exit(exc)
+    click.echo(json.dumps(resp, indent=2))
+    if resp.get("domain_status") == "OUT_OF_CERTIFIED_DOMAIN":
+        click.echo("NOTE: OUT_OF_CERTIFIED_DOMAIN -- " + "; ".join(resp.get("domain_check", {}).get("violations", [])), err=True)
+
+
+@sim_archive.command("compile")
+@click.option("--project", "workspace", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)
+@click.option("--target", "lang", type=click.Choice(["python", "rust", "cpp20"]), default="python", show_default=True)
+@click.option("--packs", type=click.Path(path_type=Path), default=None)
+@click.option("--cargo-target-dir", type=click.Path(path_type=Path), default=None)
+@click.option("--timeout", "timeout_s", type=float, default=None, help="Wall-clock budget in seconds (process group is SIGKILLed on expiry).")
+def sim_archive_compile(workspace: Path, lang: str, packs: Path | None, cargo_target_dir: Path | None, timeout_s: float | None) -> None:
+    """Tier-2: emit + compile + 32-point parity-check one standalone target and seal sim_archive/sim_<target>.zip."""
+    from biofax_agent.schemas.errors import (
+        ArchiveAdmissionError,
+        ExportLeakDetectedError,
+        SimArchetypeUnsupportedError,
+        SimBuildTimeoutError,
+    )
+    from biofax_agent.service.sim_archive_service import compile_polyglot_target, seal_tier1_archive
+
+    set_cargo_target_dir(cargo_target_dir)
+    if cargo_target_dir is not None:
+        import os
+
+        os.environ["BIOFAX_CARGO_TARGET_DIR"] = str(cargo_target_dir)
+    packs_dir = LiveConfig.resolve_packs_dir(packs)
+    try:
+        if not (workspace / "sim_archive" / "SIM_ARCHIVE_MANIFEST.json").is_file():
+            seal_tier1_archive(workspace, workspace.name, packs_dir)
+        st = compile_polyglot_target(workspace, workspace.name, packs_dir, lang, timeout_s=timeout_s)
+    except (ArchiveAdmissionError, SimArchetypeUnsupportedError, SimBuildTimeoutError, ExportLeakDetectedError) as exc:
+        _sim_exit(exc)
+    p = st.parity
+    click.echo(json.dumps({"target": lang, "status": st.status, "detail": st.detail, "build_seconds": st.build_seconds, "toolchain": st.toolchain,
+                           "zip": st.zip_name, "zip_seal": st.zip_seal,
+                           "parity": None if p is None else {"status_match": f"{p.status_match}/{p.status_total}", "max_abs_err": p.max_abs_err, "passed": p.passed}}))
+    if st.status != "READY":
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+
+
+@sim_archive.command("gc")
+@click.option("--max-cache-mb", type=float, default=512.0, show_default=True, help="Prune stale build stages/caches until the cache fits.")
+def sim_archive_gc(max_cache_mb: float) -> None:
+    """Prune stale simulator build caches under flock. Never touches project workspaces or sealed sim_archive/*.zip files."""
+    from biofax_agent.sim.archive_builder import gc_build_cache
+
+    click.echo(json.dumps(gc_build_cache(max_cache_mb)))
 
 
 if __name__ == "__main__":

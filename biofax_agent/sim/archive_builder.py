@@ -468,8 +468,67 @@ def build_target(
             shutil.rmtree(d, ignore_errors=True)
 
 
+# --------------------------------------------------------------------------------------------------- cache gc
+TEMP_PREFIXES = ("rust_sim_", "cpp_sim_", "py_sim_", "sim_zip_", ".rt_")
+TEMP_MAX_AGE_S = 600.0
+
+
+def _dir_bytes(p: Path) -> int:
+    total = 0
+    for root, _dirs, names in os.walk(p, followlinks=False):
+        for n in names:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(root, n)).st_size
+    return total
+
+
+def gc_build_cache(max_cache_mb: float = 512.0, *, now: float | None = None) -> dict[str, Any]:
+    """Prune stale simulator build stages/caches under the same flock the builders use, so an active build is never corrupted.
+
+    Only ever touches `cache_root()` children and `<cargo target>/biofax_sim_standalone`; the shared `biofax_sim_cli` binary, project
+    workspaces and their sealed `sim_archive/*.zip` files are never removed. Order: stale temp dirs -> superseded runtime stages ->
+    crate stage -> incremental/debug artifacts -> the whole standalone target dir (a cold rebuild, last resort).
+    """
+    root = cache_root()
+    target = shared_cargo_target_dir()
+    standalone = target / "biofax_sim_standalone"
+    clock = now if now is not None else time.time()
+    removed: list[str] = []
+
+    def size_mb() -> float:
+        return (_dir_bytes(root) + (_dir_bytes(standalone) if not str(standalone).startswith(str(root)) else 0)) / 1048576.0
+
+    before = size_mb()
+
+    def rm(path: Path) -> None:
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+            removed.append(str(path.relative_to(root)) if str(path).startswith(str(root)) else f"<target>/{path.name}")
+
+    target.mkdir(parents=True, exist_ok=True)
+    with file_lock(root / ".gc.lock"), file_lock(target / ".biofax_sim_build.lock"):
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and child.name.startswith(TEMP_PREFIXES) and clock - child.stat().st_mtime > TEMP_MAX_AGE_S:
+                rm(child)
+        stages = sorted((root / "runtime_stage").glob("*"), key=lambda p: p.stat().st_mtime, reverse=True) if (root / "runtime_stage").is_dir() else []
+        for old in stages[1:]:
+            rm(old)
+        if size_mb() > max_cache_mb:
+            rm(root / "crate_stage")
+        if size_mb() > max_cache_mb:
+            for sub in ("incremental", "debug"):
+                rm(standalone / sub)
+        if size_mb() > max_cache_mb:
+            rm(standalone)
+        if size_mb() > max_cache_mb:
+            rm(root / "runtime_stage")
+    after = size_mb()
+    return {"cache_root": str(root), "before_mb": round(before, 1), "after_mb": round(after, 1), "max_cache_mb": max_cache_mb, "removed": removed,
+            "within_budget": after <= max_cache_mb}
+
+
 __all__ = [
     "BuildOutcome", "ProcResult", "SimArchetypeUnsupportedError", "build_target", "cache_root", "collect_dir_files", "compile_cpp20_bundle",
-    "compile_rust_bundle", "file_lock", "find_leaks", "probe_toolchains", "run_bounded_process", "run_multi_function_parity_gate",
+    "compile_rust_bundle", "file_lock", "find_leaks", "gc_build_cache", "probe_toolchains", "run_bounded_process", "run_multi_function_parity_gate",
     "scan_archive_for_leaks", "shared_cargo_target_dir", "write_clean_zip", "blake3_hex", "rust_main_source",
 ]

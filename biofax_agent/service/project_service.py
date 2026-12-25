@@ -41,6 +41,7 @@ from biofax_agent.service.audit import (
 )
 from biofax_agent.service.probe_service import run_model_probe
 from biofax_agent.service.run_manager import CERT_SCOPE_PATHWAY_ONLY, LiveConfig, RunManager
+from biofax_agent.service.sim_archive_service import SimArchiveService, toolchains
 from biofax_agent.service.sse_v2 import SSEEventBroker
 from biofax_agent.service.validation import validate_directive
 from biofax_agent.sim.exporters.sbml_l3 import export_sbml_l3
@@ -111,6 +112,7 @@ class ProjectService:
         projects_dir: str | Path,
         max_run_usd: float | None = None,
         live: LiveConfig | None = None,
+        auto_compile_sim: str = "python",
     ) -> None:
         self.projects_dir = Path(projects_dir)
         self.projects_dir.mkdir(parents=True, exist_ok=True)
@@ -119,7 +121,11 @@ class ProjectService:
         self.live = live or LiveConfig()
         self.sse = SSEEventBroker(persist_dir=self.projects_dir / ".events")
         self._meta_lock = threading.RLock()
-        self.runs = RunManager(self.projects_dir, self.live, self.sse, self._update_meta, self._project_dir)
+        self.sim = SimArchiveService(
+            self._project_dir, lambda: self.live.resolve_packs_dir(self.live.packs_dir), self.sse.publish, auto_compile=auto_compile_sim
+        )
+        self.sim.recover(self.projects_dir)
+        self.runs = RunManager(self.projects_dir, self.live, self.sse, self._update_meta, self._project_dir, on_certified=self._seal_simulator)
 
     # ------------------------------------------------------------------------------ plumbing
     def chassis_capabilities(self) -> dict[str, dict[str, Any]]:
@@ -167,6 +173,10 @@ class ProjectService:
             "max_run_usd": self.max_run_usd,
             "live": self.live.readiness(),
             "exports": {"sbml": True, "bundle": True, "python": True, "rust": False, "cpp20": False},
+            "simulator_archive": {
+                "schema": "biofax.sim_archive.v1", "auto_compile": self.sim.auto_compile,
+                "targets": {k: bool(v.get("available")) for k, v in toolchains().items()},
+            },
         }
 
     def list_packs(self) -> dict[str, Any]:
@@ -219,6 +229,7 @@ class ProjectService:
             if p.is_dir() and (p / "project_meta.json").exists():
                 meta = self._read_meta(p.name)
                 if meta is not None and (include_trashed or not meta.get("trashed", False)):
+                    meta["simulator"] = self.sim.summary_for_rail(p.name, meta.get("status"))
                     out.append(meta)
         return out
 
@@ -241,6 +252,7 @@ class ProjectService:
             meta["results"] = {
                 k: r.get(k) for k in ("verdict", "cycles", "spent_usd", "cap_usd", "tokens", "product_flux", "mdf", "parity", "gates")
             }
+        meta["simulator"] = self.sim.summary_for_rail(project_id, meta.get("status"))
         active = self.runs.active_run(project_id)
         if active:
             meta["active_run_id"] = active
@@ -554,6 +566,45 @@ class ProjectService:
             raise FileNotFoundError(f"Project not found: {project_id}")
         bioir, lock = self._bioir(project_id)
         return run_model_probe(bioir.model_dump(mode="json"), lock, params)
+
+    # ------------------------------------------------------------------------ verified simulator archive
+    def _seal_simulator(self, project_id: str) -> dict[str, Any]:
+        m = self.sim.seal_after_run(project_id)
+        return {"ready": True, "manifest_seal": m.manifest_seal, "functions_enabled": m.enabled_functions(), "tier1_seconds": m.tier1_seconds,
+                "targets": {k: v.status for k, v in m.targets.items()}}
+
+    def get_simulator(self, project_id: str) -> dict[str, Any]:
+        return self.sim.get_simulator(project_id)
+
+    def run_simulator(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        function = str(payload.get("function", "probe"))
+        args = payload.get("args") or {}
+        if not isinstance(args, dict):
+            raise ValueError("'args' must be an object")
+        return self.sim.run(project_id, function, args)
+
+    def compile_simulator(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        lang = str(payload.get("target", payload.get("lang", "python")))
+        return self.sim.compile(project_id, lang, wait=bool(payload.get("wait", False)))
+
+    def _sim_job_key(self, job_id: str) -> tuple[str, str]:
+        head, lang, _ts = job_id.rsplit("_", 2)
+        return head[len("simjob_"):], lang
+
+    def sim_job_alive(self, job_id: str) -> bool:
+        try:
+            return self.sim.queue.active_job(self._sim_job_key(job_id)) == job_id
+        except ValueError:
+            return False
+
+    def sim_job_orphan(self, job_id: str) -> None:
+        """A compile stream whose worker is gone (server restarted): end it explicitly instead of streaming keepalives forever."""
+        if not self.sse.is_terminal(job_id):
+            self.sse.publish(job_id, "sim_compile_failed", {"job_id": job_id, "code": "BUILD_INTERRUPTED",
+                                                            "message": "The compile was interrupted before it finished; retry it."}, terminal=True)
+
+    def download_simulator_zip(self, project_id: str, lang: str) -> tuple[str, bytes]:
+        return self.sim.download(project_id, lang)
 
     def _require_clean_audit(self, project_id: str) -> None:
         """Every export first re-audits the workspace; a tampered or incomplete workspace is never exported (HTTP 409)."""

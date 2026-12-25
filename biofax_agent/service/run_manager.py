@@ -49,7 +49,7 @@ log = logging.getLogger("biofax.run")
 SUPPORTED_PROVIDERS = ("deepseek",)
 RUN_ARTIFACTS = (
     "state.db", "state.db-wal", "state.db-shm", "PATHWAY_DOSSIER.md", "METABOLIC_SPEC.md",
-    "PROGRESS_LOG.md", "run_manifest.json", "run_results.json", "model",
+    "PROGRESS_LOG.md", "run_manifest.json", "run_results.json", "model", "sim_archive",
 )
 
 
@@ -257,6 +257,10 @@ def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPa
             json.dumps(outcome.bioir.model_dump(mode="json"), indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         bioir_seal = outcome.bioir.bioir_seal
+    if outcome.system_ir is not None and outcome.verdict == "CERTIFIED_FEASIBLE":
+        (pdir / "model" / "system_ir.json").write_text(
+            json.dumps(outcome.system_ir.model_dump(mode="json"), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
     results = {
         "run_id": run_id, "verdict": outcome.verdict, "certification_scope": CERT_SCOPE_PATHWAY_ONLY, "exit_code": outcome.exit_code, "cycles": outcome.cycles,
         "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "lock": outcome.lock, "tokens": outcome.tokens,
@@ -314,8 +318,10 @@ class RunManager:
         broker: SSEEventBroker,
         update_meta: Callable[[str, Callable[[dict[str, Any]], None]], None],
         project_dir: Callable[[str], Path],
+        on_certified: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self.live, self.broker = live, broker
+        self._on_certified = on_certified
         self._update_meta, self._project_dir = update_meta, project_dir
         self._runs: dict[str, RunState] = {}
         self._active: dict[str, str] = {}
@@ -386,12 +392,21 @@ class RunManager:
                     raise
             art = write_artifacts(pdir, run_id, outcome, loader)
             res = art["results"]
+            simulator: dict[str, Any] | None = None
+            if self._on_certified is not None and outcome.verdict == "CERTIFIED_FEASIBLE" and outcome.bioir is not None:
+                try:  # Tier-1 auto-seal; a failure here never changes the verdict, it only means no simulator was archived
+                    simulator = self._on_certified(state.project_id)
+                except Exception as exc:  # noqa: BLE001
+                    log.error("sim_archive auto-seal failed for %s:\n%s", run_id, traceback.format_exc())
+                    simulator = {"ready": False, "error": f"{type(exc).__name__}: {exc}"}
 
             def done(meta: dict[str, Any]) -> None:
                 meta.update(
                     status=outcome.verdict, last_run_id=run_id, dossier_seal=art["dossier_seal"], recent_logs=recent,
                     spent_usd=outcome.spent_usd, cycles=outcome.cycles, pareto_points=outcome.pareto, error=None,
                 )
+                if simulator is not None:
+                    meta["simulator"] = simulator
 
             self._update_meta(state.project_id, done)
             state.status = outcome.verdict
@@ -400,7 +415,8 @@ class RunManager:
             self.broker.publish(
                 run_id, "run_completed",
                 {"run_id": run_id, "verdict": outcome.verdict, "certification_scope": CERT_SCOPE_PATHWAY_ONLY, "exit_code": outcome.exit_code, "dossier_seal": art["dossier_seal"],
-                 "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "cycles": res["cycles"], "tokens": outcome.tokens},
+                 "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "cycles": res["cycles"], "tokens": outcome.tokens,
+                 **({"simulator": simulator} if simulator is not None else {})},
                 terminal=True,
             )
         except (PipelineError, ProviderError) as exc:
