@@ -489,6 +489,8 @@ def extract_joint_pareto(
 ) -> dict[str, Any]:
     """Joint metabolic x hardware Pareto frontier: sweep the hardware box at each certified metabolic point (nominal fallback is
     supplied by the caller for growth-free chassis), keep constraint-feasible solves, filter non-dominated by the objectives."""
+    if not ir.objectives:  # G4: a Pareto front needs an objective; fail closed with a typed reason, never IndexError
+        return {"n_solved": 0, "n_feasible": 0, "points": [], "reason_code": "NO_OBJECTIVE"}
     cand: list[dict[str, Any]] = []
     n_solved = 0
     for mp in metabolic_points:

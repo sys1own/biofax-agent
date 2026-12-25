@@ -17,6 +17,7 @@ from typing import Any
 
 from biofax_agent.composition.hybrid_wiring import (
     HYBRID_SI_UNIT_REGISTRY,
+    apply_chassis_guard,
     ast_free_vars,
     ast_to_str,
     bridge_equation,
@@ -73,12 +74,16 @@ class HybridGateOutcome:
     certificate: HybridInfeasibilityCertificate | None = None
     pareto: dict[str, Any] = field(default_factory=dict)
     reason: str = ""
+    reason_code: str = ""  # typed fail-closed reason: NO_OBJECTIVE | INCONCLUSIVE_MULTISTABLE | ... ("" = none)
+    chassis_guard: dict[str, Any] | None = None  # G15: what was marked NOT_APPLICABLE for a chassis without a growth model
 
 
 # -------------------------------------------------------------------------------------------------- level 1
 def check_level1(contract: HybridCouplingContract) -> tuple[HybridCouplingContract | None, GateLevel]:
     if contract.domain not in ALLOWLISTED_HYBRID_DOMAINS:
         return None, GateLevel(1, "static", False, f"domain {contract.domain} is not allow-listed")
+    if not contract.objectives:  # G4: nothing to rank or size against; the gate and the Pareto sweep both need an objective
+        return None, GateLevel(1, "static", False, "NO_OBJECTIVE: the hybrid contract declares no objective, so no coupled design can be ranked or certified")
     try:
         verified = verify_contract_q7(contract)
     except HybridUnitMismatchError as exc:
@@ -321,14 +326,29 @@ def run_hybrid_consistency_gates(
     mu: float,
     metabolic_points: list[dict[str, float]] | None = None,
     n_sweep: int = 256,
+    has_growth_model: bool = True,
 ) -> HybridGateOutcome:
-    """Levels 1-4 at the certified operating point (mu_min, peak product flux). Never raises for numerical failure."""
+    """Levels 1-4 at the certified operating point (mu_min, peak product flux). Never raises for numerical failure.
+
+    `has_growth_model=False` (cell-free chassis, or a pack with no sealed GAM) marks every growth-rate-dependent element NOT_APPLICABLE
+    (G15) instead of "proving" a spurious wash-out infeasibility from mu = 0.
+    """
     out = HybridGateOutcome(status="INCONCLUSIVE")
+    contract, out.chassis_guard = apply_chassis_guard(contract, has_growth_model)
     verified, l1 = check_level1(contract)
     out.levels.append(l1)
     if verified is None:
-        out.reason = l1.detail
+        if l1.detail.startswith("NO_OBJECTIVE"):
+            out.reason_code = "NO_OBJECTIVE"
+            out.reason = f"INCONCLUSIVE_UNVERIFIED: {l1.detail}"
+        else:
+            out.reason = l1.detail
         return out
+    if out.chassis_guard is not None:
+        l1.detail += (
+            f"; chassis has no growth model: NOT_APPLICABLE {', '.join(out.chassis_guard['not_applicable_constraints']) or 'growth-rate terms'} "
+            f"(mu = 0 by construction)"
+        )
     try:
         ir = wire_hybrid_system(verified, bioir_seal)
     except (ValueError, HybridUnitMismatchError) as exc:

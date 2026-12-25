@@ -1114,7 +1114,7 @@ class LiveVerificationPipeline:
         hybrid_payload: dict[str, Any] | None = None
         if hybrid_contract is not None:
             hybrid_payload = self._hybrid_stage(
-                cycle, lock, hybrid_contract, bioir.bioir_seal, v_prod, pareto, outcome
+                cycle, lock, hybrid_contract, bioir.bioir_seal, v_prod, pareto, outcome, has_growth_model=asm.gam > 0
             )
             inferred = [{**a, "group": "METABOLIC_PRIOR"} for a in inferred] + hybrid_prior_records(hybrid_contract)
         if inferred:
@@ -1187,6 +1187,7 @@ class LiveVerificationPipeline:
         v_prod: float,
         pareto: list[dict[str, float]],
         outcome: RunOutcome,
+        has_growth_model: bool = True,
     ) -> dict[str, Any]:
         """Levels 1-4 over the optional process-engineering coupling, at the certified operating point (mu_min, peak flux).
 
@@ -1200,7 +1201,7 @@ class LiveVerificationPipeline:
         if extra:
             step = max(1, len(extra) // 3)
             pts += [{"v_prod": p["v_prod"], "mu": p["mu"]} for p in extra[::step][:3]]
-        gate: HybridGateOutcome = run_hybrid_consistency_gates(contract, bioir_seal, v_prod, mu, pts)
+        gate: HybridGateOutcome = run_hybrid_consistency_gates(contract, bioir_seal, v_prod, mu, pts, has_growth_model=has_growth_model)
         op_point = {"v_prod": v_prod, "mu": mu}
         by_level = {lv.level: lv for lv in gate.levels}
         sub_for = {1: ("Integrate", "PORT BRIDGE"), 2: ("Integrate", "PORT BRIDGE"), 3: ("Simulate", "COUPLED SIM"), 4: ("Evaluate", "PROCESS CHECK")}
@@ -1241,6 +1242,8 @@ class LiveVerificationPipeline:
             "status": status, "domain": contract.domain.value, "coupling_mode": contract.coupling_mode.value,
             "contract": contract.model_dump(mode="json"), "contract_seal": contract.contract_seal,
             "levels": [lv.as_dict() for lv in gate.levels], "reason": gate.reason,
+            **({"reason_code": gate.reason_code} if gate.reason_code else {}),
+            **({"chassis_guard": gate.chassis_guard} if gate.chassis_guard else {}),
             "n_bridges": len(contract.port_bridges), "n_equations": len(contract.equations),
             "priors": hybrid_prior_records(contract), "receipts": {"hybrid_contract (0x40)": contract.contract_seal or ""},
         }
@@ -1273,7 +1276,7 @@ class LiveVerificationPipeline:
         return payload
 
     def _finish_hybrid_terminal(self, ht: _HybridTerminal, outcome: RunOutcome, cycle: int, cost_usd: float) -> None:
-        """Record a hybrid terminal verdict. A coupled-infeasible or inconclusive run never carries a BioIR for archive admission."""
+        """Record a hybrid terminal verdict. Only a certified-infeasible run keeps its BioIR (provenance; never archive admission)."""
         outcome.verdict = ht.verdict
         outcome.exit_code = int(VERDICT_EXIT_CODE[AbsorbingVerdict(ht.verdict)])
         outcome.hybrid = ht.payload
@@ -1289,7 +1292,10 @@ class LiveVerificationPipeline:
             "cycle": cycle + 1, "status": "HYBRID_INFEASIBLE" if cert is not None else "HYBRID_INCONCLUSIVE", "stage": "Evaluate",
             "reasons": [ht.reason[:600]], "cost_usd": round(cost_usd, 6),
         })
-        outcome.bioir = None
+        if cert is None:  # inconclusive: nothing was certified about the metabolic side that an offline audit would need
+            outcome.bioir = None
+        # G14: a *certified* infeasible run keeps its verified BioIR so `model/bioir.json` is sealed beside the certificate (offline
+        # audit gets the full provenance record). It still never enters archive admission: that is decided by the verdict.
         self._step("Evaluate", "warning" if cert is None else "proof", f"Hybrid verdict {ht.verdict}: {ht.reason}", cycle + 1, "PROCESS CHECK")
 
     # ------------------------------------------------------------------------------------- helpers

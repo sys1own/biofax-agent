@@ -838,7 +838,9 @@ class ProjectService:
         bp = pdir / BIOIR_FILE
         try:
             res = self._results(project_id)
-            if not bp.exists() or res is None:
+            # `model/bioir.json` also exists for a certified-infeasible hybrid run (G14 provenance): it is a *certified model* only
+            # for a CERTIFIED_FEASIBLE verdict, so the probe / SBML / simulator surfaces keep refusing every other verdict.
+            if not bp.exists() or res is None or res.get("verdict") != "CERTIFIED_FEASIBLE":
                 raise FileNotFoundError(
                     "No certified model exists for this project yet. Run the pipeline to a CERTIFIED_FEASIBLE verdict first."
                 )

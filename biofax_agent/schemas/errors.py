@@ -131,6 +131,24 @@ class HybridUnitMismatchError(BiofaxError):
         self.bridge_id = bridge_id
 
 
+class HybridScaleMismatchError(HybridUnitMismatchError):
+    """A port bridge closes in Q^7 *dimension* but its numerical scale (exact rational) is wrong, e.g. x3600 instead of /3600."""
+
+    code = "E_HYBRID_SCALE_MISMATCH"
+
+
+class HybridConstantOverrideError(HybridUnitMismatchError):
+    """An exact SI-2019 constant (N_A, e, k_B, h and the exact F = N_A e, R = N_A k_B) may not be overridden or redefined."""
+
+    code = "E_HYBRID_CONSTANT_OVERRIDE"
+
+
+class HybridPortCollisionError(HybridUnitMismatchError, ValueError):
+    """An engineering equation or variable targets the name of a metabolic source port (it would overwrite the certified LP flux)."""
+
+    code = "E_HYBRID_PORT_COLLISION"
+
+
 class HybridSolverError(BiofaxError):
     """The coupled process-engineering solve failed closed (singular / ill-conditioned / non-finite / diverged)."""
 

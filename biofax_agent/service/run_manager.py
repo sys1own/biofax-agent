@@ -261,7 +261,8 @@ def spec_findings(results: dict[str, Any]) -> list[str]:
 def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPackLoader) -> dict[str, Any]:
     (pdir / "model").mkdir(exist_ok=True)
     bioir_seal = None
-    if outcome.bioir is not None and outcome.verdict == "CERTIFIED_FEASIBLE":
+    hybrid_infeasible = outcome.hybrid is not None and outcome.hybrid.get("status") == "INFEASIBLE" and outcome.verdict == "DEFINITIVE_INFEASIBILITY_CERTIFIED"
+    if outcome.bioir is not None and (outcome.verdict == "CERTIFIED_FEASIBLE" or hybrid_infeasible):
         (pdir / "model" / "bioir.json").write_text(
             json.dumps(outcome.bioir.model_dump(mode="json"), indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )

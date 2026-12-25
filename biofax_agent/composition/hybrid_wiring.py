@@ -20,7 +20,11 @@ from typing import Any
 
 from biofax_agent.composition.tarjan_scc import find_sccs
 from biofax_agent.hypo_verify.ir.unit_algebra import UNIT_REGISTRY, BioUnit
-from biofax_agent.schemas.errors import HybridUnitMismatchError, PreflightRefusalError
+from biofax_agent.schemas.errors import (
+    HybridPortCollisionError,
+    HybridUnitMismatchError,
+    PreflightRefusalError,
+)
 from biofax_agent.schemas.hybrid import (
     ALLOWLISTED_HYBRID_DOMAINS,
     CouplingMode,
@@ -347,6 +351,52 @@ def bridge_equation(bridge: PortBridgeSpec) -> HybridEquationSpec:
     )
 
 
+# ------------------------------------------------------------------------------------------ chassis guard (G15)
+GROWTH_PORT = "mu"  # the specific growth rate port: only a chassis with a sealed growth model (GAM) can export it
+
+
+def apply_chassis_guard(contract: HybridCouplingContract, has_growth_model: bool) -> tuple[HybridCouplingContract, dict[str, Any] | None]:
+    """Remove every growth-rate-dependent element when the chassis has no growth model (cell-free, or a pack without GAM).
+
+    A chassis that does not grow exports mu = 0 by construction, so a wash-out margin `mu - D >= 0` is not "infeasible": it is
+    *not applicable* (nothing can wash out). The guard drops each bridge reading the `mu` port and, transitively, every equation,
+    constraint and objective whose value depends on it, and returns a record of exactly what was marked NOT_APPLICABLE so the
+    verdict stays auditable. Growing chassis (and contracts without a `mu` bridge) are returned unchanged.
+    """
+    if has_growth_model:
+        return contract, None
+    dead_bridges = [b for b in contract.port_bridges if b.source_model_port == GROWTH_PORT]
+    if not dead_bridges:
+        return contract, None
+    dead_vars = {b.target_engineering_var for b in dead_bridges}
+    dead_eqs: list[HybridEquationSpec] = []
+    changed = True
+    while changed:  # transitive closure over the equation dependency graph
+        changed = False
+        for eq in contract.equations:
+            if eq.target_var not in dead_vars and ast_free_vars(eq.expr_ast) & dead_vars:
+                dead_vars.add(eq.target_var)
+                dead_eqs.append(eq)
+                changed = True
+    dead_cons = [c for c in contract.constraints if c.metric_var in dead_vars]
+    dead_objs = [o for o in contract.objectives if o.metric_var in dead_vars]
+    kept = contract.model_copy(update={
+        "port_bridges": tuple(b for b in contract.port_bridges if b not in dead_bridges),
+        "equations": tuple(e for e in contract.equations if e not in dead_eqs),
+        "constraints": tuple(c for c in contract.constraints if c not in dead_cons),
+        "objectives": tuple(o for o in contract.objectives if o not in dead_objs),
+        "contract_seal": None,
+    })
+    kept = kept.sealed()
+    record = {
+        "status": "NOT_APPLICABLE", "reason": "chassis has no sealed growth model (mu = 0 by construction): wash-out margins do not apply",
+        "port": GROWTH_PORT, "removed_bridges": [b.bridge_id for b in dead_bridges], "removed_equations": [e.target_var for e in dead_eqs],
+        "not_applicable_constraints": [c.constraint_id for c in dead_cons], "removed_objectives": [o.objective_id for o in dead_objs],
+        "guarded_contract_seal": kept.contract_seal,
+    }
+    return kept, record
+
+
 # ------------------------------------------------------------------------------------------ dimension context
 def contract_dims(contract: HybridCouplingContract | HybridSystemIR, include_ports: bool = True) -> dict[str, BioUnit]:
     dims: dict[str, BioUnit] = {}
@@ -375,6 +425,20 @@ def verify_contract_q7(contract: HybridCouplingContract) -> HybridCouplingContra
             raise ValueError(f"duplicate variable name '{hv.name}'")
         names.add(hv.name)
     bridges = tuple(verify_port_bridge_q7(b) for b in contract.port_bridges)
+    # G3: a metabolic source port (`v_prod`, `mu`) is *owned* by the certified cell model. Nothing on the engineering side may
+    # define, overwrite or shadow it, otherwise the solve silently replaces the certified LP flux (stale port, wrong origin).
+    ports = {b.source_model_port for b in bridges}
+    for what, clash in (
+        ("hardware / prior variable", sorted(ports & names)),
+        ("port-bridge target", sorted(ports & {b.target_engineering_var for b in bridges})),
+        ("equation target", sorted(ports & {e.target_var for e in contract.equations})),
+    ):
+        if clash:
+            raise HybridPortCollisionError(
+                f"{what} '{clash[0]}' collides with the metabolic source port of the same name; the certified cell model owns "
+                f"'{clash[0]}' (it would be defined more than once). Rename the engineering variable.",
+                bridges[0].bridge_id if bridges else "",
+            )
     dims = contract_dims(contract)
     targets: set[str] = {b.target_engineering_var for b in bridges}
     for eq in contract.equations:
