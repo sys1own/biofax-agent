@@ -536,7 +536,15 @@ async function downloadExport(path, fallbackName) {
 }
 
 function renderLiveReadiness(live) {
-  if (!live || live.ready) return;
+  state.liveReady = !live || live.ready;
+  if (!live || live.ready) {
+    if (state.readinessBanner) {
+      showRunError(null);
+      state.readinessBanner = false;
+    }
+    return;
+  }
+  state.readinessBanner = true;
   showRunError({
     code: live.reasons[0].code,
     message: live.reasons[0].message,
@@ -544,8 +552,24 @@ function renderLiveReadiness(live) {
   });
 }
 
+async function recheckReadiness() {
+  // Never trust a stale failure: the server re-evaluates readiness on every call (e.g. after the runtime is built).
+  try {
+    const caps = await api("/api/v1/capabilities");
+    renderLiveReadiness(caps.live);
+  } catch {
+    // transient; the next tick retries
+  }
+}
+
 window.addEventListener("DOMContentLoaded", async () => {
   await loadCapabilities();
+  window.setInterval(() => {
+    if (!state.liveReady) recheckReadiness();
+  }, 10000);
+  window.addEventListener("focus", () => {
+    if (!state.liveReady) recheckReadiness();
+  });
   await refreshProjects();
   updateDirectiveCounter();
 

@@ -79,8 +79,6 @@ def test_rust_runtime_matches_highs_on_random_operating_points(certified: tuple[
 
 def test_native_runtime_failure_is_an_error_not_a_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BIOFAX_SIM_RUNTIME_BIN", "/nonexistent/biofax_sim_cli")
-    monkeypatch.setattr("biofax_agent.sim.native_runtime.shutil.which", lambda _n: None)
-    monkeypatch.setattr("biofax_agent.sim.native_runtime._candidate_paths", lambda: [Path("/nonexistent/biofax_sim_cli")])
     with pytest.raises(NativeRuntimeUnavailable) as ei:
         solve_lp_batch_native([])
     assert ei.value.code == "NATIVE_RUNTIME_UNAVAILABLE" and "cargo build" in ei.value.hint

@@ -16,6 +16,7 @@ from biofax_agent.schemas.errors import PreflightRefusalError
 from biofax_agent.schemas.exit_codes import BiofaxExitCode
 from biofax_agent.service.audit import audit_workspace
 from biofax_agent.service.run_manager import LiveConfig, archive_previous_run
+from biofax_agent.sim.native_runtime import set_cargo_target_dir
 from biofax_agent.storage.state_db import StateDB
 
 
@@ -43,6 +44,7 @@ def _live_config(provider: str | None, pricing: Path | None, packs: Path | None)
 @click.option("--provider", default="deepseek", show_default=True)
 @click.option("--pricing", type=click.Path(path_type=Path), default=None)
 @click.option("--packs", type=click.Path(path_type=Path), default=None)
+@click.option("--cargo-target-dir", type=click.Path(path_type=Path), default=None, help="Cargo target directory holding {release,debug}/biofax_sim_cli (default: $BIOFAX_CARGO_TARGET_DIR, $CARGO_TARGET_DIR, ./target).")
 def run(
     workspace: Path,
     chassis_profile: str,
@@ -58,6 +60,7 @@ def run(
     provider: str,
     pricing: Path | None,
     packs: Path | None,
+    cargo_target_dir: Path | None,
 ) -> None:
     """Run the real live CEGIS pipeline (LLM proposals + deterministic verification) in WORKSPACE.
 
@@ -68,6 +71,7 @@ def run(
     from biofax_agent.control.llm_two_stage import ProviderError
     from biofax_agent.service.run_manager import write_artifacts
 
+    set_cargo_target_dir(cargo_target_dir)
     live = _live_config(provider, pricing, packs)
     try:
         run_preflight_scope(chassis_profile=chassis_profile, directive=directive)
@@ -207,6 +211,7 @@ def audit(workspace: Path, packs: Path | None) -> None:
 @click.option("--provider", default="deepseek", show_default=True)
 @click.option("--pricing", type=click.Path(path_type=Path), default=None)
 @click.option("--packs", type=click.Path(path_type=Path), default=None)
+@click.option("--cargo-target-dir", type=click.Path(path_type=Path), default=None, help="Cargo target directory holding {release,debug}/biofax_sim_cli (default: $BIOFAX_CARGO_TARGET_DIR, $CARGO_TARGET_DIR, ./target).")
 @click.option("--max-run-usd", type=float, default=None, help="Server-side hard ceiling for any single run's budget.")
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", type=int, default=8000, show_default=True)
@@ -215,6 +220,7 @@ def serve(
     provider: str,
     pricing: Path | None,
     packs: Path | None,
+    cargo_target_dir: Path | None,
     max_run_usd: float | None,
     host: str,
     port: int,
@@ -224,11 +230,14 @@ def serve(
 
     from biofax_agent.web.app import create_app
 
+    set_cargo_target_dir(cargo_target_dir)
     live = _live_config(provider, pricing, packs)
     ready = live.readiness()
     click.echo(f"live provider={provider} ready={ready['ready']} native_runtime={ready['native_runtime']['available']}")
     for r in ready["reasons"]:
         click.echo(f"WARNING {r['code']}: {r['message']} ({r['hint']}) -- Run will fail closed until fixed.", err=True)
+    if ready["native_runtime"]["available"]:
+        click.echo(f"native runtime: {ready['native_runtime']['version']}")
     app = create_app(projects_dir=projects_dir, max_run_usd=max_run_usd, live=live)
     uvicorn.run(app, host=host, port=port, log_level="info")
 

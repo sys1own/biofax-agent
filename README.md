@@ -129,11 +129,13 @@ pip install -e ".[chem]"        # RDKit, for chemical graph and SMARTS reaction 
 pip install -e ".[exact-milp]"  # PySCIPOpt, for exact MILP solving and irreducible infeasible subsets
 ```
 
-**Build the native runtime** (once, from the repository root; it is found automatically in `./target/release`, or via `BIOFAX_SIM_RUNTIME_BIN`):
+**Build the native runtime** (once, from the repository root; a plain `cargo build --release` builds `biofax_sim_cli`):
 
 ```bash
-cargo build --release -p biofax_sim_runtime --bin biofax_sim_cli
+cargo build --release
 ```
+
+`biofax_sim_cli` is resolved on every check in this order: `$BIOFAX_SIM_RUNTIME_BIN` (an explicit override that must point at an executable file; a broken value is an error, never ignored), then `--cargo-target-dir` / `$BIOFAX_CARGO_TARGET_DIR`, then `$CARGO_TARGET_DIR` (each as `{dir}/{release,debug}/biofax_sim_cli`), then the package-root `target/`, the current directory's `./target/`, the active Python environment's `bin/`, and `PATH`. If you build into an external `CARGO_TARGET_DIR` (Colab, CI caches), export the same variable (or pass `--cargo-target-dir`) when running `biofax serve`.
 
 **API key.** Live AI calls read the `DEEPSEEK_API_KEY` environment variable. Set it in your shell; never write it into a file in the repository.
 

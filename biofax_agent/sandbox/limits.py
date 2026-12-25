@@ -32,7 +32,11 @@ def apply_posix_limits(limits: ResourceLimits) -> None:
 def scrubbed_env() -> dict[str, str]:
     """Return a minimal deterministic environment with single-thread BLAS/OMP pins."""
     env: dict[str, str] = {}
-    for key in ("PATH", "HOME", "LANG", "LC_ALL", "VIRTUAL_ENV", "PYTHONPATH"):
+    # Native-runtime locators are non-secret and must survive scrubbing so a worker resolves the same biofax_sim_cli.
+    for key in (
+        "PATH", "HOME", "LANG", "LC_ALL", "VIRTUAL_ENV", "PYTHONPATH",
+        "BIOFAX_SIM_RUNTIME_BIN", "BIOFAX_CARGO_TARGET_DIR", "CARGO_TARGET_DIR",
+    ):
         if key in os.environ:
             env[key] = os.environ[key]
     env["OMP_NUM_THREADS"] = "1"

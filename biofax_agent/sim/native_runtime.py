@@ -11,13 +11,30 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from biofax_agent.sandbox.limits import scrubbed_env
 
 ENV_BIN = "BIOFAX_SIM_RUNTIME_BIN"
-BUILD_HINT = "Build it with: cargo build --release -p biofax_sim_runtime --bin biofax_sim_cli"
+ENV_BIOFAX_TARGET = "BIOFAX_CARGO_TARGET_DIR"
+ENV_CARGO_TARGET = "CARGO_TARGET_DIR"
+BIN_NAME = "biofax_sim_cli.exe" if os.name == "nt" else "biofax_sim_cli"
+BUILD_HINT = (
+    "Build it from the repository root with `cargo build --release` (or `cargo build --release -p biofax_sim_runtime "
+    "--bin biofax_sim_cli`); with an external CARGO_TARGET_DIR export the same CARGO_TARGET_DIR (or BIOFAX_CARGO_TARGET_DIR / "
+    "`--cargo-target-dir`) for `biofax serve`, or point BIOFAX_SIM_RUNTIME_BIN at the binary."
+)
+PROFILES = ("release", "debug")
+
+_cargo_target_override: Path | None = None
+
+
+def set_cargo_target_dir(path: str | Path | None) -> None:
+    """Explicit `--cargo-target-dir` setting (highest-precedence target-dir source after BIOFAX_SIM_RUNTIME_BIN)."""
+    global _cargo_target_override
+    _cargo_target_override = Path(path).expanduser() if path else None
 
 
 class NativeRuntimeUnavailable(RuntimeError):
@@ -30,27 +47,53 @@ class NativeRuntimeUnavailable(RuntimeError):
         self.hint = BUILD_HINT
 
 
-def _candidate_paths() -> list[Path]:
-    out: list[Path] = []
-    env = os.environ.get(ENV_BIN)
-    if env:
-        out.append(Path(env))
+def _is_executable_file(p: Path) -> bool:
+    return p.is_file() and os.access(p, os.X_OK)
+
+
+def _target_dir_candidates(label: str, base: str | Path) -> list[tuple[str, Path]]:
+    return [(f"{label}/{prof}", Path(base).expanduser() / prof / BIN_NAME) for prof in PROFILES]
+
+
+def candidate_locations() -> list[tuple[str, Path]]:
+    """Ordered search list (label, path), excluding the explicit BIOFAX_SIM_RUNTIME_BIN override."""
+    out: list[tuple[str, Path]] = []
+    if _cargo_target_override is not None:
+        out += _target_dir_candidates("--cargo-target-dir", _cargo_target_override)
+    for env in (ENV_BIOFAX_TARGET, ENV_CARGO_TARGET):
+        val = os.environ.get(env, "").strip()
+        if val:
+            out += _target_dir_candidates(f"${env}", val)
     repo_root = Path(__file__).resolve().parents[2]
-    for profile in ("release", "debug"):
-        out.append(repo_root / "target" / profile / "biofax_sim_cli")
-    found = shutil.which("biofax_sim_cli")
-    if found:
-        out.append(Path(found))
+    out += _target_dir_candidates("package target", repo_root / "target")
+    out += _target_dir_candidates("cwd target", Path.cwd() / "target")
+    out.append(("python env bin", Path(sys.executable).parent / BIN_NAME))
+    found = shutil.which(BIN_NAME)
+    out.append(("PATH", Path(found) if found else Path("<PATH>") / BIN_NAME))
     return out
 
 
 def locate_runtime_binary() -> Path:
-    for cand in _candidate_paths():
-        if cand.is_file() and os.access(cand, os.X_OK):
+    """Single source of truth for resolving `biofax_sim_cli`. Evaluated on every call (never cached).
+
+    Precedence: $BIOFAX_SIM_RUNTIME_BIN (validated strictly, never silently ignored) -> --cargo-target-dir /
+    $BIOFAX_CARGO_TARGET_DIR -> $CARGO_TARGET_DIR -> package-root ./target -> cwd ./target -> python env bin -> PATH.
+    """
+    explicit = os.environ.get(ENV_BIN, "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not _is_executable_file(p):
+            raise NativeRuntimeUnavailable(
+                f"${ENV_BIN} is set to '{explicit}' but that path is not an existing executable file; "
+                f"unset it or point it at a built biofax_sim_cli (no other location is tried when it is set)."
+            )
+        return p
+    searched = candidate_locations()
+    for _label, cand in searched:
+        if _is_executable_file(cand):
             return cand
-    raise NativeRuntimeUnavailable(
-        f"Compiled Rust runtime `biofax_sim_cli` not found (searched ${ENV_BIN}, ./target/{{release,debug}}, PATH)."
-    )
+    where = "; ".join(f"{label}: {path}" for label, path in searched)
+    raise NativeRuntimeUnavailable(f"Compiled Rust runtime `{BIN_NAME}` not found. Searched ${ENV_BIN} (unset), {where}.")
 
 
 def native_status() -> dict[str, Any]:
