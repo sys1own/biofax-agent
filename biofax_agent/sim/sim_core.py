@@ -316,15 +316,70 @@ def _merge_domain(checks: list[dict[str, Any]], what: str) -> dict[str, Any]:
 
 
 # -------------------------------------------------------------------------------------------- arguments
-def _num(args: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
-    raw = args.get(key, default)
+# Strict argument contract (identical in the python, rust and cpp20 targets; see parity_compare.NEGATIVE_VECTORS):
+#   * float args  : a finite JSON number (never bool / null / string / NaN / +-Inf / an overflowing literal); absent -> default
+#   * integer args: a JSON integer literal (no fraction / exponent, never bool / string); range-checked
+#   * bound_overrides: an object {reaction_id: [lo, hi]} with finite lo <= hi (exactly two numbers)
+#   * include_flux: a JSON boolean;  axis: a string;  levels: 1-8 finite numbers in [0, 1)
+# Every violation is a BAD_ARGUMENT -- there is no silent coercion to a default.
+def _is_json_number(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _to_finite(raw: Any, what: str) -> float:
+    if not _is_json_number(raw):
+        raise SimError("BAD_ARGUMENT", f"{what} must be a finite JSON number")
     try:
         val = float(raw)
-    except (TypeError, ValueError) as exc:
-        raise SimError("BAD_ARGUMENT", f"'{key}' must be a number") from exc
-    if not (lo <= val <= hi) or val != val:
+    except OverflowError as exc:
+        raise SimError("BAD_ARGUMENT", f"{what} must be a finite JSON number") from exc
+    if not math.isfinite(val):
+        raise SimError("BAD_ARGUMENT", f"{what} must be a finite JSON number")
+    return val
+
+
+def _num(args: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
+    val = _to_finite(args[key], f"'{key}'") if key in args else float(default)
+    if not (lo <= val <= hi):
         raise SimError("BAD_ARGUMENT", f"'{key}' must be within [{lo:g}, {hi:g}]")
     return val
+
+
+def _int(args: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
+    if key in args:
+        raw = args[key]
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise SimError("BAD_ARGUMENT", f"'{key}' must be an integer")
+        val = raw
+    else:
+        val = int(default)
+    if not (lo <= val <= hi):
+        raise SimError("BAD_ARGUMENT", f"'{key}' must be within [{lo}, {hi}]")
+    return val
+
+
+def _overrides(m: Model, raw: Any) -> dict[str, tuple[float, float]]:
+    if not isinstance(raw, dict):
+        raise SimError("BAD_ARGUMENT", "bound_overrides must be an object {reaction_id: [lo, hi]}")
+    ov: dict[str, tuple[float, float]] = {}
+    for rid, pair in raw.items():
+        if rid not in m.col:
+            raise SimError("BAD_ARGUMENT", f"unknown reaction '{rid}' in bound_overrides")
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise SimError("BAD_ARGUMENT", f"bound_overrides[{rid}] must be exactly [lo, hi]")
+        lo, hi = _to_finite(pair[0], f"bound_overrides[{rid}][0]"), _to_finite(pair[1], f"bound_overrides[{rid}][1]")
+        if not (lo <= hi):
+            raise SimError("BAD_ARGUMENT", f"bound_overrides[{rid}] needs lo <= hi")
+        ov[rid] = (lo, hi)
+    return ov
+
+
+def _flag(args: dict[str, Any], key: str) -> bool:
+    if key not in args:
+        return False
+    if not isinstance(args[key], bool):
+        raise SimError("BAD_ARGUMENT", f"'{key}' must be a JSON boolean")
+    return bool(args[key])
 
 
 def _point(m: Model, args: dict[str, Any]) -> tuple[float, float, dict[str, tuple[float, float]]]:
@@ -333,17 +388,7 @@ def _point(m: Model, args: dict[str, Any]) -> tuple[float, float, dict[str, tupl
         raise SimError("BAD_ARGUMENT", f"unknown probe argument(s): {', '.join(unknown)}")
     uptake = _num(args, "glucose_uptake", float(m.lock["uptake_max"]), 0.0, 1000.0)
     mu_min = _num(args, "mu_min", float(m.lock["mu_min"]), 0.0, 10.0)
-    ov: dict[str, tuple[float, float]] = {}
-    for rid, pair in (args.get("bound_overrides") or {}).items():
-        if rid not in m.col:
-            raise SimError("BAD_ARGUMENT", f"unknown reaction '{rid}' in bound_overrides")
-        try:
-            lo, hi = float(pair[0]), float(pair[1])
-        except (TypeError, ValueError, IndexError) as exc:
-            raise SimError("BAD_ARGUMENT", f"bound_overrides[{rid}] must be [lo, hi]") from exc
-        if not (lo <= hi):
-            raise SimError("BAD_ARGUMENT", f"bound_overrides[{rid}] needs lo <= hi")
-        ov[rid] = (lo, hi)
+    ov = _overrides(m, args["bound_overrides"]) if "bound_overrides" in args else {}
     return uptake, mu_min, ov
 
 
@@ -379,7 +424,7 @@ def _probe_core(m: Model, uptake: float, mu_min: float, ov: dict[str, tuple[floa
 
 def fn_probe(m: Model, args: dict[str, Any], rec: list | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     uptake, mu_min, ov = _point(m, args)
-    r = _probe_core(m, uptake, mu_min, ov, rec, True, bool(args.get("include_flux")))
+    r = _probe_core(m, uptake, mu_min, ov, rec, True, _flag(args, "include_flux"))
     dom = r.pop("_dom")
     return r, dom
 
@@ -387,7 +432,7 @@ def fn_probe(m: Model, args: dict[str, Any], rec: list | None = None) -> tuple[d
 def _axis_values(args: dict[str, Any], prefix: str, default_hi: float, max_steps: int) -> list[float]:
     start = _num(args, f"{prefix}start", 0.0, 0.0, 1000.0)
     stop = _num(args, f"{prefix}stop", default_hi, 0.0, 1000.0)
-    steps = int(_num(args, f"{prefix}steps", 25 if max_steps > 100 else 5, 2, max_steps))
+    steps = _int(args, f"{prefix}steps", 25 if max_steps > 100 else 5, 2, max_steps)
     return [start + (stop - start) * k / (steps - 1) for k in range(steps)]
 
 
@@ -396,7 +441,7 @@ def _axis_default_hi(m: Model, axis: str) -> float:
 
 
 def _check_axis(axis: Any) -> str:
-    if axis not in AXES:
+    if not isinstance(axis, str) or axis not in AXES:
         raise SimError("BAD_ARGUMENT", f"axis must be one of {', '.join(AXES)}")
     return str(axis)
 
@@ -481,15 +526,12 @@ def fn_sensitivity(m: Model, args: dict[str, Any], rec: list | None = None) -> t
 
 
 def fn_bound_scan(m: Model, args: dict[str, Any], rec: list | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
-    levels = args.get("levels", list(DEFAULT_LEVELS))
+    levels = args["levels"] if "levels" in args else list(DEFAULT_LEVELS)
     if not isinstance(levels, list) or not levels or len(levels) > 8:
         raise SimError("BAD_ARGUMENT", "levels must be a list of 1-8 capacity fractions in [0, 1)")
     lv = []
     for x in levels:
-        try:
-            f = float(x)
-        except (TypeError, ValueError) as exc:
-            raise SimError("BAD_ARGUMENT", "levels must be numbers") from exc
+        f = _to_finite(x, "levels[]")
         if not (0.0 <= f < 1.0):
             raise SimError("BAD_ARGUMENT", "levels must be capacity fractions in [0, 1)")
         lv.append(f)
@@ -527,7 +569,7 @@ def fn_bound_scan(m: Model, args: dict[str, Any], rec: list | None = None) -> tu
 
 def fn_pareto_query(m: Model, args: dict[str, Any], rec: list | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     uptake = _num(args, "glucose_uptake", float(m.lock["uptake_max"]), 0.0, 1000.0)
-    n = int(_num(args, "n_points", 9, 2, 101))
+    n = _int(args, "n_points", 9, 2, 101)
     lb, ub = operating_bounds(m, uptake, 0.0, {})
     c = [0.0] * m.n
     c[m.col[m.atpm]] = 1.0
@@ -564,7 +606,7 @@ def fn_trajectory(m: Model, args: dict[str, Any], rec: list | None = None) -> tu
     if m.ode is None or "ODE_PDE" not in m.archetypes:
         raise SimError("SIM_FUNCTION_DISABLED", "trajectory requires the ODE_PDE archetype, which is not active for this certified model")
     t_end = _num(args, "t_end_h", ODE_DEFAULTS["t_end_h"], 1e-6, 10.0)
-    steps = int(_num(args, "steps", ODE_DEFAULTS["steps"], 4, 5000))
+    steps = _int(args, "steps", int(ODE_DEFAULTS["steps"]), 4, 5000)
     pert = _num(args, "perturbation", ODE_DEFAULTS["perturbation"], 0.05, 20.0)
     scale = _num(args, "flux_scale", 1.0, 0.0, 10.0)
     vol = float(m.ode["cell_volume_l_gdw"])
@@ -642,7 +684,9 @@ def handle(m: Model, request: dict[str, Any], rec: list | None = None) -> dict[s
     if not isinstance(request, dict):
         raise SimError("BAD_REQUEST", "request must be a JSON object")
     fname = request.get("function")
-    args = request.get("args") or {}
+    args = request.get("args")
+    if args is None:
+        args = {}
     if not isinstance(args, dict):
         raise SimError("BAD_REQUEST", "args must be an object")
     if fname == "info":
@@ -667,16 +711,34 @@ def handle(m: Model, request: dict[str, Any], rec: list | None = None) -> dict[s
     return {"ok": True, "function": fname, "domain_status": dom["status_tag"], "domain_check": dom, "result": result, "model_seal": m.seal}
 
 
-def run_stdio(spec: dict[str, Any]) -> int:
-    """stdin: one JSON request; stdout: one JSON response. Exit 0 on a handled request, 2 on malformed input."""
+def _reject_constant(name: str) -> Any:
+    raise SimError("BAD_ARGUMENT", f"non-finite JSON literal '{name}' is not allowed")
+
+
+def _parse_float(text: str) -> float:
+    val = float(text)
+    if not math.isfinite(val):
+        raise SimError("BAD_ARGUMENT", f"numeric literal '{text[:24]}' overflows a finite double")
+    return val
+
+
+def parse_request_text(text: str) -> Any:
+    """Strict JSON parse shared by every Python entry point: NaN / Infinity / overflowing literals are BAD_ARGUMENT."""
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float)
+
+
+def handle_text(m: Model, text: str) -> tuple[int, dict[str, Any]]:
+    """One raw JSON request -> (exit code, response). Exit 0 on a handled request, 2 on a rejected / malformed one."""
     try:
-        req = json.loads(sys.stdin.read())
-        resp = handle(Model(spec), req)
+        return 0, handle(m, parse_request_text(text))
     except SimError as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}))
-        return 2
-    except (ValueError, TypeError) as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": {"code": "BAD_REQUEST", "message": str(exc)}}))
-        return 2
+        return 2, {"ok": False, "error": {"code": exc.code, "message": exc.message}}
+    except (ValueError, TypeError, RecursionError) as exc:
+        return 2, {"ok": False, "error": {"code": "BAD_REQUEST", "message": str(exc)[:300]}}
+
+
+def run_stdio(spec: dict[str, Any]) -> int:
+    """stdin: one JSON request; stdout: one JSON response. Exit 0 on a handled request, 2 on a rejected / malformed one."""
+    code, resp = handle_text(Model(spec), sys.stdin.read())
     sys.stdout.write(json.dumps(resp, allow_nan=False))
-    return 0
+    return code

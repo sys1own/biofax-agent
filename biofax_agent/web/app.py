@@ -87,7 +87,10 @@ def create_app(
         except FileNotFoundError as exc:
             response = JSONResponse(status_code=404, content={"error": "NOT_FOUND", "detail": str(exc)})
         except ValueError as exc:
-            response = JSONResponse(status_code=400, content={"error": "BAD_REQUEST", "detail": str(exc)})
+            msg = str(exc)
+            head, sep, rest = msg.partition(": ")  # simulator argument errors carry their stable code: "BAD_ARGUMENT: 'steps' must be ..."
+            code = head if sep and head.isupper() and head.replace("_", "").isalpha() and len(head) <= 40 else "BAD_REQUEST"
+            response = JSONResponse(status_code=400, content={"error": code, "detail": rest if code != "BAD_REQUEST" else msg})
         except Exception as exc:  # unexpected: logged with traceback and reported honestly, never masked as a client error
             log.exception("unhandled error on %s %s", request.method, request.url.path)
             response = JSONResponse(

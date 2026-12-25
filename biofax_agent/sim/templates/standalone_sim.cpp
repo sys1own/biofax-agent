@@ -33,6 +33,7 @@ struct J {
     enum T { Null, Bool, Num, Str, Arr, Obj } t = Null;
     bool b = false;
     double n = 0.0;
+    bool is_int = false;  // numeric literal without fraction / exponent (strict integer arguments)
     std::string s;
     std::vector<J> a;
     std::vector<std::pair<std::string, J>> o;
@@ -82,7 +83,10 @@ struct Parser {
         if (src.compare(i, 4, "true") == 0) { i += 4; return J(true); }
         if (src.compare(i, 5, "false") == 0) { i += 5; return J(false); }
         if (src.compare(i, 4, "null") == 0) { i += 4; return J(nullptr); }
-        if (src.compare(i, 3, "NaN") == 0) { i += 3; return J(nullptr); }
+        // non-finite literals are kept as non-finite numbers so the argument layer rejects them with BAD_ARGUMENT
+        if (src.compare(i, 3, "NaN") == 0) { i += 3; J v; v.t = J::Num; v.n = std::numeric_limits<double>::quiet_NaN(); return v; }
+        if (src.compare(i, 8, "Infinity") == 0) { i += 8; J v; v.t = J::Num; v.n = INF; return v; }
+        if (src.compare(i, 9, "-Infinity") == 0) { i += 9; J v; v.t = J::Num; v.n = -INF; return v; }
         return number();
     }
     J number() {
@@ -90,7 +94,12 @@ struct Parser {
         if (i < src.size() && (src[i] == '-' || src[i] == '+')) ++i;
         while (i < src.size() && (isdigit((unsigned char)src[i]) || src[i] == '.' || src[i] == 'e' || src[i] == 'E' || src[i] == '-' || src[i] == '+')) ++i;
         if (st == i) fail("bad number");
-        return J(std::strtod(src.substr(st, i - st).c_str(), nullptr));
+        std::string tok = src.substr(st, i - st);
+        J v;
+        v.t = J::Num;
+        v.n = std::strtod(tok.c_str(), nullptr);  // overflowing literals become +-inf and are rejected by the argument layer
+        v.is_int = tok.find_first_of(".eE") == std::string::npos && tok.size() > 0 && tok != "-" && tok != "+";
+        return v;
     }
     std::string string() {
         std::string out;
@@ -596,26 +605,51 @@ static J dom_json(const Dom& d) {
 }
 
 // ---------------------------------------------------------------------------------------------- arguments
+// Strict argument contract (identical in the python / rust / cpp20 targets; see parity_compare.NEGATIVE_VECTORS):
+// finite JSON numbers only (never bool / null / string), integer literals for step counts, no silent coercion to a default.
+static double finite_number(const J& x, const std::string& what) {
+    if (x.t != J::Num || !std::isfinite(x.n)) throw SimErr{"BAD_ARGUMENT", what + " must be a finite JSON number"};
+    return x.n;
+}
+
 static double num(const J& args, const std::string& key, double def, double lo, double hi) {
-    double v = def;
     const J* p = args.get(key);
-    if (p && !p->is_null()) {
-        if (p->t != J::Num) throw SimErr{"BAD_ARGUMENT", "'" + key + "' must be a number"};
-        v = p->n;
-    }
+    double v = p ? finite_number(*p, "'" + key + "'") : def;
     if (!(lo <= v && v <= hi)) throw SimErr{"BAD_ARGUMENT", "'" + key + "' must be within [" + g(lo) + ", " + g(hi) + "]"};
     return v;
+}
+
+static size_t int_arg(const J& args, const std::string& key, long long def, long long lo, long long hi) {
+    const J* p = args.get(key);
+    long long v = def;
+    if (p) {
+        if (p->t != J::Num || !p->is_int || !std::isfinite(p->n)) throw SimErr{"BAD_ARGUMENT", "'" + key + "' must be an integer"};
+        if (std::fabs(p->n) > 9e15) throw SimErr{"BAD_ARGUMENT", "'" + key + "' must be within [" + std::to_string(lo) + ", " + std::to_string(hi) + "]"};
+        v = (long long)p->n;
+    }
+    if (v < lo || v > hi) throw SimErr{"BAD_ARGUMENT", "'" + key + "' must be within [" + std::to_string(lo) + ", " + std::to_string(hi) + "]"};
+    return (size_t)v;
+}
+
+static bool flag_arg(const J& args, const std::string& key) {
+    const J* p = args.get(key);
+    if (!p) return false;
+    if (p->t != J::Bool) throw SimErr{"BAD_ARGUMENT", "'" + key + "' must be a JSON boolean"};
+    return p->b;
 }
 
 static Overrides overrides_of(const Model& m, const J& args) {
     Overrides ov;
     const J* o = args.get("bound_overrides");
-    if (o && o->t == J::Obj) for (auto& kv : o->o) {
+    if (!o) return ov;
+    if (o->t != J::Obj) throw SimErr{"BAD_ARGUMENT", "bound_overrides must be an object {reaction_id: [lo, hi]}"};
+    for (auto& kv : o->o) {
         auto it = std::find(m.rxns.begin(), m.rxns.end(), kv.first);
         if (it == m.rxns.end()) throw SimErr{"BAD_ARGUMENT", "unknown reaction '" + kv.first + "' in bound_overrides"};
-        if (kv.second.t != J::Arr || kv.second.a.size() < 2 || kv.second.a[0].t != J::Num || kv.second.a[1].t != J::Num || kv.second.a[0].n > kv.second.a[1].n)
-            throw SimErr{"BAD_ARGUMENT", "bound_overrides[" + kv.first + "] needs [lo, hi] with lo <= hi"};
-        ov.push_back({(size_t)(it - m.rxns.begin()), kv.second.a[0].n, kv.second.a[1].n});
+        if (kv.second.t != J::Arr || kv.second.a.size() != 2) throw SimErr{"BAD_ARGUMENT", "bound_overrides[" + kv.first + "] must be exactly [lo, hi]"};
+        double lo = finite_number(kv.second.a[0], "bound_overrides[" + kv.first + "][0]"), hi = finite_number(kv.second.a[1], "bound_overrides[" + kv.first + "][1]");
+        if (lo > hi) throw SimErr{"BAD_ARGUMENT", "bound_overrides[" + kv.first + "] needs lo <= hi"};
+        ov.push_back({(size_t)(it - m.rxns.begin()), lo, hi});
     }
     return ov;
 }
@@ -679,15 +713,15 @@ struct FnOut {
 
 static FnOut fn_probe(const Model& m, const J& args) {
     Pt p = point(m, args);
-    const J* f = args.get("include_flux");
-    bool want = f && ((f->t == J::Bool && f->b) || (f->t == J::Num && f->n != 0));
+    bool want = flag_arg(args, "include_flux");
     Probe r = probe_core(m, p.u, p.mu, p.ov, true, want);
     return {r.json, r.dom};
 }
 
 static std::string axis_of(const J& args, const std::string& key, const std::string& def) {
     const J* p = args.get(key);
-    std::string a = (p && p->t == J::Str) ? p->s : def;
+    if (p && p->t != J::Str) throw SimErr{"BAD_ARGUMENT", "axis must be one of glucose_uptake, mu_min"};
+    std::string a = p ? p->s : def;
     if (a != "glucose_uptake" && a != "mu_min") throw SimErr{"BAD_ARGUMENT", "axis must be one of glucose_uptake, mu_min"};
     return a;
 }
@@ -697,7 +731,7 @@ static double axis_default_hi(const Model& m, const std::string& axis) { return 
 static std::vector<double> axis_values(const J& args, const std::string& prefix, double hi, double max_steps, double def_steps) {
     double start = num(args, prefix + "start", 0.0, 0.0, 1000.0);
     double stop = num(args, prefix + "stop", hi, 0.0, 1000.0);
-    size_t steps = (size_t)num(args, prefix + "steps", def_steps, 2.0, max_steps);
+    size_t steps = int_arg(args, prefix + "steps", (long long)def_steps, 2, (long long)max_steps);
     std::vector<double> xs;
     for (size_t k = 0; k < steps; ++k) xs.push_back(start + (stop - start) * (double)k / (double)(steps - 1));
     return xs;
@@ -804,7 +838,7 @@ static FnOut fn_bound_scan(const Model& m, const J& args) {
         if (lj->t != J::Arr || lj->a.empty() || lj->a.size() > 8) throw SimErr{"BAD_ARGUMENT", "levels must be a list of 1-8 capacity fractions in [0, 1)"};
         lv.clear();
         for (auto& e : lj->a) {
-            if (e.t != J::Num || !(e.n >= 0.0 && e.n < 1.0)) throw SimErr{"BAD_ARGUMENT", "levels must be capacity fractions in [0, 1)"};
+            if (e.t != J::Num || !std::isfinite(e.n) || !(e.n >= 0.0 && e.n < 1.0)) throw SimErr{"BAD_ARGUMENT", "levels must be capacity fractions in [0, 1)"};
             lv.push_back(e.n);
         }
     }
@@ -847,7 +881,7 @@ static FnOut fn_bound_scan(const Model& m, const J& args) {
 
 static FnOut fn_pareto(const Model& m, const J& args) {
     double uptake = num(args, "glucose_uptake", m.uptake_max, 0.0, 1000.0);
-    size_t n = (size_t)num(args, "n_points", 9.0, 2.0, 101.0);
+    size_t n = int_arg(args, "n_points", 9, 2, 101);
     std::vector<double> lb, ub;
     operating_bounds(m, uptake, 0.0, {}, lb, ub);
     std::vector<double> c(m.n(), 0.0);
@@ -884,7 +918,7 @@ static FnOut fn_trajectory(const Model& m, const J& args) {
     if (!m.ode_vol || !m.has("ODE_PDE")) throw SimErr{"SIM_FUNCTION_DISABLED", "trajectory requires the ODE_PDE archetype, which is not active for this certified model"};
     double vol = *m.ode_vol;
     double t_end = num(args, "t_end_h", 0.002, 1e-6, 10.0);
-    size_t steps = (size_t)num(args, "steps", 200.0, 4.0, 5000.0);
+    size_t steps = int_arg(args, "steps", 200, 4, 5000);
     double pert = num(args, "perturbation", 0.5, 0.05, 20.0);
     double scale = num(args, "flux_scale", 1.0, 0.0, 10.0);
     std::vector<size_t> pools;
@@ -989,6 +1023,7 @@ static J info(const Model& m) {
 }
 
 static J handle(const Model& m, const J& req) {
+    if (req.t != J::Obj) throw SimErr{"BAD_REQUEST", "request must be a JSON object"};
     const J* fj = req.get("function");
     std::string fname = (fj && fj->t == J::Str) ? fj->s : "";
     J empty = J::object();

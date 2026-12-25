@@ -184,7 +184,7 @@ class ArchiveRuntime:
 
     def run(self, function: str, args: dict[str, Any] | None = None, native_parity: bool = True) -> dict[str, Any]:
         rec: list[dict[str, Any]] = []
-        resp = handle(self.model, {"function": function, "args": args or {}}, rec)
+        resp = handle(self.model, {"function": function, "args": {} if args is None else args}, rec)
         if native_parity and function not in ("info", "batch", "trajectory"):
             resp["native_parity"] = native_cross_check(self.model, rec[:2000])
         return resp

@@ -197,7 +197,7 @@ def run_archived_simulator(pdir: Path, packs_dir: Path | None, function: str, ar
     if function in fn_ok and not fn_ok[function].enabled:
         raise ArchiveAdmissionError("SIM_FUNCTION_DISABLED", fn_ok[function].reason or f"function {function} is disabled for this model")
     try:
-        resp = _runtime_for(manifest.model_spec_seal, spec).run(function, args or {})
+        resp = _runtime_for(manifest.model_spec_seal, spec).run(function, args)
     except SimError as exc:
         if exc.code in ("SIM_FUNCTION_DISABLED",):
             raise ArchiveAdmissionError(exc.code, exc.message) from exc

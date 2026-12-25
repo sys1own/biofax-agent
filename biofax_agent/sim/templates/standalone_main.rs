@@ -417,18 +417,87 @@ fn dom_json(d: &Dom) -> Value {
 }
 
 // ------------------------------------------------------------------------------------------- args
+// Strict argument contract (identical in the python / rust / cpp20 targets; see parity_compare.NEGATIVE_VECTORS):
+// finite JSON numbers only (never bool / null / string), integer literals for step counts, no silent coercion to a default.
+fn finite_number(x: &Value, what: &str) -> Result<f64, SimErr> {
+    match x {
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if f.is_finite() => Ok(f),
+            _ => bad("BAD_ARGUMENT", format!("{} must be a finite JSON number", what)),
+        },
+        _ => bad("BAD_ARGUMENT", format!("{} must be a finite JSON number", what)),
+    }
+}
+
 fn num(args: &Value, key: &str, default: f64, lo: f64, hi: f64) -> Result<f64, SimErr> {
     let v = match args.get(key) {
-        None | Some(Value::Null) => default,
-        Some(x) => match x.as_f64() {
-            Some(f) => f,
-            None => return bad("BAD_ARGUMENT", format!("'{}' must be a number", key)),
-        },
+        None => default,
+        Some(x) => finite_number(x, &format!("'{}'", key))?,
     };
     if !(lo <= v && v <= hi) {
         return bad("BAD_ARGUMENT", format!("'{}' must be within [{}, {}]", key, g(lo), g(hi)));
     }
     Ok(v)
+}
+
+fn int_arg(args: &Value, key: &str, default: i64, lo: i64, hi: i64) -> Result<usize, SimErr> {
+    let v = match args.get(key) {
+        None => default,
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => match n.as_i64() {
+            Some(i) => i,
+            None => return bad("BAD_ARGUMENT", format!("'{}' must be within [{}, {}]", key, lo, hi)),
+        },
+        Some(_) => return bad("BAD_ARGUMENT", format!("'{}' must be an integer", key)),
+    };
+    if v < lo || v > hi {
+        return bad("BAD_ARGUMENT", format!("'{}' must be within [{}, {}]", key, lo, hi));
+    }
+    Ok(v as usize)
+}
+
+fn flag_arg(args: &Value, key: &str) -> Result<bool, SimErr> {
+    match args.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => bad("BAD_ARGUMENT", format!("'{}' must be a JSON boolean", key)),
+    }
+}
+
+/// NaN / Infinity / overflowing numeric literals are not RFC-8259 JSON; reject them with the same typed error as the other targets.
+fn reject_nonfinite_literals(raw: &str) -> Result<(), SimErr> {
+    let b = raw.as_bytes();
+    let (mut i, mut in_str) = (0usize, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if c == b'\\' {
+                i += 1;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_str = true;
+            i += 1;
+        } else if b[i..].starts_with(b"NaN") || b[i..].starts_with(b"Infinity") || b[i..].starts_with(b"-Infinity") {
+            return bad("BAD_ARGUMENT", "non-finite JSON literal (NaN / Infinity) is not allowed".to_string());
+        } else if c == b'-' || c.is_ascii_digit() {
+            let st = i;
+            while i < b.len() && (b[i].is_ascii_digit() || matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E')) {
+                i += 1;
+            }
+            if let Ok(f) = raw[st..i].parse::<f64>() {
+                if f.is_infinite() {
+                    return bad("BAD_ARGUMENT", "numeric literal overflows a finite double".to_string());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
 }
 
 fn point(m: &Model, args: &Value) -> Result<(f64, f64, Overrides), SimErr> {
@@ -446,18 +515,26 @@ fn point(m: &Model, args: &Value) -> Result<(f64, f64, Overrides), SimErr> {
 
 fn overrides_of(m: &Model, args: &Value) -> Result<Overrides, SimErr> {
     let mut ov: Overrides = vec![];
-    if let Some(o) = args.get("bound_overrides").and_then(|x| x.as_object()) {
+    if let Some(raw) = args.get("bound_overrides") {
+        let o = match raw.as_object() {
+            Some(o) => o,
+            None => return bad("BAD_ARGUMENT", "bound_overrides must be an object {reaction_id: [lo, hi]}".to_string()),
+        };
         for (rid, pair) in o {
             let j = match m.rxns.iter().position(|r| r == rid) {
                 Some(j) => j,
                 None => return bad("BAD_ARGUMENT", format!("unknown reaction '{}' in bound_overrides", rid)),
             };
-            let lo = pair.get(0).and_then(|x| x.as_f64());
-            let hi = pair.get(1).and_then(|x| x.as_f64());
-            match (lo, hi) {
-                (Some(a), Some(b)) if a <= b => ov.push((j, a, b)),
-                _ => return bad("BAD_ARGUMENT", format!("bound_overrides[{}] needs [lo, hi] with lo <= hi", rid)),
+            let arr = match pair.as_array() {
+                Some(a) if a.len() == 2 => a,
+                _ => return bad("BAD_ARGUMENT", format!("bound_overrides[{}] must be exactly [lo, hi]", rid)),
+            };
+            let lo = finite_number(&arr[0], &format!("bound_overrides[{}][0]", rid))?;
+            let hi = finite_number(&arr[1], &format!("bound_overrides[{}][1]", rid))?;
+            if lo > hi {
+                return bad("BAD_ARGUMENT", format!("bound_overrides[{}] needs lo <= hi", rid));
             }
+            ov.push((j, lo, hi));
         }
     }
     Ok(ov)
@@ -509,13 +586,17 @@ type FnOut = Result<(Value, Dom), SimErr>;
 
 fn fn_probe(m: &Model, args: &Value) -> FnOut {
     let (u, mu, ov) = point(m, args)?;
-    let want_flux = args.get("include_flux").map(|x| x.as_bool().unwrap_or(false) || x.as_i64().unwrap_or(0) != 0).unwrap_or(false);
+    let want_flux = flag_arg(args, "include_flux")?;
     let p = probe_core(m, u, mu, &ov, true, want_flux);
     Ok((p.json, p.dom))
 }
 
 fn axis_of(args: &Value, key: &str, default: &str) -> Result<String, SimErr> {
-    let a = args.get(key).and_then(|x| x.as_str()).unwrap_or(default).to_string();
+    let a = match args.get(key) {
+        None => default.to_string(),
+        Some(Value::String(x)) => x.clone(),
+        Some(_) => return bad("BAD_ARGUMENT", "axis must be one of glucose_uptake, mu_min".to_string()),
+    };
     if a != "glucose_uptake" && a != "mu_min" {
         return bad("BAD_ARGUMENT", "axis must be one of glucose_uptake, mu_min".to_string());
     }
@@ -529,7 +610,7 @@ fn axis_default_hi(m: &Model, axis: &str) -> f64 {
 fn axis_values(args: &Value, prefix: &str, hi: f64, max_steps: f64, default_steps: f64) -> Result<Vec<f64>, SimErr> {
     let start = num(args, &format!("{}start", prefix), 0.0, 0.0, 1000.0)?;
     let stop = num(args, &format!("{}stop", prefix), hi, 0.0, 1000.0)?;
-    let steps = num(args, &format!("{}steps", prefix), default_steps, 2.0, max_steps)? as usize;
+    let steps = int_arg(args, &format!("{}steps", prefix), default_steps as i64, 2, max_steps as i64)?;
     Ok((0..steps).map(|k| start + (stop - start) * (k as f64) / ((steps - 1) as f64)).collect())
 }
 
@@ -684,7 +765,7 @@ fn fn_bound_scan(m: &Model, args: &Value) -> FnOut {
 
 fn fn_pareto(m: &Model, args: &Value) -> FnOut {
     let uptake = num(args, "glucose_uptake", m.uptake_max, 0.0, 1000.0)?;
-    let n = num(args, "n_points", 9.0, 2.0, 101.0)? as usize;
+    let n = int_arg(args, "n_points", 9, 2, 101)?;
     let (lb, ub) = operating_bounds(m, uptake, 0.0, &vec![]);
     let mut c = vec![0.0; m.n()];
     c[m.atpm] = 1.0;
@@ -712,7 +793,7 @@ fn fn_trajectory(m: &Model, args: &Value) -> FnOut {
         _ => return bad("SIM_FUNCTION_DISABLED", "trajectory requires the ODE_PDE archetype, which is not active for this certified model".to_string()),
     };
     let t_end = num(args, "t_end_h", 0.002, 1e-6, 10.0)?;
-    let steps = num(args, "steps", 200.0, 4.0, 5000.0)? as usize;
+    let steps = int_arg(args, "steps", 200, 4, 5000)?;
     let pert = num(args, "perturbation", 0.5, 0.05, 20.0)?;
     let scale = num(args, "flux_scale", 1.0, 0.0, 10.0)?;
     let mut pools: Vec<usize> = vec![];
@@ -819,6 +900,9 @@ fn info(m: &Model) -> Value {
 }
 
 fn handle(m: &Model, req: &Value) -> Result<Value, SimErr> {
+    if !req.is_object() {
+        return bad("BAD_REQUEST", "request must be a JSON object".to_string());
+    }
     let fname = req.get("function").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let empty = json!({});
     let args = match req.get("args") {
@@ -864,6 +948,10 @@ fn main() {
         std::process::exit(2);
     }
     let model = load();
+    if let Err(e) = reject_nonfinite_literals(&raw) {
+        println!("{}", json!({"ok": false, "error": {"code": e.code, "message": e.msg}}));
+        std::process::exit(2);
+    }
     let req: Value = match serde_json::from_str(&raw) {
         Ok(v) => v,
         Err(e) => {

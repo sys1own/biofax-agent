@@ -327,6 +327,7 @@ def test_python_target_compile_parity_and_cleanroom(ws: dict[str, Any], tmp_path
     assert par["max_abs_err"] <= 1e-4
     res = _cleanroom(data, tmp_path, "python")
     assert res.returncode == 0 and "PARITY PASS" in res.stdout, res.stdout + res.stderr
+    _assert_negative_corpus_passed(res.stdout)
 
 
 @pytest.mark.skipif(not HAVE_CARGO, reason="cargo not installed")
@@ -336,6 +337,7 @@ def test_rust_target_compile_parity_and_cleanroom(ws: dict[str, Any], tmp_path: 
     assert st["parity"]["passed"] and st["parity"]["max_abs_err"] <= 1e-4 and st["parity"]["status_match"] == st["parity"]["status_total"]
     res = _cleanroom(data, tmp_path, "rust")
     assert res.returncode == 0 and "PARITY PASS" in res.stdout, res.stdout[-2000:] + res.stderr[-2000:]
+    _assert_negative_corpus_passed(res.stdout)
 
 
 @pytest.mark.skipif(not HAVE_CXX, reason="no C++ compiler")
@@ -348,6 +350,15 @@ def test_cpp20_target_compile_parity_and_cleanroom(ws: dict[str, Any], tmp_path:
     assert b"-std=c++20" in blob and b"-ffp-contract=off" in blob and b"-march=native" not in blob
     res = _cleanroom(data, tmp_path, "cpp20")
     assert res.returncode == 0 and "PARITY PASS" in res.stdout, res.stdout[-2000:] + res.stderr[-2000:]
+    _assert_negative_corpus_passed(res.stdout)
+
+
+def _assert_negative_corpus_passed(stdout: str) -> None:
+    """SIM-02/10: every standalone clean-room run also executes the shared negative-vector corpus and must reject all of it."""
+    from biofax_agent.sim.parity_compare import negative_vectors
+
+    n = len(negative_vectors("x"))
+    assert f"negative vectors: {n}/{n} rejected as specified" in stdout, stdout[-1500:]
 
 
 def zipfile_io(data: bytes) -> Any:

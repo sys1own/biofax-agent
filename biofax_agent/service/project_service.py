@@ -604,9 +604,11 @@ class ProjectService:
 
     def run_simulator(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         function = str(payload.get("function", "probe"))
-        args = payload.get("args") or {}
-        if not isinstance(args, dict):
-            raise ValueError("'args' must be an object")
+        args = payload.get("args")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):  # `[]`, `""` and `0` are rejected, never silently coerced to the default request
+            raise ValueError("BAD_REQUEST: 'args' must be an object")
         return self.sim.run(project_id, function, args)
 
     def compile_simulator(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:

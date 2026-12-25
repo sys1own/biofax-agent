@@ -209,6 +209,28 @@ def run_multi_function_parity_gate(
     ).sealed()
 
 
+def run_negative_vector_gate(
+    argv: list[str], spec: dict[str, Any], *, target_lang: str, cwd: str | Path | None = None, timeout_s: float = PARITY_TIMEOUT_S,
+    env: dict[str, str] | None = None,
+) -> int:
+    """The shared negative-vector corpus (`parity_compare.negative_vectors`) against the built target: every invalid request must
+    come back as a typed error. Fail-closed: any silent coercion or crash raises and the build is FAILED. Returns the corpus size."""
+    run_env = env if env is not None else {"PATH": os.environ.get("PATH", ""), "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+                                           "PYTHONHASHSEED": "0", "LC_ALL": "C"}
+    vectors = parity_compare.negative_vectors(spec["rxn_ids"][0])
+
+    def run(text: str) -> tuple[int, str]:
+        res = run_bounded_process(argv, cwd=cwd, env=run_env, timeout_s=timeout_s, stdin=text.encode("utf-8"), label=f"{target_lang} negative vectors")
+        if res.returncode not in (0, 2):
+            return res.returncode, "CRASH: " + _tail(res.stderr or res.stdout)
+        return res.returncode, res.stdout.decode("utf-8", "replace")
+
+    errs = parity_compare.run_negative_vectors(vectors, run)
+    if errs:
+        raise RuntimeError(f"{target_lang} negative-vector conformance failed ({len(errs)}/{len(vectors)}): " + "; ".join(errs[:4]))
+    return len(vectors)
+
+
 # ---------------------------------------------------------------------------------------------- zip + scan
 def _safe_member(name: str) -> str:
     p = Path(name)
@@ -449,6 +471,9 @@ def build_target(
         t_par = time.monotonic()
         out.parity = run_multi_function_parity_gate(argv, requests, expected, target_lang=target, cwd=cwd, timeout_s=timeout_s or PARITY_TIMEOUT_S)
         out.timings["parity_s"] = time.monotonic() - t_par
+        if out.parity.passed:
+            progress("negative", 0.82, "running the negative-vector conformance corpus (strict argument contract)")
+            run_negative_vector_gate(argv, spec, target_lang=target, cwd=cwd, timeout_s=timeout_s or PARITY_TIMEOUT_S)
         if not out.parity.passed:
             out.status, out.detail = "FAILED", f"parity gate failed: max|dv|={out.parity.max_abs_err:.3g}, status {out.parity.status_match}/{out.parity.status_total}"
             return out
@@ -531,6 +556,6 @@ def gc_build_cache(max_cache_mb: float = 512.0, *, now: float | None = None) -> 
 
 __all__ = [
     "BuildOutcome", "ProcResult", "SimArchetypeUnsupportedError", "build_target", "cache_root", "collect_dir_files", "compile_cpp20_bundle",
-    "compile_rust_bundle", "file_lock", "find_leaks", "gc_build_cache", "probe_toolchains", "run_bounded_process", "run_multi_function_parity_gate",
+    "compile_rust_bundle", "file_lock", "find_leaks", "gc_build_cache", "probe_toolchains", "run_bounded_process", "run_multi_function_parity_gate", "run_negative_vector_gate",
     "scan_archive_for_leaks", "shared_cargo_target_dir", "write_clean_zip", "blake3_hex", "rust_main_source",
 ]
