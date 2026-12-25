@@ -71,6 +71,8 @@ body {
   font-variant-numeric: tabular-nums;
   overflow-x: hidden;
 }
+/* form controls, tables and SVG labels reset or skip the inherited value: keep every numeric readout tabular */
+input, select, textarea, button, table, svg text { font-variant-numeric: tabular-nums; }
 
 .mono, code, pre, .mono-input, .mono-select {
   font-family: var(--font-mono);
@@ -335,11 +337,11 @@ body {
 @keyframes biofax-stage-pulse {
   0%, 100% {
     border-color: rgba(45, 212, 191, 0.30);
-    box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.22), 0 0 14px rgba(45, 212, 191, 0.09);
+    box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.22), 0 0 10px rgba(45, 212, 191, 0.09);
   }
   50% {
     border-color: rgba(45, 212, 191, 0.62);
-    box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.45), 0 0 24px rgba(45, 212, 191, 0.22), inset 0 0 12px rgba(45, 212, 191, 0.05);
+    box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.45), 0 0 14px rgba(45, 212, 191, 0.24), inset 0 0 12px rgba(45, 212, 191, 0.05);
   }
 }
 
@@ -364,7 +366,9 @@ body {
   gap: 16px;
   flex-wrap: wrap;
 }
-.cegis-nodes { display: flex; align-items: center; gap: 0; flex-wrap: nowrap; overflow-x: auto; padding: 3px 2px; }
+/* overflow-x: auto also clips vertically, at the padding box. The padding is the room for the active dot's pulse (10px reach) and the
+   negative margin gives the same space back, so the layout does not move. */
+.cegis-nodes { display: flex; align-items: center; gap: 0; flex-wrap: nowrap; overflow-x: auto; padding: 14px 12px; margin: -11px -10px; }
 .cegis-node { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .node-dot {
   width: 9px;
@@ -597,6 +601,31 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
   border-radius: 4px;
   white-space: nowrap;
 }
+
+/* Command-bar build indicator: yellow = unbuilt (click to build), green = built, slate = not eligible */
+.build-indicator {
+  display: inline-flex; align-items: center; gap: 6px; flex: none; height: 24px; padding: 0 9px;
+  font-size: 11px; font-weight: 600; line-height: 1; white-space: nowrap; border-radius: 999px;
+  background: transparent; color: var(--text-muted); border: 1px solid var(--border-subtle);
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.build-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: currentColor; }
+.build-indicator:disabled { opacity: 1; cursor: default; }
+.build-indicator:hover { background: transparent; border-color: var(--border-subtle); box-shadow: none; }
+.build-indicator:focus-visible { outline: 2px solid var(--teal-bright); outline-offset: 2px; }
+.build-indicator[data-state="unbuilt"] { color: #FCD34D; border-color: rgba(245, 158, 11, 0.34); background: rgba(245, 158, 11, 0.07); }
+.build-indicator[data-state="unbuilt"] .build-dot { background: #F59E0B; }
+.build-indicator[data-state="unbuilt"]:hover { border-color: rgba(245, 158, 11, 0.65); background: rgba(245, 158, 11, 0.15); }
+.build-indicator[data-state="building"] { color: #FCD34D; border-color: rgba(245, 158, 11, 0.24); }
+.build-indicator[data-state="building"]:hover { border-color: rgba(245, 158, 11, 0.24); }
+.build-indicator[data-state="building"] .build-dot { background: #F59E0B; animation: sim-pulse 1.2s ease-in-out infinite; }
+.build-indicator[data-state="built"] { color: #6EE7B7; border-color: rgba(52, 211, 153, 0.30); background: rgba(52, 211, 153, 0.06); }
+.build-indicator[data-state="built"] .build-dot { background: #34D399; }
+.build-indicator[data-state="built"]:hover { border-color: rgba(52, 211, 153, 0.60); background: rgba(52, 211, 153, 0.13); }
+.build-indicator[data-state="failed"] { color: #FDA4AF; border-color: var(--verdict-stall-bd); background: rgba(244, 63, 94, 0.07); }
+.build-indicator[data-state="failed"] .build-dot { background: var(--verdict-stall-fg); }
+.build-indicator[data-state="failed"]:hover { border-color: var(--verdict-stall-fg); background: var(--verdict-stall-bg); }
+@media (prefers-reduced-motion: reduce) { .build-indicator[data-state="building"] .build-dot { animation: none; } }
 
 /* 5-Tab Evidence Inspector */
 .tabs {

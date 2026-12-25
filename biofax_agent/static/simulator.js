@@ -13,17 +13,17 @@ const SimWB = (() => {
     seq: 0, // bumped by every load(); async work started under an older {projectId, seq} token is dropped on arrival (SIM-03)
     poll: null,
     pollSeq: -1,
+    building: new Set(), // project ids with a build-indicator request on its way
+    failures: new Map(), // project id -> { lang, message } of the last failed build in this session
     byProject: new Map(), // projectId -> { mode } : only UI preferences are namespaced; sealed results are never cached client-side
   };
   const $ = (id) => document.getElementById(id);
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const num = (v, d = 4) => {
-    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "\u2014";
-    const x = Number(v);
-    if (x === 0) return "0";
-    const a = Math.abs(x);
-    return a >= 1e4 || a < 1e-3 ? x.toExponential(2) : Number(x.toPrecision(d)).toString();
-  };
+  // display tiers of the shared formatter: `val` for tiles and tables, `num` for chips and prose, `err` for residuals / parity deltas
+  const fmt = window.BiofaxFormat;
+  const val = (v) => fmt.formatMetric(v);
+  const num = (v) => fmt.formatMetric(v, { compact: true });
+  const err = (v) => fmt.formatError(v);
   const C = { teal: "#2DD4BF", amber: "#F59E0B", indigo: "#818CF8", rose: "#FB7185", ice: "#E2ECF5", mute: "#94A3B8", grid: "rgba(148,163,184,0.14)", axis: "rgba(148,163,184,0.35)" };
   const TARGETS = [["python", "Python"], ["rust", "Rust"], ["cpp20", "C++20"]];
 
@@ -107,13 +107,13 @@ const SimWB = (() => {
     const hwNames = new Set((hy.hardware_vars || []).map((h) => h.name));
     const tiles = [];
     for (const c of hp.constraints || []) {
-      tiles.push([`${c.constraint_id} (${c.comparator} ${num(c.threshold)})`, num(c.value, 5), c.satisfied ? "teal" : "rose"]);
+      tiles.push([`${c.constraint_id} (${c.comparator} ${num(c.threshold)})`, val(c.value), c.satisfied ? "teal" : "rose"]);
     }
     const shown = new Set((hy.objectives || []).map((o) => o.metric_var));
     for (const c of hy.constraints || []) shown.add(c.metric_var);
     for (const [k, v] of Object.entries(hp.values || {})) {
       if (hwNames.has(k) || !shown.has(k)) continue;
-      if (!(hp.constraints || []).some((c) => c.metric_var === k)) tiles.push([k, num(v, 5), "hybrid"]);
+      if (!(hp.constraints || []).some((c) => c.metric_var === k)) tiles.push([k, val(v), "hybrid"]);
     }
     return tiles;
   }
@@ -173,6 +173,7 @@ const SimWB = (() => {
 
   // The single place that decides Locked card vs Workbench and the status pill (SEALED / LOCKED / NO SIMULATOR / LOADING).
   function renderState(kind, info, proj) {
+    syncIndicator();
     const box = $("sim-locked");
     const wb = $("sim-wb");
     const sealPill = $("sim-seal-pill");
@@ -407,8 +408,8 @@ const SimWB = (() => {
       const fy = ylo + ((yhi - ylo) * i) / 4;
       g += `<line x1="${px(fx, xlo, xhi).toFixed(1)}" y1="${M.t}" x2="${px(fx, xlo, xhi).toFixed(1)}" y2="${H - M.b}" stroke="${C.grid}" />`;
       g += `<line x1="${M.l}" y1="${py(fy, ylo, yhi).toFixed(1)}" x2="${W - M.r}" y2="${py(fy, ylo, yhi).toFixed(1)}" stroke="${C.grid}" />`;
-      g += `<text class="tick" x="${px(fx, xlo, xhi).toFixed(1)}" y="${H - M.b + 15}" text-anchor="middle" fill="${C.mute}" font-size="10.5" font-family="monospace">${num(fx, 3)}</text>`;
-      g += `<text class="tick" x="${M.l - 7}" y="${(py(fy, ylo, yhi) + 3.5).toFixed(1)}" text-anchor="end" fill="${C.mute}" font-size="10.5" font-family="monospace">${num(fy, 3)}</text>`;
+      g += `<text class="tick" x="${px(fx, xlo, xhi).toFixed(1)}" y="${H - M.b + 15}" text-anchor="middle" fill="${C.mute}" font-size="10.5" font-family="monospace">${fmt.formatTick(fx, (xhi - xlo) / 4)}</text>`;
+      g += `<text class="tick" x="${M.l - 7}" y="${(py(fy, ylo, yhi) + 3.5).toFixed(1)}" text-anchor="end" fill="${C.mute}" font-size="10.5" font-family="monospace">${fmt.formatTick(fy, (yhi - ylo) / 4)}</text>`;
     }
     g += `<line x1="${M.l}" y1="${H - M.b}" x2="${W - M.r}" y2="${H - M.b}" stroke="${C.axis}" /><line x1="${M.l}" y1="${M.t}" x2="${M.l}" y2="${H - M.b}" stroke="${C.axis}" />`;
     g += `<text x="${(M.l + W - M.r) / 2}" y="${H - 6}" text-anchor="middle" fill="${C.mute}" font-size="11.5" font-family="monospace">${esc(xlabel)}</text>`;
@@ -466,21 +467,21 @@ const SimWB = (() => {
       const resp = await call("probe", body);
       const r = resp.result;
       const np = resp.native_parity || {};
-      out.textContent = JSON.stringify(resp, null, 2);
+      out.textContent = fmt.formatJson(resp);
       const feasible = r.fba_status === "OPTIMAL" && r.v_prod_max !== null;
       const ood = resp.domain_status === "OUT_OF_CERTIFIED_DOMAIN";
       // solved coupled outputs (constraints / objectives) come first so they stay above the fold; metabolic tiles follow
       $("probe-readout").innerHTML = domainChip(resp) + (hy && r.hybrid ? hybridReadout(r.hybrid, hy) : "") + readout([
-        ["v_prod_max", feasible ? num(r.v_prod_max, 6) : r.fba_status, feasible ? (ood ? "amber" : "teal") : "rose"],
-        ["exact residual", r.residual === null || r.residual === undefined ? "\u2014" : num(r.residual, 3)],
-        ["MDF (kJ/mol)", r.mdf_kj_mol === null || r.mdf_kj_mol === undefined ? (r.mdf_status || "\u2014") : num(r.mdf_kj_mol, 5)],
-        ["parity \u0394 (HiGHS vs Rust)", np.available ? num(np.max_abs_err, 3) : "n/a"],
+        ["v_prod_max", feasible ? val(r.v_prod_max) : r.fba_status, feasible ? (ood ? "amber" : "teal") : "rose"],
+        ["exact residual", err(r.residual)],
+        ["MDF (kJ/mol)", r.mdf_kj_mol === null || r.mdf_kj_mol === undefined ? (r.mdf_status || "\u2014") : val(r.mdf_kj_mol)],
+        ["parity \u0394 (HiGHS vs Rust)", np.available ? err(np.max_abs_err) : "n/a"],
       ]);
       state.probePoint = feasible ? { mu: r.mu_min, v_prod: r.v_prod_max } : { mu: r.mu_min, v_prod: null, infeasible: true };
       renderParetoChart(state.paretoPoints);
       reveal($("probe-readout"));
       showGuardrail(resp, { glucose_uptake: body.glucose_uptake, mu_min: body.mu_min });
-      const summary = feasible ? `v_prod_max=${num(r.v_prod_max, 6)}, MDF=${num(r.mdf_kj_mol, 5)} kJ/mol, ${resp.domain_status}` : `INFEASIBLE at glucose_uptake=${body.glucose_uptake}, mu_min=${body.mu_min}`;
+      const summary = feasible ? `v_prod_max=${num(r.v_prod_max)}, MDF=${num(r.mdf_kj_mol)} kJ/mol, ${resp.domain_status}` : `INFEASIBLE at glucose_uptake=${num(body.glucose_uptake)}, mu_min=${num(body.mu_min)}`;
       logSim(ood ? "warning" : feasible ? "completed" : "warning", `Point probe on sealed model ${String(resp.model_seal).slice(0, 12)}: ${summary}`);
       return { ok: true, message: summary };
     } catch (e) {
@@ -523,9 +524,9 @@ const SimWB = (() => {
       const cx = px(p.x, xlo, xhi).toFixed(1);
       if (p.v_prod_max === null) {
         const cy = (H - M.b - 7).toFixed(1);
-        g += `<g class="pt-infeasible"><path d="M ${(cx - 4).toString()} ${(cy - 4).toString()} l 8 8 M ${(cx - 4).toString()} ${(Number(cy) + 4).toString()} l 8 -8" stroke="${C.rose}" stroke-width="1.8" /><title>x=${num(p.x)}: ${esc(p.fba_status)}${ood ? " \u00B7 out of certified domain" : ""}</title></g>`;
+        g += `<g class="pt-infeasible"><path d="M ${(cx - 4).toString()} ${(cy - 4).toString()} l 8 8 M ${(cx - 4).toString()} ${(Number(cy) + 4).toString()} l 8 -8" stroke="${C.rose}" stroke-width="1.8" /><title>x=${val(p.x)}: ${esc(p.fba_status)}${ood ? " \u00B7 out of certified domain" : ""}</title></g>`;
       } else {
-        g += `<circle class="pt" cx="${cx}" cy="${py(p.v_prod_max, 0, yhi).toFixed(1)}" r="4" fill="${ood ? C.amber : C.teal}" stroke="#070B12" stroke-width="1.4"><title>x=${num(p.x)}, v_prod_max=${num(p.v_prod_max, 5)}${ood ? " \u00B7 OUT_OF_CERTIFIED_DOMAIN" : ""}</title></circle>`;
+        g += `<circle class="pt" cx="${cx}" cy="${py(p.v_prod_max, 0, yhi).toFixed(1)}" r="4" fill="${ood ? C.amber : C.teal}" stroke="#070B12" stroke-width="1.4"><title>x=${val(p.x)}, v_prod_max=${val(p.v_prod_max)}${ood ? " \u00B7 OUT_OF_CERTIFIED_DOMAIN" : ""}</title></circle>`;
       }
     }
     return `<svg class="sim-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="1D sweep of maximum product flux">${g}</svg>`;
@@ -569,8 +570,8 @@ const SimWB = (() => {
       const np = resp.native_parity || {};
       const nOod = r.points.filter((p) => p.domain_status === "OUT_OF_CERTIFIED_DOMAIN").length;
       const nInf = r.points.filter((p) => p.fba_status !== "OPTIMAL").length;
-      box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">${r.points.length} points \u00B7 ${nOod} out-of-domain \u00B7 ${nInf} infeasible \u00B7 parity \u0394 ${np.available ? num(np.max_abs_err, 3) : "n/a"}</span></div>${plot1d(resp)}
-        <details class="sim-details"><summary>Tabular values</summary>${tableRows(r.points, [[r.axis, (p) => num(p.x, 5)], ["status", (p) => p.fba_status], ["v_prod_max", (p) => num(p.v_prod_max, 6)], ["domain", (p) => p.domain_status]])}</details>`;
+      box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">${r.points.length} points \u00B7 ${nOod} out-of-domain \u00B7 ${nInf} infeasible \u00B7 parity \u0394 ${np.available ? err(np.max_abs_err) : "n/a"}</span></div>${plot1d(resp)}
+        <details class="sim-details"><summary>Tabular values</summary>${tableRows(r.points, [[r.axis, (p) => val(p.x)], ["status", (p) => p.fba_status], ["v_prod_max", (p) => val(p.v_prod_max)], ["domain", (p) => p.domain_status]])}</details>`;
       const ood = resp.domain_status === "OUT_OF_CERTIFIED_DOMAIN";
       let far = null;
       for (const p of r.points) {
@@ -616,7 +617,7 @@ const SimWB = (() => {
       const feasible = c.v_prod_max !== null;
       const fill = feasible ? `rgba(45,212,191,${(0.14 + 0.82 * (c.v_prod_max / vmax)).toFixed(3)})` : "url(#hatch)";
       const stroke = ood ? `stroke="${C.amber}" stroke-width="1.6"` : 'stroke="#070B12" stroke-width="0.8"';
-      g += `<rect class="cell ${feasible ? "feasible" : "infeasible"} ${ood ? "ood" : ""}" x="${cx(i).toFixed(1)}" y="${cy(j).toFixed(1)}" width="${(cw - 0.5).toFixed(1)}" height="${(ch - 0.5).toFixed(1)}" fill="${fill}" ${stroke}><title>${esc(r.x_axis)}=${num(c.x)}, ${esc(r.y_axis)}=${num(c.y)}: ${feasible ? `v_prod_max=${num(c.v_prod_max, 5)}` : esc(c.fba_status)}${ood ? " \u00B7 OUT_OF_CERTIFIED_DOMAIN" : ""}</title></rect>`;
+      g += `<rect class="cell ${feasible ? "feasible" : "infeasible"} ${ood ? "ood" : ""}" x="${cx(i).toFixed(1)}" y="${cy(j).toFixed(1)}" width="${(cw - 0.5).toFixed(1)}" height="${(ch - 0.5).toFixed(1)}" fill="${fill}" ${stroke}><title>${esc(r.x_axis)}=${val(c.x)}, ${esc(r.y_axis)}=${val(c.y)}: ${feasible ? `v_prod_max=${val(c.v_prod_max)}` : esc(c.fba_status)}${ood ? " \u00B7 OUT_OF_CERTIFIED_DOMAIN" : ""}</title></rect>`;
     });
     const pos = (arr, b) => {
       const lo = arr[0];
@@ -631,18 +632,20 @@ const SimWB = (() => {
       const by = top + (ny - pos(r.ys, r.y_boundary)) * ch;
       g += `<line class="cert-boundary" x1="${left - 4}" y1="${by.toFixed(1)}" x2="${left + gw + 4}" y2="${by.toFixed(1)}" stroke="${C.amber}" stroke-width="2" stroke-dasharray="6,4" />`;
     }
+    const gapX = nx > 1 ? (r.xs[nx - 1] - r.xs[0]) / (nx - 1) : 0;
+    const gapY = ny > 1 ? (r.ys[ny - 1] - r.ys[0]) / (ny - 1) : 0;
     const stepX = Math.max(1, Math.ceil(nx / 8));
     r.xs.forEach((x, i) => {
-      if (i % stepX === 0) g += `<text class="tick" x="${(cx(i) + cw / 2).toFixed(1)}" y="${top + gh + 15}" text-anchor="middle" fill="${C.mute}" font-size="10.5" font-family="monospace">${num(x, 3)}</text>`;
+      if (i % stepX === 0) g += `<text class="tick" x="${(cx(i) + cw / 2).toFixed(1)}" y="${top + gh + 15}" text-anchor="middle" fill="${C.mute}" font-size="10.5" font-family="monospace">${fmt.formatTick(x, gapX)}</text>`;
     });
     const stepY = Math.max(1, Math.ceil(ny / 8));
     r.ys.forEach((y, j) => {
-      if (j % stepY === 0) g += `<text class="tick" x="${left - 7}" y="${(cy(j) + ch / 2 + 3.5).toFixed(1)}" text-anchor="end" fill="${C.mute}" font-size="10.5" font-family="monospace">${num(y, 3)}</text>`;
+      if (j % stepY === 0) g += `<text class="tick" x="${left - 7}" y="${(cy(j) + ch / 2 + 3.5).toFixed(1)}" text-anchor="end" fill="${C.mute}" font-size="10.5" font-family="monospace">${fmt.formatTick(y, gapY)}</text>`;
     });
     g += `<text x="${(left + gw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="${C.mute}" font-size="11.5" font-family="monospace">${esc(r.x_axis)}</text>`;
     g += `<text x="14" y="${(top + gh / 2).toFixed(1)}" text-anchor="middle" fill="${C.mute}" font-size="11.5" font-family="monospace" transform="rotate(-90 14 ${(top + gh / 2).toFixed(1)})">${esc(r.y_axis)}</text>`;
     return `<svg class="sim-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="2D sweep heatmap of maximum product flux">${g}</svg>
-      <div class="legend mono"><span class="lg lg-teal"></span>v_prod_max (0 \u2192 ${num(vmax, 4)})<span class="lg lg-hatch"></span>infeasible<span class="lg lg-amber"></span>out of certified domain<span class="lg lg-dash"></span>INIT_LOCK boundary</div>`;
+      <div class="legend mono"><span class="lg lg-teal"></span>v_prod_max (0 \u2192 ${num(vmax)})<span class="lg lg-hatch"></span>infeasible<span class="lg lg-amber"></span>out of certified domain<span class="lg lg-dash"></span>INIT_LOCK boundary</div>`;
   }
 
   async function runSweep2d() {
@@ -667,8 +670,8 @@ const SimWB = (() => {
       const np = resp.native_parity || {};
       const nOod = r.cells.filter((c) => c.domain_status === "OUT_OF_CERTIFIED_DOMAIN").length;
       const nInf = r.cells.filter((c) => c.v_prod_max === null).length;
-      box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">${r.cells.length} cells \u00B7 ${nOod} out-of-domain \u00B7 ${nInf} infeasible \u00B7 parity \u0394 ${np.available ? num(np.max_abs_err, 3) : "n/a"}</span></div>${heat2d(resp)}
-        <details class="sim-details"><summary>Tabular values</summary>${tableRows(r.cells, [[r.x_axis, (p) => num(p.x, 5)], [r.y_axis, (p) => num(p.y, 5)], ["status", (p) => p.fba_status], ["v_prod_max", (p) => num(p.v_prod_max, 6)], ["domain", (p) => p.domain_status]])}</details>`;
+      box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">${r.cells.length} cells \u00B7 ${nOod} out-of-domain \u00B7 ${nInf} infeasible \u00B7 parity \u0394 ${np.available ? err(np.max_abs_err) : "n/a"}</span></div>${heat2d(resp)}
+        <details class="sim-details"><summary>Tabular values</summary>${tableRows(r.cells, [[r.x_axis, (p) => val(p.x)], [r.y_axis, (p) => val(p.y)], ["status", (p) => p.fba_status], ["v_prod_max", (p) => val(p.v_prod_max)], ["domain", (p) => p.domain_status]])}</details>`;
       const ex = { glucose_uptake: Number(lock().uptake_max), mu_min: Number(lock().mu_min) };
       for (const c of r.cells) {
         if (c.domain_status === "OUT_OF_CERTIFIED_DOMAIN") {
@@ -713,22 +716,22 @@ const SimWB = (() => {
     try {
       const resp = await call("bound_scan", { levels: lv, glucose_uptake: Number(lock().uptake_max), mu_min: Number(lock().mu_min) });
       const r = resp.result;
-      const head = r.levels.map((l) => `<th>${num(l * 100, 3)}% capacity</th>`).join("");
+      const head = r.levels.map((l) => `<th>${fmt.formatPercent(l)} capacity</th>`).join("");
       const rows = r.reactions.map((x) => {
         const cells = x.cells.map((c) => {
-          if (c.fba_status !== "OPTIMAL" || c.retention === null) return `<td class="scan-infeasible mono" title="${esc(c.fba_status)} at ${num(c.level * 100, 3)}% capacity">INFEASIBLE</td>`;
+          if (c.fba_status !== "OPTIMAL" || c.retention === null) return `<td class="scan-infeasible mono" title="${esc(c.fba_status)} at ${fmt.formatPercent(c.level)} capacity">INFEASIBLE</td>`;
           const w = Math.max(0, Math.min(1, c.retention)) * 56;
-          return `<td class="scan-ok mono" title="v_prod_max=${num(c.v_prod_max, 5)}"><svg class="mini-bar" viewBox="0 0 60 8" aria-hidden="true"><rect x="0" y="1" width="56" height="6" rx="2" fill="rgba(148,163,184,0.18)" /><rect x="0" y="1" width="${w.toFixed(1)}" height="6" rx="2" fill="${C.teal}" /></svg>${num(c.retention * 100, 4)}%</td>`;
+          return `<td class="scan-ok mono" title="v_prod_max=${val(c.v_prod_max)}"><svg class="mini-bar" viewBox="0 0 60 8" aria-hidden="true"><rect x="0" y="1" width="56" height="6" rx="2" fill="rgba(148,163,184,0.18)" /><rect x="0" y="1" width="${w.toFixed(1)}" height="6" rx="2" fill="${C.teal}" /></svg>${fmt.formatPercent(c.retention)}</td>`;
         }).join("");
-        return `<tr class="${x.essential ? "essential" : ""}"><th scope="row" class="mono">${esc(x.rxn_id)}${x.essential ? ' <span class="ess-tag">ESSENTIAL</span>' : ""}</th><td class="mono">${num(x.reference_flux, 4)}</td>${cells}</tr>`;
+        return `<tr class="${x.essential ? "essential" : ""}"><th scope="row" class="mono">${esc(x.rxn_id)}${x.essential ? ' <span class="ess-tag">ESSENTIAL</span>' : ""}</th><td class="mono">${val(x.reference_flux)}</td>${cells}</tr>`;
       }).join("");
       const nEss = r.reactions.filter((x) => x.essential).length;
-      box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">baseline v_prod_max=${num(r.baseline_v_prod_max, 5)} \u00B7 ${r.reactions.length} reactions \u00B7 ${nEss} essential</span></div>
+      box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">baseline v_prod_max=${val(r.baseline_v_prod_max)} \u00B7 ${r.reactions.length} reactions \u00B7 ${nEss} essential</span></div>
         <div class="scan-wrap"><table class="sim-table scan-table"><thead><tr><th>Reaction</th><th>Ref. flux</th>${head}</tr></thead><tbody>${rows}</tbody></table></div>
         <p class="sim-note">${esc(r.attenuation)}. Retention = v_prod_max(limited) / v_prod_max(baseline); essential = infeasible at 0% capacity.</p>`;
       reveal(box);
       showGuardrail(resp, null);
-      const msg = `Bound scan (${r.levels.join(", ")}): ${nEss}/${r.reactions.length} reactions essential`;
+      const msg = `Bound scan (${r.levels.map(num).join(", ")}): ${nEss}/${r.reactions.length} reactions essential`;
       logSim("completed", msg);
       return { ok: true, message: msg };
     } catch (e) {
@@ -746,7 +749,6 @@ const SimWB = (() => {
   function barChart(rows, title, color, opts = {}) {
     if (!rows.length) return `<div class="sim-note">${esc(title)}: none</div>`;
     const signed = opts.signed !== false;
-    const digits = opts.digits || 4;
     const bw = 620;
     const rh = 24;
     const lab = 176; // row-label gutter
@@ -768,8 +770,8 @@ const SimWB = (() => {
       const bx = neg ? zero - w : zero;
       const fill = r.color || (neg ? "#C4B5FD" : color);
       g += `<text x="${lab - 8}" y="${y + 14}" text-anchor="end" fill="${C.mute}" font-size="11" font-family="monospace">${esc(r.label)}</text>`;
-      g += `<rect class="bar ${neg ? "neg" : "pos"}" x="${bx.toFixed(1)}" y="${y + 3}" width="${w.toFixed(1)}" height="14" rx="2" fill="${fill}"><title>${esc(r.label)} = ${num(r.value, 6)}</title></rect>`;
-      g += `<text x="${(neg ? bx - 6 : bx + w + 6).toFixed(1)}" y="${y + 14}" text-anchor="${neg ? "end" : "start"}" fill="${C.ice}" font-size="11" font-family="monospace">${num(r.value, digits)}</text>`;
+      g += `<rect class="bar ${neg ? "neg" : "pos"}" x="${bx.toFixed(1)}" y="${y + 3}" width="${w.toFixed(1)}" height="14" rx="2" fill="${fill}"><title>${esc(r.label)} = ${val(r.value)}</title></rect>`;
+      g += `<text x="${(neg ? bx - 6 : bx + w + 6).toFixed(1)}" y="${y + 14}" text-anchor="${neg ? "end" : "start"}" fill="${C.ice}" font-size="11" font-family="monospace">${val(r.value)}</text>`;
     });
     return `<svg class="sim-svg bars" viewBox="0 0 ${bw} ${h}" role="img" aria-label="${esc(title)}">${g}</svg>`;
   }
@@ -792,14 +794,14 @@ const SimWB = (() => {
         { label: "\u2202v_prod / \u2202\u03BCmin", value: r.dv_dmu ?? 0 },
       ].sort((a, b) => Math.abs(b.value) - Math.abs(a.value));
       const sp = Object.entries(r.mdf_shadow_prices || {}).map(([k, v]) => ({ label: k, value: v })).sort((a, b) => Math.abs(b.value) - Math.abs(a.value)).slice(0, 10);
-      const binding = (r.binding_constraints || []).map((b) => `<li class="mono"><strong>${esc(b.reaction)}</strong> ${esc(b.kind)} bound ${num(b.bound)} binding (flux ${num(b.flux)})</li>`).join("") || "<li class=\"mono\">no bound is active</li>";
-      box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">${esc(r.fba_status)} \u00B7 v_prod_max=${num(r.v_prod_max, 5)} \u00B7 MDF=${num(r.mdf_kj_mol, 5)} kJ/mol \u00B7 ${esc(r.method || "")}</span></div>
-        ${barChart(lin, "Product-flux sensitivities (signed; ranked by magnitude)", C.teal, { signed: true, digits: 5 })}
+      const binding = (r.binding_constraints || []).map((b) => `<li class="mono"><strong>${esc(b.reaction)}</strong> ${esc(b.kind)} bound ${val(b.bound)} binding (flux ${val(b.flux)})</li>`).join("") || "<li class=\"mono\">no bound is active</li>";
+      box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="mono">${esc(r.fba_status)} \u00B7 v_prod_max=${val(r.v_prod_max)} \u00B7 MDF=${val(r.mdf_kj_mol)} kJ/mol \u00B7 ${esc(r.method || "")}</span></div>
+        ${barChart(lin, "Product-flux sensitivities (signed; ranked by magnitude)", C.teal, { signed: true })}
         <div class="sim-sub micro-label">Active binding constraints</div><ul class="binding-list">${binding}</ul>
-        ${barChart(sp, "MDF shadow prices |\u0394MDF/\u0394(\u0394G\u00B0\u2032)|, top 10 (finite difference, step 0.001 kJ/mol)", "#22D3EE", { signed: false, digits: 5 })}`;
+        ${barChart(sp, "MDF shadow prices |\u0394MDF/\u0394(\u0394G\u00B0\u2032)|, top 10 (finite difference, step 0.001 kJ/mol)", "#22D3EE", { signed: false })}`;
       reveal(box);
       showGuardrail(resp, { glucose_uptake: args.glucose_uptake, mu_min: args.mu_min });
-      const msg = `Sensitivity at uptake ${num(args.glucose_uptake)}: dv/du=${num(r.dv_du, 4)}, dv/d\u03BCmin=${num(r.dv_dmu, 4)}, ${(r.binding_constraints || []).length} binding constraint(s)`;
+      const msg = `Sensitivity at uptake ${num(args.glucose_uptake)}: dv/du=${num(r.dv_du)}, dv/d\u03BCmin=${num(r.dv_dmu)}, ${(r.binding_constraints || []).length} binding constraint(s)`;
       logSim("completed", msg);
       return { ok: true, message: msg };
     } catch (e) {
@@ -855,17 +857,17 @@ const SimWB = (() => {
       });
       box.innerHTML = `<div class="sim-meta">${domainChip(resp)}<span class="live-badge mono">LIVE \u00B7 ${esc(r.integrator)}</span></div>
         <div class="readout-grid">${readout([
-          ["min rho_conv", num(r.min_rho_conv, 4), r.rho_conv_ok ? "teal" : "rose"],
+          ["min rho_conv", val(r.min_rho_conv), r.rho_conv_ok ? "teal" : "rose"],
           ["positivity", r.positivity_ok ? "PRESERVED" : "VIOLATED", r.positivity_ok ? "teal" : "rose"],
-          ["min pool conc.", `${num(r.min_value_mM, 3)} mM`],
-          ["max rel. deviation", num(r.max_rel_deviation_final, 3)],
-          ["steady-state residual", num(r.steady_state_residual_mM_h, 3)],
+          ["min pool conc.", `${val(r.min_value_mM)} mM`],
+          ["max rel. deviation", err(r.max_rel_deviation_final)],
+          ["steady-state residual", err(r.steady_state_residual_mM_h)],
         ])}</div>
         <svg class="sim-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="MPRK22 pool timecourse">${g}</svg>
         <div class="legend mono">${names.map((n, k) => `<span class="lg-item"><svg class="lg-line" width="30" height="8" viewBox="0 0 30 8" aria-hidden="true"><line x1="1" y1="4" x2="29" y2="4" stroke="${TRAJ_COLORS[k % TRAJ_COLORS.length]}" stroke-width="2.4" stroke-dasharray="${TRAJ_DASH[k % TRAJ_DASH.length]}" /></svg>${esc(n)}</span>`).join("")}</div>`;
       reveal(box);
       showGuardrail(resp, null);
-      const msg = `Trajectory MPRK22(1.0): min \u03C1_conv=${num(r.min_rho_conv, 4)}, positivity ${r.positivity_ok ? "preserved" : "VIOLATED"}`;
+      const msg = `Trajectory MPRK22(1.0): min \u03C1_conv=${num(r.min_rho_conv)}, positivity ${r.positivity_ok ? "preserved" : "VIOLATED"}`;
       logSim(r.positivity_ok && r.rho_conv_ok ? "completed" : "warning", msg);
       return { ok: true, message: msg };
     } catch (e) {
@@ -877,6 +879,63 @@ const SimWB = (() => {
     }
   }
 
+  // ------------------------------------------------------------------------------------ command-bar build indicator
+  // A view of the Workbench's own state for the OPENED project (one source of truth: no second poll, no second compile path).
+  function indicatorContext(pending) {
+    const projectId = state.activeProjectId;
+    const listed = (state.projects || []).find((p) => p.project_id === projectId) || null;
+    const mine = sim.projectId === projectId;
+    return {
+      projectId,
+      project: listed,
+      runActive: Boolean(state.activeRunId || (mine && sim.proj && sim.proj.active_run_id)),
+      info: mine && !sim.pendingSwitch ? sim.info : null,
+      pending: pending && sim.building.has(projectId),
+      failure: sim.failures.get(projectId) || null,
+    };
+  }
+
+  function syncIndicator() {
+    const el = $("sim-build-indicator");
+    if (!el) return;
+    const v = window.BiofaxBuild.deriveBuildIndicator(indicatorContext(true));
+    el.hidden = v.state === "hidden";
+    el.dataset.state = v.state;
+    el.dataset.target = v.target || "";
+    el.disabled = !["unbuilt", "failed", "built"].includes(v.state);
+    el.title = v.title;
+    el.setAttribute("aria-label", v.title ? `${v.label}. ${v.title}` : v.label);
+    $("sim-build-label").textContent = v.label;
+  }
+
+  function openExportPanel() {
+    switchTab("pareto");
+    setMode("export");
+    reveal($("sim-targets"));
+  }
+
+  async function buildFromIndicator() {
+    const pid = state.activeProjectId;
+    const first = window.BiofaxBuild.deriveBuildIndicator(indicatorContext(false));
+    if (first.state === "built") return openExportPanel();
+    if (!["unbuilt", "failed"].includes(first.state) || sim.building.has(pid)) return undefined;
+    sim.building.add(pid);
+    syncIndicator();
+    try {
+      await refreshTargets(); // re-check eligibility right before asking: the workspace may have changed since it was loaded
+      if (sim.projectId !== pid || state.activeProjectId !== pid) return undefined;
+      const now = window.BiofaxBuild.deriveBuildIndicator(indicatorContext(false));
+      if (!["unbuilt", "failed"].includes(now.state)) return undefined;
+      sim.failures.delete(pid);
+      const res = await compile(now.target);
+      if (!res.ok && !res.stale) sim.failures.set(pid, { lang: now.target, message: res.message });
+    } finally {
+      sim.building.delete(pid);
+      syncIndicator();
+    }
+    return undefined;
+  }
+
   // ------------------------------------------------------------------------------------ build strip
   function statusClass(s) {
     return ({ READY: "ready", COMPILING: "compiling", NOT_BUILT: "notbuilt", UNSUPPORTED_TOOLCHAIN: "unsupported", UNSUPPORTED_ARCHETYPE: "unsupported", FAILED: "failed", TIMEOUT: "failed", INTERRUPTED: "failed" }[s]) || "notbuilt";
@@ -886,15 +945,14 @@ const SimWB = (() => {
     const st = (t && t.status) || "NOT_BUILT";
     const par = t && t.parity;
     const allMatch = par && par.status_match === par.status_total;
-    const delta = par ? (par.max_abs_err === 0 ? "0.0" : num(par.max_abs_err, 3)) : "";
     const badge = par
-      ? `<span class="parity-badge mono ${par.passed ? "ok" : "bad"}" title="${par.status_match}/${par.status_total} comparisons matched (${par.n_probe_points} probes + sweep + bound scan); max |\u0394| ${num(par.max_abs_err, 3)}">${allMatch ? `${par.n_probe_points}/${par.n_probe_points}` : `${par.status_match}/${par.status_total}`} \u00B7 \u0394=${delta}</span>`
+      ? `<span class="parity-badge mono ${par.passed ? "ok" : "bad"}" title="${par.status_match}/${par.status_total} comparisons matched (${par.n_probe_points} probes + sweep + bound scan); max |\u0394| ${err(par.max_abs_err)}">${allMatch ? `${par.n_probe_points}/${par.n_probe_points}` : `${par.status_match}/${par.status_total}`} \u00B7 \u0394=${err(par.max_abs_err)}</span>`
       : "";
     const probes = par ? `<span class="mono tgt-line">${par.n_probe_points} probes (${par.n_in_domain} in / ${par.n_out_of_domain} out) \u00B7 ${par.n_sweep_points} sweep pts \u00B7 ${par.n_bound_scan_cells} scan cells</span>` : "";
-    const dur = t && t.build_seconds != null ? `<span class="mono tgt-line">build ${num(t.build_seconds, 3)} s \u00B7 ${esc(t.toolchain || "")}</span>` : "";
+    const dur = t && t.build_seconds != null ? `<span class="mono tgt-line">build ${fmt.formatDuration(t.build_seconds)} \u00B7 ${esc(t.toolchain || "")}</span>` : "";
     const interrupted = st === "INTERRUPTED" ? "The server restarted while this build was running; nothing was sealed. Retry rebuilds it from the sealed model." : "";
     const detail = (t && t.detail && st !== "READY") || interrupted ? `<span class="tgt-detail">${esc(interrupted || t.detail)}</span>` : "";
-    const prog = st === "COMPILING" ? `<span class="mono tgt-line" id="tgt-progress-${lang}">${t.stage ? esc(t.stage) : "compiling"}${t.pct != null ? ` \u00B7 ${Math.round(t.pct * 100)}%` : ""}</span>` : "";
+    const prog = st === "COMPILING" ? `<span class="mono tgt-line" id="tgt-progress-${lang}">${t.stage ? esc(t.stage) : "compiling"}${t.pct != null ? ` \u00B7 ${fmt.formatPercent(t.pct)}` : ""}</span>` : "";
     const canCompile = !["UNSUPPORTED_ARCHETYPE", "UNSUPPORTED_TOOLCHAIN", "COMPILING"].includes(st);
     const compileLabel = st === "READY" ? "Rebuild" : ["INTERRUPTED", "TIMEOUT", "FAILED"].includes(st) ? "Retry" : "Compile";
     const canDownload = st === "READY" || lang === "python";
@@ -908,6 +966,7 @@ const SimWB = (() => {
   }
 
   function renderTargets() {
+    syncIndicator();
     const box = $("sim-targets");
     if (!box) return;
     if (!certified()) {
@@ -1010,7 +1069,7 @@ const SimWB = (() => {
       const d = parse(ev);
       if (!d || !live()) return;
       const el = $(`tgt-progress-${lang}`);
-      if (el) el.textContent = `${d.stage} \u00B7 ${Math.round((d.pct || 0) * 100)}%`;
+      if (el) el.textContent = `${d.stage} \u00B7 ${fmt.formatPercent(d.pct || 0)}`;
       else if (sim.info && sim.info.targets && sim.info.targets[lang]) {
         Object.assign(sim.info.targets[lang], { status: "COMPILING", stage: d.stage, pct: d.pct });
         renderTargets();
@@ -1019,14 +1078,16 @@ const SimWB = (() => {
     });
     es.addEventListener("sim_compile_completed", async (ev) => {
       if (!live()) return;
+      sim.failures.delete(tk.pid);
       const d = parse(ev) || {};
       const p = d.parity || {};
-      logSim("proof", `${lang}: READY \u00B7 parity ${p.status_match}/${p.status_total} \u00B7 \u0394=${num(p.max_abs_err, 2)} \u00B7 ${num(d.build_seconds, 3)} s \u00B7 zip blake3:${String(d.zip_seal || "").slice(0, 12)}`);
+      logSim("proof", `${lang}: READY \u00B7 parity ${p.status_match}/${p.status_total} \u00B7 \u0394=${err(p.max_abs_err)} \u00B7 ${fmt.formatDuration(d.build_seconds)} \u00B7 zip blake3:${String(d.zip_seal || "").slice(0, 12)}`);
       await finish();
     });
     es.addEventListener("sim_compile_failed", async (ev) => {
       if (!live()) return;
       const d = parse(ev) || {};
+      sim.failures.set(tk.pid, { lang, message: `${d.code || "FAILED"}: ${d.message || ""}` });
       logSim("error", `${lang}: ${d.code || "FAILED"}: ${d.message || ""}`);
       await finish();
     });
@@ -1111,7 +1172,7 @@ const SimWB = (() => {
     await refreshTargets();
     const i = sim.info;
     if (!i || i.ready !== true) return `SIM STATUS: LOCKED \u2014 ${(i && i.detail) || "no verified simulator"}`;
-    const t = Object.entries(i.targets || {}).map(([k, v]) => `${k}=${v.status}${v.parity ? ` (${v.parity.status_match}/${v.parity.status_total}, \u0394=${num(v.parity.max_abs_err, 2)})` : ""}`).join("  ");
+    const t = Object.entries(i.targets || {}).map(([k, v]) => `${k}=${v.status}${v.parity ? ` (${v.parity.status_match}/${v.parity.status_total}, \u0394=${err(v.parity.max_abs_err)})` : ""}`).join("  ");
     const fns = (i.functions || []).filter((f) => f.enabled).map((f) => f.name).join(", ");
     return `SIM STATUS: SEALED manifest blake3:${String(i.manifest_seal).slice(0, 12)} \u00B7 functions: ${fns} \u00B7 ${t}`;
   }
@@ -1167,6 +1228,7 @@ const SimWB = (() => {
     $("sens-run").addEventListener("click", runSens);
     $("traj-run").addEventListener("click", runTraj);
     $("sim-refresh-targets").addEventListener("click", refreshTargets);
+    $("sim-build-indicator").addEventListener("click", buildFromIndicator);
     $("sim-targets").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-act]");
       if (!btn || btn.disabled) return;
@@ -1175,7 +1237,7 @@ const SimWB = (() => {
     });
   }
 
-  return { init, load, resetHybridControls, beginSwitch, slash, runProbeMode, setMode, isCertified: certified, compile, download };
+  return { init, load, syncIndicator, resetHybridControls, beginSwitch, slash, runProbeMode, setMode, isCertified: certified, compile, download };
 })();
 
 window.SimWB = SimWB;

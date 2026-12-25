@@ -427,3 +427,54 @@ def test_parent_pill_surfaces_project_context_and_is_dismissible(pg: Page, serve
     p.click("#parent-pill-clear")
     assert p.locator("#parent-pill").is_hidden() and "@project" not in p.locator("#directive-input").input_value()
     assert p.locator("#run-verification-btn").inner_text().strip() == "Run Verification" and not p.locator("#plan-flash-btn").is_disabled()
+
+
+# ----------------------------------------------------------------------------------------------- command-bar build indicator
+def test_build_indicator_only_offers_eligible_projects_and_builds_the_opened_one(pg: Page, server: dict[str, Any]) -> None:
+    ids, p = server["ids"], pg.page
+    el = p.locator("#sim-build-indicator")
+    compiles: list[str] = []
+    p.on("request", lambda r: compiles.append(f"{r.url} {r.post_data}") if r.url.endswith("/simulator/compile") else None)
+    assert el.is_hidden()  # nothing opened yet
+    for key in ("tampered", "milp"):
+        pg.select(ids[key])
+        until(lambda: el.get_attribute("data-state") == "ineligible", what=f"{key} ineligible")
+        assert el.is_disabled()
+    pg.select(ids["ecoli"])
+    until(lambda: el.get_attribute("data-state") == "unbuilt", what="unbuilt")
+    assert el.is_enabled() and el.inner_text().strip() == "Unbuilt"
+    el.click()
+    until(lambda: el.get_attribute("data-state") == "built", timeout=300, what="built")
+    assert len(compiles) == 1 and ids["ecoli"] in compiles[0] and '"rust"' in compiles[0]
+    assert "parity" in (el.get_attribute("title") or "")
+    pg.select(ids["cglu"])  # another project never inherits the green state
+    until(lambda: el.get_attribute("data-state") == "unbuilt", what="cglu unbuilt")
+    pg.select(ids["ecoli"])
+    until(lambda: el.get_attribute("data-state") == "built", what="ecoli still built")
+    el.click()  # green opens Export & Build; it never rebuilds
+    p.wait_for_selector("#sim-targets", state="visible")
+    assert len(compiles) == 1
+    assert "NOT COMPILED YET" not in p.locator("body").inner_text()
+
+
+# ----------------------------------------------------------------------------------------------- CEGIS strip pulse
+CLIP_MARGIN_JS = """([selector, reach]) => {
+  const r = document.querySelector(selector).getBoundingClientRect();
+  let margin = Infinity;
+  for (let a = document.querySelector(selector).parentElement; a && a !== document.documentElement; a = a.parentElement) {
+    const cs = getComputedStyle(a);
+    if (cs.overflowX === "visible" && cs.overflowY === "visible") continue;
+    const b = a.getBoundingClientRect(), l = b.left + a.clientLeft, t = b.top + a.clientTop;
+    margin = Math.min(margin, r.left - reach - l, r.top - reach - t, l + a.clientWidth - r.right - reach, t + a.clientHeight - r.bottom - reach);
+  }
+  return margin;
+}"""
+
+
+def test_the_active_stage_pulse_is_not_clipped_on_any_stage(pg: Page) -> None:
+    p = pg.page
+    for stage in ("Understand", "Diagnose", "Propose", "Verify", "Integrate", "Simulate", "Evaluate"):
+        p.evaluate("(s) => setProcessingState(true, s)", stage)
+        dot = f'.cegis-node[data-stage="{stage}"] .node-dot'
+        assert p.evaluate(CLIP_MARGIN_JS, [dot, 10]) >= 0, stage  # node ring: 5px spread / 10px glow
+        assert p.evaluate(CLIP_MARGIN_JS, ["#cegis-strip", 14]) >= 0, stage  # strip halo: 14px blur

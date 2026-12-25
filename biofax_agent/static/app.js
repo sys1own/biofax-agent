@@ -34,6 +34,9 @@ const HYBRID_DOMAIN_PRESETS = {
   CONTINUOUS_FLOW_REACTOR: { name: "Continuous-flow reactor", objective: "Max titer, keep wash-out margin" },
 };
 const byId = (id) => document.getElementById(id);
+// every number shown on screen goes through formatters.js; numbers sent to the API are never reformatted
+const fmt = window.BiofaxFormat;
+const syncBuildIndicator = () => { if (window.SimWB) SimWB.syncIndicator(); };
 
 const SS_RUN = "biofax.activeRunId";
 const SS_PROJECT = "biofax.activeProjectId";
@@ -99,10 +102,7 @@ function setProcessingState(active, stage = "Verify", phaseText = null) {
       // single authoritative start: the server's run_started.started_at (survives reloads); local clock only for non-run activity
       state.elapsedStartMs = state.runStartMs || Date.now();
       const tick = () => {
-        const secs = Math.floor((Date.now() - state.elapsedStartMs) / 1000);
-        const mm = String(Math.floor(secs / 60)).padStart(2, "0");
-        const ss = String(secs % 60).padStart(2, "0");
-        if (clockEl) clockEl.textContent = `${mm}:${ss}`;
+        if (clockEl) clockEl.textContent = fmt.formatClock((Date.now() - state.elapsedStartMs) / 1000);
       };
       tick();
       state.elapsedTimer = window.setInterval(tick, 1000);
@@ -187,7 +187,7 @@ function appendLogEntry(entry) {
     const last = box.lastElementChild;
     if (last && last.classList.contains("status-progress") && last.dataset.stage === String(entry.stage || "")) {
       last.querySelector(".log-ts").textContent = entry.timestamp || nowHms();
-      last.querySelector(".log-msg").textContent = entry.message || "";
+      last.querySelector(".log-msg").textContent = fmt.formatText(entry.message);
       last.dataset.beats = String(Number(last.dataset.beats || "1") + 1);
       if (nearBottom) box.scrollTop = box.scrollHeight;
       return;
@@ -214,7 +214,7 @@ function appendLogEntry(entry) {
 
   const msg = document.createElement("span");
   msg.className = "log-msg";
-  msg.textContent = entry.message || "";
+  msg.textContent = fmt.formatText(entry.message);
 
   row.append(ts, ic, st, msg);
   if (entry.substage) {
@@ -246,12 +246,12 @@ function showRunError(err) {
   const code = document.createElement("strong");
   code.textContent = err.code || "ERROR";
   const msg = document.createElement("span");
-  msg.textContent = ` ${err.message || ""}`;
+  msg.textContent = ` ${fmt.formatText(err.message)}`;
   box.append(code, msg);
   if (err.hint) {
     const hint = document.createElement("div");
     hint.className = "run-error-hint";
-    hint.textContent = err.hint;
+    hint.textContent = fmt.formatText(err.hint);
     box.appendChild(hint);
   }
 }
@@ -268,8 +268,8 @@ function setTelemetry(t) {
   const mode = document.getElementById("telemetry-mode");
   if (cyc) cyc.textContent = cur.max_cycles ? `Cycle ${cur.cycle}/${cur.max_cycles}` : `Cycle ${cur.cycle}`;
   if (spend) {
-    spend.textContent = `$${cur.spent_usd.toFixed(4)} / $${cur.cap_usd.toFixed(2)}`;
-    spend.title = cur.reserved_usd > 0 ? `settled $${cur.spent_usd.toFixed(4)}; $${cur.reserved_usd.toFixed(4)} reserved for in-flight calls` : "settled spend / hard cap";
+    spend.textContent = `${fmt.formatUsd(cur.spent_usd)} / ${fmt.formatUsd(cur.cap_usd, { kind: "cap" })}`;
+    spend.title = cur.reserved_usd > 0 ? `settled ${fmt.formatUsd(cur.spent_usd)}; ${fmt.formatUsd(cur.reserved_usd)} reserved for in-flight calls` : "settled spend / hard cap";
   }
   if (mode && t.mode) mode.textContent = `MODE: ${t.mode}`;
 }
@@ -301,6 +301,7 @@ function endRun() {
   setProcessingState(false);
   state.activeRunId = null;
   clearPersistedRun();
+  syncBuildIndicator();
 }
 
 const GROUP_TITLES = {
@@ -313,12 +314,13 @@ function assumptionLine(a) {
   if (a.source_tier === "LLM_INFERRED") li.classList.add("tier-llm");
   const code = document.createElement("code");
   code.textContent = a.key;
-  const val = a.value_jcs ?? a.value;
+  const raw = a.value_jcs ?? a.value;
+  const val = Number.isFinite(Number(raw)) && String(raw).trim() !== "" ? fmt.formatExact(Number(raw)) : fmt.formatText(raw);
   li.append(code, document.createTextNode(` = ${val}${a.unit ? ` ${a.unit}` : ""} (${a.source_tier})`));
   if (a.lo != null && a.hi != null) {
     const rng = document.createElement("span");
     rng.className = "prior-range";
-    rng.textContent = ` range ${a.lo} to ${a.hi}`;
+    rng.textContent = ` range ${fmt.formatExact(a.lo)} to ${fmt.formatExact(a.hi)}`;
     li.appendChild(rng);
   }
   if (a.rationale) {
@@ -402,6 +404,7 @@ function subscribeRunEvents(runId, projectId) {
   state.activeRunId = runId;
   state.lastStage = null;
   persistActiveRun(runId, projectId);
+  syncBuildIndicator();
   const es = new EventSource(`/api/v1/runs/${runId}/events`);
   state.eventSource = es;
   setProcessingState(true, "Understand", "PROCESSING \u00B7 LIVE RUN");
@@ -481,7 +484,7 @@ function subscribeRunEvents(runId, projectId) {
     terminalTelemetry(d);
     state.pausedRunId = d.run_id;
     setStageProgress("none", false, halted);
-    appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Run paused at cycle ${d.cycle} (settled $${Number(d.spent_usd).toFixed(4)}); use Resume to continue from the checkpoint` });
+    appendLogEntry({ event_id: eid(ev), stage: "SYSTEM", status: "warning", message: `Run paused at cycle ${d.cycle} (settled ${fmt.formatUsd(d.spent_usd)}); use Resume to continue from the checkpoint` });
     const rb = document.getElementById("resume-run-btn");
     if (rb) rb.hidden = false;
     await refreshProjects();
@@ -607,7 +610,8 @@ function renderParetoChart(points, activeIdx = 0) {
   const svg = document.getElementById("pareto-chart");
   state.paretoPoints = points || [];
   if (!points || !points.length) {
-    svg.innerHTML = '<text x="52" y="120" fill="#94A3B8" font-size="12" font-family="monospace">No verified Pareto points yet &#8212; run a pathway to certification.</text>';
+    // two centred lines: one line at this size is wider than the 460-unit viewBox and was cut off
+    svg.innerHTML = '<g fill="#94A3B8" font-size="12" font-family="monospace" text-anchor="middle"><text x="230" y="114">No verified Pareto points yet</text><text x="230" y="134">run a pathway to certification</text></g>';
     return;
   }
   const pts = points;
@@ -631,15 +635,14 @@ function renderParetoChart(points, activeIdx = 0) {
       const isAct = c.idx === activeIdx;
       const fill = isAct ? "#E2ECF5" : "#2DD4BF";
       const r = isAct ? "6" : "4.5";
-      return `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#070B12" stroke-width="1.5"><title>mu=${Number(c.p.mu).toFixed(3)}, v_prod=${Number(c.p.v_prod).toFixed(3)}</title></circle>`;
+      return `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#070B12" stroke-width="1.5"><title>mu=${fmt.formatMetric(c.p.mu)}, v_prod=${fmt.formatMetric(c.p.v_prod)}</title></circle>`;
     })
     .join("");
-  const fmt = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2));
   const xt = [0, 0.25, 0.5, 0.75, 1.0]
-    .map((f) => `<text x="${(52 + f * 375).toFixed(1)}" y="214" fill="#94A3B8" font-size="9.5" font-family="monospace" text-anchor="middle" class="tick tick-x">${fmt(f * maxMu)}</text>`)
+    .map((f) => `<text x="${(52 + f * 375).toFixed(1)}" y="214" fill="#94A3B8" font-size="9.5" font-family="monospace" text-anchor="middle" class="tick tick-x">${fmt.formatTick(f * maxMu, maxMu / 4)}</text>`)
     .join("");
   const yt = [0, 0.25, 0.5, 0.75, 1.0]
-    .map((f) => `<text x="46" y="${(200 - f * 165 + 3).toFixed(1)}" fill="#94A3B8" font-size="9.5" font-family="monospace" text-anchor="end" class="tick tick-y">${fmt(f * maxV)}</text>`)
+    .map((f) => `<text x="46" y="${(200 - f * 165 + 3).toFixed(1)}" fill="#94A3B8" font-size="9.5" font-family="monospace" text-anchor="end" class="tick tick-y">${fmt.formatTick(f * maxV, maxV / 4)}</text>`)
     .join("");
   const ticks = xt + yt;
   let probeMarker = "";
@@ -650,7 +653,7 @@ function renderParetoChart(points, activeIdx = 0) {
       probeMarker = `<g class="probe-marker infeasible"><line x1="${px.toFixed(1)}" y1="25" x2="${px.toFixed(1)}" y2="200" stroke="#F43F5E" stroke-dasharray="4,3" stroke-width="1.5" /><text x="${(px + 4).toFixed(1)}" y="38" fill="#F43F5E" font-size="10" font-family="monospace">probe: infeasible</text></g>`;
     } else {
       const py = 200 - Math.min(pp.v_prod / maxV, 1.1) * 165;
-      probeMarker = `<g class="probe-marker"><path d="M ${px.toFixed(1)} ${(py - 7).toFixed(1)} L ${(px + 6).toFixed(1)} ${py.toFixed(1)} L ${px.toFixed(1)} ${(py + 7).toFixed(1)} L ${(px - 6).toFixed(1)} ${py.toFixed(1)} Z" fill="#818CF8" stroke="#070B12" stroke-width="1.5"><title>probe: mu=${Number(pp.mu).toFixed(3)}, v_prod=${Number(pp.v_prod).toFixed(3)}</title></path></g>`;
+      probeMarker = `<g class="probe-marker"><path d="M ${px.toFixed(1)} ${(py - 7).toFixed(1)} L ${(px + 6).toFixed(1)} ${py.toFixed(1)} L ${px.toFixed(1)} ${(py + 7).toFixed(1)} L ${(px - 6).toFixed(1)} ${py.toFixed(1)} Z" fill="#818CF8" stroke="#070B12" stroke-width="1.5"><title>probe: mu=${fmt.formatMetric(pp.mu)}, v_prod=${fmt.formatMetric(pp.v_prod)}</title></path></g>`;
     }
   }
   svg.innerHTML = `
@@ -698,7 +701,7 @@ function renderChassisHint(name, cap) {
   const scope = cap.certification_scope === "HOST_GEM" ? "certified against the host genome-scale model" : "pathway-only certification (host model presence is not checked)";
   el.textContent = cap.has_growth_model === false
     ? `${name} \u00B7 ${scope} \u00B7 no sealed growth-associated ATP model, so \u03BCmin is fixed at 0.`
-    : `${name} \u00B7 ${scope} \u00B7 growth-coupled: \u03BCmin defaults to ${cap.default_mu_min ?? 0.2} h\u207B\u00B9.`;
+    : `${name} \u00B7 ${scope} \u00B7 growth-coupled: \u03BCmin defaults to ${fmt.formatExact(cap.default_mu_min ?? 0.2)} h\u207B\u00B9.`;
 }
 
 function applyChassisCapability() {
@@ -784,6 +787,7 @@ async function refreshProjects() {
     li.addEventListener("click", () => selectProject(p.project_id));
     ul.appendChild(li);
   }
+  syncBuildIndicator();
 }
 
 function hideAssumptionsCard() {
@@ -813,7 +817,7 @@ async function selectProject(projectId, opts = {}) {
   if (state.activeProjectId !== projectId) return; // the user already clicked another project while this one was loading
   document.getElementById("dossier-render").innerHTML = renderMarkdownWithKatex(proj.dossier_md || "*No sealed dossier yet.*");
   document.getElementById("spec-render").innerHTML = renderMarkdownWithKatex(proj.metabolic_spec_md || "*Complete a run, then click Generate / Refresh Spec*");
-  document.getElementById("log-render").textContent = proj.progress_log_md || "No log entries yet.";
+  document.getElementById("log-render").textContent = fmt.formatText(proj.progress_log_md || "No log entries yet.");
   renderHybridProject(proj, switched);
   renderParetoChart(proj.pareto_points);
   if (!opts.keepLogs) {
@@ -869,7 +873,7 @@ async function runAudit() {
   }
   const chip = document.getElementById("dossier-hash-chip");
   if (chip) chip.textContent = res.dossier_seal ? `blake3:${String(res.dossier_seal).slice(0, 12)}` : "unverified";
-  document.getElementById("audit-output").textContent = JSON.stringify(res, null, 2);
+  document.getElementById("audit-output").textContent = fmt.formatJson(res);
 }
 
 async function runProbe(params = null) {
@@ -889,12 +893,13 @@ async function runProbe(params = null) {
   const out = document.getElementById("probe-output");
   try {
     const res = await api(`/api/v1/projects/${state.activeProjectId}/probe`, { method: "POST", body: JSON.stringify(body) });
-    out.textContent = JSON.stringify(res, null, 2);
+    out.textContent = fmt.formatJson(res);
     state.probePoint = res.v_prod_max == null ? { mu: res.mu_min, v_prod: null, infeasible: true } : { mu: res.mu_min, v_prod: res.v_prod_max };
     renderParetoChart(state.paretoPoints);
+    const short = (v) => fmt.formatMetric(v, { compact: true });
     const summary = res.v_prod_max == null
-      ? `INFEASIBLE at glucose_uptake=${res.glucose_uptake}, mu_min=${res.mu_min} (LP ${res.fba_status})`
-      : `v_prod_max=${res.v_prod_max}, MDF=${res.mdf_kj_mol} kJ/mol, native=${res.native_status}`;
+      ? `INFEASIBLE at glucose_uptake=${short(res.glucose_uptake)}, mu_min=${short(res.mu_min)} (LP ${res.fba_status})`
+      : `v_prod_max=${short(res.v_prod_max)}, MDF=${short(res.mdf_kj_mol)} kJ/mol, native=${res.native_status}`;
     appendLogEntry({ stage: "PROBE", status: res.v_prod_max == null ? "warning" : "completed", message: `Zero-token probe on sealed model ${String(res.model_seal).slice(0, 12)}: ${summary}` });
     return { ok: true, message: summary };
   } catch (e) {
@@ -942,7 +947,7 @@ async function handleSlashCommand(raw) {
   const out = document.getElementById("slash-output");
   out.hidden = false;
   if (cmd === "/status") {
-    out.textContent = JSON.stringify({ activeProjectId: state.activeProjectId, activeRunId: state.activeRunId, totalProjects: state.projects.length, tokens_spent: 0 });
+    out.textContent = fmt.formatJson({ activeProjectId: state.activeProjectId, activeRunId: state.activeRunId, totalProjects: state.projects.length, tokens_spent: 0 }, 0);
   } else if (cmd === "/audit") {
     switchTab("audit");
     await runAudit();
@@ -988,8 +993,9 @@ async function handleSlashCommand(raw) {
       out.textContent = `Standalone ${simLang} simulators need a ${simLang === "rust" ? "Rust (cargo)" : "C++20 (g++/clang++)"} toolchain on this server; none was found. The Python simulator and the in-app Workbench are unaffected.`;
       return;
     }
-    await downloadExport(path, name);
-    out.textContent = document.getElementById("audit-output").textContent;
+    const res = await downloadExport(path, name);
+    out.hidden = Boolean(res && res.unbuilt);
+    out.textContent = out.hidden ? "" : document.getElementById("audit-output").textContent;
   } else {
     out.textContent = `Unknown slash command: ${cmd || "(empty)"}. Try /status /audit /dossier /spec /log /pareto /probe /export /sim`;
   }
@@ -1054,7 +1060,7 @@ function validateComposer() {
   if (!c.target) errors["target-product"] = "Name a target product (for example Ethanol (CHEBI:16236)).";
   const range = (id, v, lo, hi, loOpen, label, unit) => {
     if (!Number.isFinite(v)) errors[id] = `${label} must be a number.`;
-    else if (v < lo || v > hi || (loOpen && v === lo)) errors[id] = `${label} must be ${loOpen ? "greater than" : "at least"} ${lo} and at most ${hi}${unit}.`;
+    else if (v < lo || v > hi || (loOpen && v === lo)) errors[id] = `${label} must be ${loOpen ? "greater than" : "at least"} ${fmt.formatExact(lo)} and at most ${fmt.formatExact(hi)}${unit}.`;
   };
   range("uptake-max", c.uptake, lim.uptake_max[0], lim.uptake_max[1], true, "The uptake ceiling", " mmol/gDW/h");
   const noGrowth = (((state.caps || {}).chassis_capabilities || {})[c.chassis] || {}).has_growth_model === false;
@@ -1062,7 +1068,7 @@ function validateComposer() {
   range("prod-min", c.prodMin, lim.prod_min[0], lim.prod_min[1], false, "The minimum product flux", " mmol/gDW/h");
   const ceiling = Number((state.caps || {}).max_run_usd) || Infinity;
   if (!Number.isFinite(c.budget) || c.budget <= 0) errors["budget-cap"] = "The budget cap must be a positive number of USD.";
-  else if (c.budget > ceiling) errors["budget-cap"] = `The budget cap exceeds this server's ceiling of ${ceiling} USD.`;
+  else if (c.budget > ceiling) errors["budget-cap"] = `The budget cap exceeds this server's ceiling of ${fmt.formatUsd(ceiling, { kind: "cap" })}.`;
   if (state.hybrid.enabled) {
     const info = hybridDomainInfo(byId("hybrid-domain-select").value);
     const raw = byId("hybrid-limit-input").value.trim();
@@ -1120,7 +1126,7 @@ function applyPlanBounds(bounds, source) {
   const next = { feedstock_name: cur.feedstockName, glucose_uptake: Number(bounds.glucose_uptake), mu_min: Number(bounds.mu_min) };
   for (const k of ["glucose_uptake", "mu_min"]) {
     const [lo, hi] = BOUNDS_LIMITS[k];
-    if (!Number.isFinite(next[k]) || next[k] < lo || next[k] > hi) return { ok: false, message: `${k} must be a finite number between ${lo} and ${hi}` };
+    if (!Number.isFinite(next[k]) || next[k] < lo || next[k] > hi) return { ok: false, message: `${k} must be a finite number between ${fmt.formatExact(lo)} and ${fmt.formatExact(hi)}` };
   }
   if (next.glucose_uptake <= 0) return { ok: false, message: "glucose_uptake must be greater than 0" };
   byId("uptake-max").value = plainDecimal(next.glucose_uptake);
@@ -1190,8 +1196,8 @@ function renderHybridPanel() {
   byId("hybrid-objective-label").title = preset.objective;
   byId("hybrid-domain-summary").textContent = info.summary;
   byId("hybrid-limit-label").textContent = `${info.limit} [${info.limit_unit}]`;
-  byId("hybrid-limit-input").placeholder = `default ${info.limit_default}`;
-  byId("hybrid-limit-hint").textContent = `Optional hardware limit (${info.limit_comparator}); leave empty for the template default ${info.limit_default}.`;
+  byId("hybrid-limit-input").placeholder = `default ${fmt.formatExact(info.limit_default)}`;
+  byId("hybrid-limit-hint").textContent = `Optional hardware limit (${info.limit_comparator}); leave empty for the template default ${fmt.formatExact(info.limit_default)}.`;
 }
 
 function renderHybridPortPreview(plan) {
@@ -1323,7 +1329,7 @@ function buildTealCard(card, hy) {
   const grid = document.createElement("div");
   grid.className = "hybrid-grid";
   grid.append(
-    stat("Parity (0x42)", par.passed ? `${par.n_points}/${par.n_points}` : `${par.n_points || 0} FAILED`, `max relative error ${par.max_rel_err}`),
+    stat("Parity (0x42)", par.passed ? `${par.n_points}/${par.n_points}` : `${par.n_points || 0} FAILED`, `max relative error ${fmt.formatError(par.max_rel_err)}`),
     stat("Q7 bridges", String(hy.n_bridges ?? "\u2014")),
     stat("Cyclic SCCs", String(hy.n_cyclic_sccs ?? 0), (hy.tear_variables || []).length ? `torn at ${hy.tear_variables.join(", ")}` : "feed-forward"),
     stat("Joint Pareto", String((hy.pareto && hy.pareto.points ? hy.pareto.points.length : 0))),
@@ -1332,7 +1338,7 @@ function buildTealCard(card, hy) {
   const ul = document.createElement("ul");
   for (const c of (hy.design && hy.design.constraints) || []) {
     const li = document.createElement("li");
-    li.textContent = `${c.constraint_id}: ${Number(c.value).toPrecision(5)} ${c.comparator} ${c.threshold} ${c.satisfied ? "(satisfied)" : "(VIOLATED)"}`;
+    li.textContent = `${c.constraint_id}: ${fmt.formatMetric(c.value)} ${c.comparator} ${fmt.formatMetric(c.threshold)} ${c.satisfied ? "(satisfied)" : "(VIOLATED)"}`;
     ul.appendChild(li);
   }
   card.appendChild(ul);
@@ -1506,7 +1512,8 @@ const PLAN_FIELD_ROWS = [
 ];
 
 function fmtPlanValue(v) {
-  return v == null || v === "" ? "\u2014" : String(typeof v === "number" ? Number(v.toPrecision(6)) : v);
+  if (v == null || v === "") return "\u2014";
+  return typeof v === "number" ? fmt.formatExact(v) : String(v);
 }
 
 function renderPlanReview(plan) {
@@ -1637,7 +1644,7 @@ async function planWithFlash() {
   showRunError(null);
   const v = validateComposer();
   if (!v.ok) {
-    appendLogEntry({ stage: "SYSTEM", status: "warning", message: "Fix the highlighted fields before planning (nothing was sent, $0.00 spent)." });
+    appendLogEntry({ stage: "SYSTEM", status: "warning", message: `Fix the highlighted fields before planning (nothing was sent, ${fmt.formatUsd(0)} spent).` });
     return;
   }
   state.planning = true;
@@ -1665,7 +1672,7 @@ async function planWithFlash() {
     if (plan.status === "NEEDS_CLARIFICATION") {
       renderPlanReview(plan);
       renderClarifications(plan.clarifications, plan.message);
-      appendLogEntry({ stage: "PLANNER", status: "warning", message: `Needs clarification (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}): pick a sealed species chip` });
+      appendLogEntry({ stage: "PLANNER", status: "warning", message: `Needs clarification (planner cost ${fmt.formatUsd(plan.planner_cost_usd)}): pick a sealed species chip` });
       return;
     }
     state.planDigest = plan.assumptions_digest;
@@ -1673,7 +1680,7 @@ async function planWithFlash() {
     byId("assumptions-card").hidden = true; // the in-run pause card is separate and only belongs to a paused run
     renderClarifications(null);
     renderPlanReview(plan);
-    appendLogEntry({ stage: "PLANNER", status: "warning", message: `Plan ready (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}); ${plan.assumptions_ledger.length} assumptions awaiting your approval \u2014 no run was started` });
+    appendLogEntry({ stage: "PLANNER", status: "warning", message: `Plan ready (planner cost ${fmt.formatUsd(plan.planner_cost_usd)}); ${plan.assumptions_ledger.length} assumptions awaiting your approval \u2014 no run was started` });
   } catch (e) {
     showRunError({ code: e.code || "PLAN_FAILED", message: e.message, hint: e.hint });
     appendLogEntry({ stage: "PLANNER", status: "error", message: `${e.code || "ERROR"}: ${e.message}` });
@@ -1705,7 +1712,7 @@ function parentContext() {
   return { active: true, id, mode: eff, tagged: Boolean(tag), multiple: new Set(tags).size > 1 };
 }
 
-const PRIMARY_LABELS = { Resume: "Resume Run", Iterate: "Create Revision", Ask: "Ask (read-only, $0.00)" };
+const PRIMARY_LABELS = { Resume: "Resume Run", Iterate: "Create Revision", Ask: `Ask (read-only, ${fmt.formatUsd(0)})` };
 
 function updateParentPill() {
   const ctx = parentContext();
@@ -1781,8 +1788,8 @@ async function runIntent(mode) {
   const out = byId("slash-output");
   out.hidden = false;
   if (res.mode === "ask") {
-    out.textContent = JSON.stringify(res.answer, null, 2);
-    appendLogEntry({ stage: "ASK", status: "completed", message: `Read-only answer for @project:${res.project_id} ($0.00, no run started)` });
+    out.textContent = fmt.formatJson(res.answer);
+    appendLogEntry({ stage: "ASK", status: "completed", message: `Read-only answer for @project:${res.project_id} (${fmt.formatUsd(0)}, no run started)` });
   } else if (res.mode === "iterate") {
     appendLogEntry({ stage: "ITERATE", status: "completed", message: `Created linked revision ${res.project.project_id} of @project:${res.parent_project_id} (${res.inherited_refutations} refutations inherited)` });
     await refreshProjects();
@@ -1853,6 +1860,7 @@ async function launchRun({ digest = null } = {}) {
   } catch (e) {
     setProcessingState(false);
     setStageProgress("none", false);
+    syncBuildIndicator();
     showRunError({ code: e.code || "REQUEST_FAILED", message: e.message, hint: e.hint });
     appendLogEntry({ stage: "SYSTEM", status: "error", message: `${e.code || "ERROR"}: ${e.message}` });
   }
@@ -1887,15 +1895,17 @@ async function downloadExport(path, fallbackName) {
     const el = document.getElementById("audit-output");
     if (e.code === "SIM_TARGET_NOT_BUILT") {
       const lang = (/lang=(\w+)/.exec(path) || [])[1] || "";
-      el.textContent = `NOT COMPILED YET: build the ${lang} simulator first (Simulator Workbench \u2192 Export & Build \u2192 Compile, or \`/sim compile ${lang}\`), then download the sealed zip.`;
+      el.textContent = `The ${lang} simulator is unbuilt. Compile it in Export & Build, then download the sealed zip.`;
+      appendLogEntry({ stage: "SIM", status: "warning", message: `${lang} download needs a build first: compile it in Export & Build or with /sim compile ${lang}` });
       if (window.SimWB) {
         switchTab("pareto");
         SimWB.setMode("export");
       }
-      return;
+      return { unbuilt: true };
     }
     el.textContent = `EXPORT FAILED: ${e.message}`;
   }
+  return null;
 }
 
 function renderLiveReadiness(live) {
