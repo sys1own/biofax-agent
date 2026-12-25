@@ -25,12 +25,19 @@ from biofax_agent.schemas.errors import (
     SimBuildTimeoutError,
 )
 from biofax_agent.schemas.sim_archive import (
-    ARCHIVE_DIRNAME,
     CERTIFIED_SIM_VERDICTS,
     MANIFEST_FILENAME,
     TARGET_LANGS,
     SimArchiveManifest,
     SimTargetBuildState,
+)
+from biofax_agent.service.archive_integrity import (
+    MODEL_SPEC_FILE,
+    archive_dir,
+    archive_has_content,
+    ledger_digest,
+    read_json,
+    verify_archive_dir,
 )
 from biofax_agent.service.audit import BIOIR_FILE, RESULTS_FILE, audit_workspace
 from biofax_agent.sim import archive_builder as ab
@@ -45,20 +52,15 @@ from biofax_agent.sim.archive_runtime import (
 )
 from biofax_agent.sim.native_runtime import native_status
 from biofax_agent.sim.polyglot_emitters import check_archetype_support, support_matrix_for
-from biofax_agent.storage.sealing import SealTag, seal_bytes, seal_jcs
+from biofax_agent.storage.sealing import SealTag, seal_bytes
 from biofax_agent.storage.state_db import StateDB
 
 log = logging.getLogger("biofax.sim_archive")
-MODEL_SPEC_FILE = "model_spec.json"
 ACTIVE_JOB = ("QUEUED", "COMPILING", "PARITY_CHECKING")
 EmitFn = Callable[[str, dict[str, Any], bool], None]
 
 
 # ------------------------------------------------------------------------------------------- file helpers
-def archive_dir(pdir: Path) -> Path:
-    return pdir / ARCHIVE_DIRNAME
-
-
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -70,13 +72,8 @@ def _manifest_bytes(m: SimArchiveManifest) -> bytes:
     return (json.dumps(m.model_dump(mode="json"), indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
-
-
-def _ledger_digest(bioir: BioIR) -> str:
-    rows = [[r.key, r.value_jcs, str(r.source_tier)] for r in bioir.symbol_table.assumptions_ledger]
-    return seal_jcs(SealTag.SIM_ARCHIVE_ARTIFACT, rows)
+_read_json = read_json
+_ledger_digest = ledger_digest
 
 
 # --------------------------------------------------------------------------------------------- admission
@@ -95,7 +92,7 @@ def verify_archive_eligibility(pdir: Path, packs_dir: Path | None) -> tuple[BioI
             "NOT_CERTIFIED",
             f"verdict {verdict} is not a certified feasible verdict; only CERTIFIED_FEASIBLE runs with a sealed BioIR are archived as simulators",
         )
-    audit = audit_workspace(pdir, packs_dir=packs_dir)
+    audit = audit_workspace(pdir, packs_dir=packs_dir, check_archive=False)  # the archive itself is verified by verify_archive_dir
     if not audit["ok"]:
         raise ArchiveAdmissionError("AUDIT_FAILED", str(audit["detail"]))
     bp, rp = pdir / BIOIR_FILE, pdir / RESULTS_FILE
@@ -125,6 +122,12 @@ def seal_tier1_archive(pdir: Path, project_id: str, packs_dir: Path | None, *, f
     arch = archive_dir(pdir)
     mp = arch / MANIFEST_FILENAME
     with ab.file_lock(arch / ".lock"):
+        if not mp.is_file() and not force and archive_has_content(arch):
+            raise ArchiveAdmissionError(
+                "ARCHIVE_TAMPERED",
+                f"{MANIFEST_FILENAME} is missing but sim_archive/ holds sealed artifacts; refusing to re-seal over them "
+                "(files preserved; investigate, then use `biofax sim-archive seal --force` to re-seal explicitly)",
+            )
         if mp.is_file() and not force:
             try:
                 cur = SimArchiveManifest.model_validate(_read_json(mp))
@@ -159,40 +162,7 @@ def seal_tier1_archive(pdir: Path, project_id: str, packs_dir: Path | None, *, f
 def verify_sim_archive_manifest(pdir: Path, packs_dir: Path | None) -> tuple[SimArchiveManifest, dict[str, Any]]:
     """Full fail-closed verification (audit + manifest + spec + zips). Returns (manifest, parsed model spec)."""
     bioir, _results, man = verify_archive_eligibility(pdir, packs_dir)
-    arch = archive_dir(pdir)
-    mp = arch / MANIFEST_FILENAME
-    if not mp.is_file():
-        raise ArchiveAdmissionError("ARCHIVE_MISSING", "this project has no sim_archive/ yet")
-    try:
-        manifest = SimArchiveManifest.model_validate(_read_json(mp))
-    except ValueError as exc:
-        raise ArchiveAdmissionError("ARCHIVE_TAMPERED", f"{MANIFEST_FILENAME} is unreadable or malformed: {exc}") from exc
-    if manifest.compute_seal() != manifest.manifest_seal:
-        raise ArchiveAdmissionError("ARCHIVE_TAMPERED", f"{MANIFEST_FILENAME} seal mismatch (BLAKE3 0x30)")
-    bindings = (("bioir_seal", man.get("bioir_seal")), ("init_lock_seal", man.get("init_lock_seal")), ("dossier_seal", man.get("dossier_seal")),
-                ("data_packs_lock_seal", man.get("data_packs_lock_seal")), ("run_manifest_seal", man.get("manifest_seal")), ("verdict", man.get("verdict")))
-    for field, expect in bindings:
-        if getattr(manifest, field) != expect:
-            raise ArchiveAdmissionError("ARCHIVE_STALE", f"{field} in the archive does not match the sealed run (archive belongs to another run)")
-    if manifest.assumptions_ledger_digest != _ledger_digest(bioir):
-        raise ArchiveAdmissionError("ARCHIVE_STALE", "assumptions ledger digest does not match the sealed BioIR")
-    try:
-        spec_raw = (arch / MODEL_SPEC_FILE).read_bytes()
-    except OSError as exc:
-        raise ArchiveAdmissionError("ARCHIVE_TAMPERED", f"{MODEL_SPEC_FILE} missing") from exc
-    if seal_bytes(SealTag.SIM_ARCHIVE_ARTIFACT, spec_raw) != manifest.model_spec_seal or manifest.artifacts.get(MODEL_SPEC_FILE) != manifest.model_spec_seal:
-        raise ArchiveAdmissionError("ARCHIVE_TAMPERED", f"{MODEL_SPEC_FILE} does not match its sealed digest (BLAKE3 0x31)")
-    spec = json.loads(spec_raw.decode("utf-8"))
-    for lang, st in manifest.targets.items():
-        if st.status == "READY":
-            zp = arch / (st.zip_name or f"sim_{lang}.zip")
-            try:
-                ok = st.zip_seal is not None and seal_bytes(SealTag.SIM_EXPORT_BUNDLE, zp.read_bytes()) == st.zip_seal
-            except OSError:
-                ok = False
-            if not ok:
-                raise ArchiveAdmissionError("ARCHIVE_TAMPERED", f"{zp.name} is missing or does not match its sealed digest (BLAKE3 0x34)")
-    return manifest, spec
+    return verify_archive_dir(pdir, man, bioir)
 
 
 def _write_manifest_update(pdir: Path, mutate: Callable[[SimArchiveManifest], SimArchiveManifest]) -> SimArchiveManifest:
@@ -400,6 +370,7 @@ class SimArchiveService:
         """Verified manifest; a certified legacy project with no archive yet is auto-sealed (Tier-1) on first use."""
         pdir = self._pdir(project_id)
         if not (archive_dir(pdir) / MANIFEST_FILENAME).is_file():
+            # auto-seal ONLY a genuinely absent archive; a populated sim_archive/ without its manifest is tamper evidence
             seal_tier1_archive(pdir, project_id, self._packs_dir())
         manifest, _ = verify_sim_archive_manifest(pdir, self._packs_dir())
         return pdir, manifest
@@ -445,28 +416,37 @@ class SimArchiveService:
         self.ensure_archive(project_id)
         return run_archived_simulator(pdir, self._packs_dir(), function, args)
 
+    def _rail_signature(self, pdir: Path) -> tuple[Any, ...]:
+        """Cache key over every input the rail verdict depends on, incl. the SQLite WAL and the sealed data packs."""
+        packs = self._packs_dir()
+        files = [pdir / "run_manifest.json", pdir / "run_results.json", pdir / "PATHWAY_DOSSIER.md", pdir / BIOIR_FILE, pdir / "state.db",
+                 pdir / "state.db-wal", archive_dir(pdir) / MANIFEST_FILENAME, archive_dir(pdir) / MODEL_SPEC_FILE,
+                 *sorted(archive_dir(pdir).glob("sim_*.zip"))]
+        if packs is not None:
+            files.append(Path(packs) / "DATA_PACKS.lock")
+        return tuple((f.name, f.stat().st_mtime_ns, f.stat().st_size) if f.exists() else (f.name, 0, 0) for f in files)
+
     def summary_for_rail(self, project_id: str, status: str | None = None) -> dict[str, Any]:
-        """Cheap, cached rail summary. `ready` is True only for a fully verified archive (never for infeasible/draft/tampered)."""
+        """Cheap, cached, READ-ONLY rail summary (a GET never seals or rewrites anything).
+
+        `ready` is True only for a fully verified archive (never for infeasible/draft/tampered). A certified legacy project
+        that has no `sim_archive/` yet reports `reason=ARCHIVE_MISSING`; it is sealed lazily when its Workbench is opened.
+        """
         pdir = self._project_dir(project_id)
         if status is not None and status not in CERTIFIED_SIM_VERDICTS:
             return {"ready": False, "manifest_seal": None, "functions_enabled": [], "targets": {}}
-        files = [pdir / "run_manifest.json", pdir / "run_results.json", pdir / "PATHWAY_DOSSIER.md", pdir / BIOIR_FILE, pdir / "state.db",
-                 archive_dir(pdir) / MANIFEST_FILENAME, archive_dir(pdir) / MODEL_SPEC_FILE, *sorted(archive_dir(pdir).glob("sim_*.zip"))]
-        sig = tuple((f.name, f.stat().st_mtime_ns, f.stat().st_size) if f.exists() else (f.name, 0, 0) for f in files)
+        sig = self._rail_signature(pdir)
         hit = self._rail_cache.get(project_id)
         if hit is not None and hit[0] == sig:
             return hit[1]
         try:
-            pdir_, manifest = self.ensure_archive(project_id)
-            out = {"ready": True, "manifest_seal": manifest.manifest_seal, "functions_enabled": manifest.enabled_functions(),
+            manifest, _ = verify_sim_archive_manifest(pdir, self._packs_dir())
+            out = {"ready": True, "tampered": False, "manifest_seal": manifest.manifest_seal, "functions_enabled": manifest.enabled_functions(),
                    "targets": {k: v.status for k, v in manifest.targets.items()}}
         except ArchiveAdmissionError as exc:
-            out = {"ready": False, "manifest_seal": None, "functions_enabled": [], "targets": {},
-                   "reason": exc.code, "tampered": exc.code in ("AUDIT_FAILED", "ARCHIVE_TAMPERED", "ARCHIVE_STALE")}
-        files = [pdir / "run_manifest.json", pdir / "run_results.json", pdir / "PATHWAY_DOSSIER.md", pdir / BIOIR_FILE, pdir / "state.db",
-                 archive_dir(pdir) / MANIFEST_FILENAME, archive_dir(pdir) / MODEL_SPEC_FILE, *sorted(archive_dir(pdir).glob("sim_*.zip"))]
-        sig = tuple((f.name, f.stat().st_mtime_ns, f.stat().st_size) if f.exists() else (f.name, 0, 0) for f in files)
-        self._rail_cache[project_id] = (sig, out)
+            out = {"ready": False, "manifest_seal": None, "functions_enabled": [], "targets": {}, "reason": exc.code,
+                   "tampered": exc.code in ("AUDIT_FAILED", "ARCHIVE_TAMPERED", "ARCHIVE_STALE"), "detail": exc.detail}
+        self._rail_cache[project_id] = (self._rail_signature(pdir), out)
         return out
 
     # -- compile / download ---------------------------------------------------------------------------

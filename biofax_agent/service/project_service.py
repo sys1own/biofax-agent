@@ -32,6 +32,12 @@ from biofax_agent.schemas.errors import (
     PreflightRefusalError,
     RunConflictError,
 )
+from biofax_agent.service.archive_integrity import (
+    archive_dir,
+    archive_has_content,
+    bundle_archive_files,
+    verify_archive_dir,
+)
 from biofax_agent.service.audit import (
     BIOIR_FILE,
     LEDGER_SNAPSHOT_FILE,
@@ -230,8 +236,17 @@ class ProjectService:
                 meta = self._read_meta(p.name)
                 if meta is not None and (include_trashed or not meta.get("trashed", False)):
                     meta["simulator"] = self.sim.summary_for_rail(p.name, meta.get("status"))
+                    self._stamp_integrity(meta)
                     out.append(meta)
         return out
+
+    @staticmethod
+    def _stamp_integrity(meta: dict[str, Any], corrupt: str | None = None) -> None:
+        """`integrity: "TAMPERED"` (+ `integrity_error`) whenever a sealed artifact failed verification; absent otherwise."""
+        sim = meta.get("simulator") or {}
+        if corrupt or sim.get("tampered"):
+            meta["integrity"] = "TAMPERED"
+            meta["integrity_error"] = corrupt or f"{sim.get('reason')}: {sim.get('detail', '')}"
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
         meta = self._read_meta(project_id)
@@ -247,12 +262,20 @@ class ProjectService:
         meta["metabolic_spec_md"] = read("METABOLIC_SPEC.md")
         meta["progress_log_md"] = read("PROGRESS_LOG.md")
         res_p = pdir / "run_results.json"
+        corrupt: str | None = None
         if res_p.exists():
-            r = json.loads(res_p.read_text(encoding="utf-8"))
-            meta["results"] = {
-                k: r.get(k) for k in ("verdict", "cycles", "spent_usd", "cap_usd", "tokens", "product_flux", "mdf", "parity", "gates")
-            }
+            try:
+                r = json.loads(res_p.read_text(encoding="utf-8"))
+                if not isinstance(r, dict):
+                    raise ValueError("top-level JSON value is not an object")
+                meta["results"] = {
+                    k: r.get(k) for k in ("verdict", "cycles", "spent_usd", "cap_usd", "tokens", "product_flux", "mdf", "parity", "gates")
+                }
+            except (ValueError, OSError) as exc:  # corruption is tamper evidence: open the project (HTTP 200) and say so, trust stays closed
+                corrupt = f"run_results.json is unreadable ({type(exc).__name__}: {exc})"
+                meta["results"] = None
         meta["simulator"] = self.sim.summary_for_rail(project_id, meta.get("status"))
+        self._stamp_integrity(meta, corrupt)
         active = self.runs.active_run(project_id)
         if active:
             meta["active_run_id"] = active
@@ -529,12 +552,15 @@ class ProjectService:
     def _bioir(self, project_id: str) -> tuple[BioIR, dict[str, Any]]:
         pdir = self._project_dir(project_id)
         bp = pdir / BIOIR_FILE
-        res = self._results(project_id)
-        if not bp.exists() or res is None:
-            raise FileNotFoundError(
-                "No certified model exists for this project yet. Run the pipeline to a CERTIFIED_FEASIBLE verdict first."
-            )
-        return BioIR.model_validate(json.loads(bp.read_text(encoding="utf-8"))), res["lock"]
+        try:
+            res = self._results(project_id)
+            if not bp.exists() or res is None:
+                raise FileNotFoundError(
+                    "No certified model exists for this project yet. Run the pipeline to a CERTIFIED_FEASIBLE verdict first."
+                )
+            return BioIR.model_validate(json.loads(bp.read_text(encoding="utf-8"))), res["lock"]
+        except ValueError as exc:  # corrupted sealed JSON is tamper evidence (HTTP 409), not a malformed request
+            raise AuditFailedError(f"sealed model or run_results.json is unreadable ({type(exc).__name__}): {exc}", kind="tamper") from exc
 
     def generate_spec(self, project_id: str) -> dict[str, Any]:
         """Re-render the unsealed METABOLIC_SPEC.md from the last real run's results."""
@@ -672,6 +698,13 @@ class ProjectService:
                     zf.writestr(fname, _sanitize_text(fp.read_text(encoding="utf-8")))
             zf.writestr("pathway.sbml.xml", self._sbml_bytes(project_id))
             zf.writestr("simulator.py", self._sim_bytes(project_id, "python")[1])
+            if archive_has_content(archive_dir(pdir)):  # the sealed simulator archive travels byte-exact and re-audits offline
+                man_raw = json.loads((pdir / "run_manifest.json").read_text(encoding="utf-8"))
+                manifest, _ = verify_archive_dir(pdir, man_raw)
+                for member, data in bundle_archive_files(pdir, manifest):
+                    if member.endswith(".json") and _SECRET_PATTERN.search(data.decode("utf-8", "replace")):
+                        raise ValueError(f"LEAK_DETECTED: {member} contains a host path or credential pattern; bundle refused")
+                    zf.writestr(member, data)
         return buf.getvalue()
 
     # ------------------------------------------------------------------------- lifecycle (stop / resume / approve)

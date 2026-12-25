@@ -422,6 +422,33 @@ def sim_archive_seal(workspace: Path, packs: Path | None, force: bool) -> None:
                            "targets": {k: v.status for k, v in m.targets.items()}, "tier1_seconds": m.tier1_seconds}))
 
 
+@sim_archive.command("verify")
+@click.option("--project", "--workspace", "workspace", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)
+@click.option("--packs", type=click.Path(path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable verdict on stdout.")
+def sim_archive_verify(workspace: Path, packs: Path | None, as_json: bool) -> None:
+    """Verify the whole sim_archive/ (audit + BLAKE3 0x30-0x34) with the exact verifier `biofax audit` uses. Read-only.
+
+    Exit 0 verified; 6 tamper/stale/audit failure; 1 nothing to verify (not certified / no archive).
+    """
+    from biofax_agent.schemas.errors import ArchiveAdmissionError
+    from biofax_agent.service.sim_archive_service import verify_sim_archive_manifest
+
+    try:
+        manifest, _spec = verify_sim_archive_manifest(workspace, LiveConfig.resolve_packs_dir(packs))
+    except ArchiveAdmissionError as exc:
+        tamper = exc.code in ("AUDIT_FAILED", "ARCHIVE_TAMPERED", "ARCHIVE_STALE")
+        if as_json:
+            click.echo(json.dumps({"ok": False, "code": exc.code, "detail": exc.detail, "tamper": tamper}))
+        else:
+            click.echo(f"{exc.code}: {exc.detail}", err=True)
+        sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED if tamper else BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    out = {"ok": True, "manifest_seal": manifest.manifest_seal, "model_spec_seal": manifest.model_spec_seal, "verdict": manifest.verdict,
+           "targets": {k: v.status for k, v in manifest.targets.items()}}
+    click.echo(json.dumps(out) if as_json else "SIM ARCHIVE OK: " + " ".join(f"{k}={v}" for k, v in out["targets"].items()) + f" manifest={manifest.manifest_seal[:16]}")
+    sys.exit(int(BiofaxExitCode.CERTIFIED_OK))
+
+
 @sim_archive.command("run")
 @click.option("--project", "workspace", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)
 @click.option("--function", "function", default="probe", show_default=True, help="info|probe|sweep_1d|sweep_2d|sensitivity|bound_scan|trajectory|pareto_query")

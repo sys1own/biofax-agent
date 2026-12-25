@@ -45,3 +45,10 @@ def test_workbench_keeps_legacy_pareto_probe_dom_and_semantic_colours() -> None:
 
 def test_no_inline_style_attributes_in_generated_markup() -> None:
     assert not re.search(r"""style=["']""", JS), "inline style attributes would violate the strict CSP intent"
+
+
+def test_rail_renders_a_crimson_tampered_pill_and_never_sim_ready_for_tampered_projects() -> None:
+    assert 'p.integrity === "TAMPERED"' in APP and "p.simulator.tampered" in APP
+    assert 'pill.textContent = tampered ? "TAMPERED"' in APP
+    assert "!tampered && p.simulator && p.simulator.ready === true" in APP  # SIM READY is unreachable for a tampered card
+    assert ".verdict-pill.tampered" in CSS and "--verdict-err-bg" in CSS.split(".verdict-pill.tampered")[1][:200]

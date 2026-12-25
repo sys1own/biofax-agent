@@ -9,7 +9,8 @@ from typing import Any
 from biofax_agent.data_packs.verifier import verify_data_packs_lock
 from biofax_agent.docs_writer.pathway_dossier import verify_pathway_dossier
 from biofax_agent.schemas.bioir import BioIR
-from biofax_agent.schemas.errors import SealingError
+from biofax_agent.schemas.errors import ArchiveAdmissionError, SealingError
+from biofax_agent.service.archive_integrity import archive_dir, archive_has_content, verify_archive_dir
 from biofax_agent.storage.hash_chain import HashChain, HashChainEntry
 from biofax_agent.storage.manifest import RunManifest
 from biofax_agent.storage.sealing import SealTag, seal_bytes, seal_jcs
@@ -73,8 +74,10 @@ def _load_ledger(pdir: Path) -> tuple[list[dict[str, Any]], tuple[Any, str] | No
 
 
 
-def audit_workspace(workspace: str | Path, packs_dir: str | Path | None = None) -> dict[str, Any]:
-    """Verify billing hash chain, BLAKE3 0x16 dossier, manifest seal, run_results seal, BioIR seal, INIT_LOCK and data packs.
+def audit_workspace(workspace: str | Path, packs_dir: str | Path | None = None, *, check_archive: bool = True) -> dict[str, Any]:
+    """Verify billing hash chain, BLAKE3 0x16 dossier, manifest seal, run_results seal, BioIR seal, INIT_LOCK, data packs and,
+    whenever `sim_archive/` exists, the whole verified-simulator archive (BLAKE3 0x30-0x34, code ARCHIVE_TAMPERED/ARCHIVE_STALE).
+    `check_archive=False` is used only by archive admission itself (which verifies the archive separately).
 
     Works on a live workspace (state.db) and on an unzipped audit bundle (ledger_snapshot.json). Fully offline. `ok` is True only
     if every check passes. `kind` separates a *missing* sealed artifact ("missing") from a cryptographic *tamper* ("tamper").
@@ -160,14 +163,26 @@ def audit_workspace(workspace: str | Path, packs_dir: str | Path | None = None) 
         if not checks["data_packs_ok"]:
             detail.append("DATA_PACKS.lock does not match the manifest or fails BLAKE3 verification")
 
+    archive_code: str | None = None
+    arch = archive_dir(pdir)
+    if check_archive and arch.exists() and archive_has_content(arch):
+        try:
+            verify_archive_dir(pdir, man_raw)
+            checks["sim_archive_ok"] = True
+        except ArchiveAdmissionError as exc:
+            checks["sim_archive_ok"] = False
+            archive_code = exc.code
+            detail.append(f"sim_archive: {exc.code}: {exc.detail}")
+
     ok = all(bool(v) for v in checks.values())
     return {
         "ok": ok,
+        **({"archive_code": archive_code} if archive_code else {}),
         "exit_code": 0 if ok else 6,
         "kind": "ok" if ok else "tamper",
         **checks,
         "ledger_source": src,
         "dossier_seal": dos_res if ok_dos else None,
         "verdict": man_raw.get("verdict"),
-        "detail": "ok" if ok else "TAMPER DETECTED: " + "; ".join(detail),
+        "detail": "ok" if ok else "; ".join(detail),
     }

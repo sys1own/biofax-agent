@@ -550,19 +550,22 @@ async function refreshProjects() {
     idSpan.className = "proj-id";
     idSpan.textContent = `@project:${p.project_id}`;
 
+    // a project whose sealed artifacts fail verification is never shown as certified or simulator-ready (fail closed)
+    const tampered = p.integrity === "TAMPERED" || Boolean(p.simulator && p.simulator.tampered);
     const pill = document.createElement("span");
-    pill.className = `verdict-pill ${verdictClass(p.status)}`;
-    pill.textContent = p.status || "PENDING";
+    pill.className = tampered ? "verdict-pill tampered" : `verdict-pill ${verdictClass(p.status)}`;
+    pill.textContent = tampered ? "TAMPERED" : p.status || "PENDING";
+    if (tampered) pill.title = `Integrity check failed (${p.status || "unknown status"}): ${p.integrity_error || (p.simulator && p.simulator.detail) || "sealed artifact mismatch"}`;
 
     meta.append(strong, idSpan, pill);
-    if (String(p.status || "").includes("CERTIFIED")) {
+    if (!tampered && String(p.status || "").includes("CERTIFIED")) {
       const scope = document.createElement("span");
       scope.className = "scope-tag";
       scope.textContent = "PATHWAY-ONLY";
       scope.title = "The pathway block is certified; the host chassis is represented by its sealed energy/cofactor pack only (genome-scale presence unchecked).";
       meta.appendChild(scope);
     }
-    if (p.simulator && p.simulator.ready === true) {
+    if (!tampered && p.simulator && p.simulator.ready === true) {
       const sp = document.createElement("span");
       sp.className = "sim-pill mono";
       sp.textContent = "SIM READY";
