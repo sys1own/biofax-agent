@@ -844,9 +844,21 @@ class ProjectService:
                 raise FileNotFoundError(
                     "No certified model exists for this project yet. Run the pipeline to a CERTIFIED_FEASIBLE verdict first."
                 )
-            return BioIR.model_validate(json.loads(bp.read_text(encoding="utf-8"))), res["lock"]
+            bioir = BioIR.model_validate(json.loads(bp.read_text(encoding="utf-8")))
+            lock = res["lock"]
         except ValueError as exc:  # corrupted sealed JSON is tamper evidence (HTTP 409), not a malformed request
             raise AuditFailedError(f"sealed model or run_results.json is unreadable ({type(exc).__name__}): {exc}", kind="tamper") from exc
+        # a certified model is never trusted on file existence + verdict alone: its BLAKE3 0x01 seal must recompute and match the
+        # seal recorded in the sealed run manifest (a ~1 ms direct check, no cache), so an edited model can never be probed or exported
+        recomputed = seal_jcs(SealTag.BIOIR, bioir.model_dump(mode="json", exclude={"bioir_seal"}))
+        sealed = None
+        try:
+            sealed = json.loads((pdir / "run_manifest.json").read_text(encoding="utf-8")).get("bioir_seal")
+        except (OSError, ValueError, AttributeError):
+            pass  # an unreadable manifest is reported by the clean-audit gate that every caller runs next
+        if recomputed != bioir.bioir_seal or (sealed is not None and sealed != recomputed):
+            raise AuditFailedError("model/bioir.json does not match its BLAKE3 BioIR seal (0x01); the sealed model was modified", kind="tamper")
+        return bioir, lock
 
     def generate_spec(self, project_id: str) -> dict[str, Any]:
         """Re-render the unsealed METABOLIC_SPEC.md from the last real run's results."""
@@ -859,6 +871,7 @@ class ProjectService:
         res = self._results(project_id)
         if res is None:
             raise FileNotFoundError("No completed run for this project; the spec is derived from real run findings only.")
+        self._require_clean_audit(project_id)  # never render a spec from tampered run findings
         out = write_metabolic_spec(
             workspace=self._project_dir(project_id),
             run_id=res["run_id"],
@@ -886,6 +899,7 @@ class ProjectService:
         params = dict(params)
         hardware = params.pop("hardware", None)
         bioir, lock = self._bioir(project_id)
+        self._require_clean_audit(project_id)  # fail closed (HTTP 409) on any tampered / incomplete sealed file, exactly like the exports
         out = run_model_probe(bioir.model_dump(mode="json"), lock, params)
         pdir = self._project_dir(project_id)
         ir_p = pdir / "model" / "hybrid_ir.json"
@@ -1184,8 +1198,13 @@ class ProjectService:
         if meta is None:
             raise FileNotFoundError(f"Project not found: {project_id}")
         pdir = self._project_dir(project_id)
+        if any((pdir / f).exists() for f in (RESULTS_FILE, "run_manifest.json", "PATHWAY_DOSSIER.md")):
+            self._require_clean_audit(project_id)  # sealed artifacts exist: answer only from a workspace that re-audits clean (HTTP 409)
         q = question.lower()
-        res = self._results(project_id) or {}
+        try:
+            res = self._results(project_id) or {}
+        except ValueError as exc:
+            raise AuditFailedError(f"run_results.json is unreadable ({type(exc).__name__}): {exc}", kind="tamper") from exc
         dossier = (pdir / "PATHWAY_DOSSIER.md").read_text(encoding="utf-8") if (pdir / "PATHWAY_DOSSIER.md").exists() else ""
         answer: dict[str, Any] = {"status": meta.get("status"), "verdict": res.get("verdict"), "cycles": res.get("cycles"),
                                   "spent_usd": res.get("spent_usd", meta.get("spent_usd", 0.0))}

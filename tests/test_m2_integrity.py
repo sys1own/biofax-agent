@@ -160,3 +160,52 @@ def test_rail_cache_key_sees_wal_and_data_pack_changes(ws: dict[str, Any]) -> No
     sig1 = sim._rail_signature(ws["pdir"])  # noqa: SLF001
     names = [t[0] for t in sig1]
     assert "state.db-wal" in names and "DATA_PACKS.lock" in names
+
+
+# R-01: the zero-token read paths (`/probe`, `ask`, `/spec`) fail closed on a tampered workspace exactly like the exports
+R01_SEALED = [
+    "model/bioir.json", "PATHWAY_DOSSIER.md", "run_results.json", "run_manifest.json",
+    "sim_archive/SIM_ARCHIVE_MANIFEST.json", "sim_archive/sim_python.zip", "sim_archive/model_spec.json",
+]
+
+
+def test_clean_workspace_probe_ask_and_spec_still_work(ws: dict[str, Any]) -> None:
+    c, pid = ws["client"], ws["pid"]
+    assert c.post(f"/api/v1/projects/{pid}/probe", json={}).status_code == 200
+    r = c.post("/api/v1/intents", json={"mode": "ask", "directive": f"@project:{pid} what are the verified facts?"})
+    assert r.status_code == 200 and r.json()["cost_usd"] == 0.0
+    assert c.post(f"/api/v1/projects/{pid}/spec").status_code == 200
+
+
+@pytest.mark.parametrize("name", R01_SEALED)
+def test_r01_one_byte_flip_fails_probe_ask_and_spec_closed(ws: dict[str, Any], name: str) -> None:
+    c, pid, pdir = ws["client"], ws["pid"], ws["pdir"]
+    flip_one_byte(pdir / name)
+    probe = c.post(f"/api/v1/projects/{pid}/probe", json={})
+    assert probe.status_code == 409, (name, probe.status_code, probe.text)
+    assert probe.json()["error"] == "AUDIT_FAILED" and "v_prod_max" not in probe.text  # never a computed FBA answer
+    ask = c.post("/api/v1/intents", json={"mode": "ask", "directive": f"@project:{pid} cost"})
+    assert ask.status_code == 409 and ask.json()["error"] == "AUDIT_FAILED", (name, ask.text)
+    assert c.post(f"/api/v1/projects/{pid}/spec").status_code == 409, name
+    assert c.get(f"/api/v1/projects/{pid}/export/sbml").status_code == 409
+
+
+def test_r01_edited_but_well_formed_model_is_caught_by_the_bioir_seal(ws: dict[str, Any]) -> None:
+    """A syntactically and schema valid edit (an INIT_LOCK obligation value) must not be probed: `_bioir` recomputes the 0x01 seal itself."""
+    c, pid, pdir = ws["client"], ws["pid"], ws["pdir"]
+    bp = pdir / "model" / "bioir.json"
+    doc = json.loads(bp.read_text(encoding="utf-8"))
+    ob = next(o for o in doc["body"]["obligations"] if o["key"] == "uptake_max")
+    ob["value"] = "11.0"
+    bp.write_text(json.dumps(doc), encoding="utf-8")
+    r = c.post(f"/api/v1/projects/{pid}/probe", json={})
+    assert r.status_code == 409 and r.json()["error"] == "AUDIT_FAILED" and "v_prod_max" not in r.text, r.text
+    assert "BioIR seal" in r.json()["detail"]
+
+
+def test_r01_incomplete_workspace_with_no_sealed_files_still_answers_ask(ws: dict[str, Any]) -> None:
+    """A draft project (no sealed artifacts yet) is not 'tampered': ask keeps answering from what exists."""
+    c = ws["client"]
+    d = c.post("/api/v1/projects", json={"name": "d", "chassis_profile": "ecoli_iML1515", "directive": "anaerobic glucose to ethanol"}).json()
+    r = c.post("/api/v1/intents", json={"mode": "ask", "directive": f"@project:{d['project_id']} status"})
+    assert r.status_code == 200, r.text
