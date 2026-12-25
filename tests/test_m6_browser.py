@@ -294,9 +294,136 @@ def test_new_run_with_bounds_fills_the_plan_form_from_one_structured_object(pg: 
     pg.page.wait_for_selector("#sim-guardrail:not([hidden])")
     assert "OUT_OF_CERTIFIED_DOMAIN" in pg.page.locator("#sim-guardrail").inner_text()
     pg.page.click("#sim-new-run")
-    assert pg.page.locator("#feedstock-input").input_value() == "D-Glucose (12.5 mmol/gDW/h)"
+    assert pg.page.locator("#feedstock-input").input_value() == "D-Glucose"
+    assert pg.page.locator("#uptake-max").input_value() == "12.5"  # one typed, unit-labelled input; never a string-patched label
     assert pg.page.locator("#mu-min").input_value() == "0.2"
+    assert pg.page.locator("#plan-review-card").is_hidden()  # a plan reviewed for the old bounds never survives a prefill
     pg.page.fill("#probe-glc", "1e-7")  # an exponent-notation explored value never reaches the feedstock text
     pg.page.click("#run-probe-btn")
     pg.page.wait_for_selector("#probe-readout > *")
-    assert "e-" not in pg.page.locator("#feedstock-input").input_value()
+    assert "e-" not in pg.page.locator("#uptake-max").input_value()
+
+
+# ----------------------------------------------------------------------------------------------- task composer
+def _mock_plan(**over: Any) -> dict[str, Any]:
+    prov = {k: {"requested": v, "proposed": v, "origin": "USER"} for k, v in
+            {"feedstock": "D-Glucose", "feedstock_uptake_max": 10, "target_product": "Ethanol (CHEBI:16236)", "aeration_regime": "anaerobic_batch", "mu_min": 0.2, "prod_min": 1}.items()}
+    plan = {
+        "status": "PLAN_READY", "plan_started_run": False, "requires_assumption_approval": True, "assumptions_digest": "a" * 64,
+        "planner_cost_usd": 0.0001, "planner_notes": "scripted", "kept_user_values": [], "field_provenance": prov,
+        "fields": {"feedstock_name": "D-Glucose", "feedstock_uptake_max": 10, "target_product": "Ethanol (CHEBI:16236)", "aeration_regime": "anaerobic_batch",
+                   "physiological_constraints": {"mu_min": 0.2, "min_product_flux": 1.0}},
+        "assumptions_ledger": [
+            {"key": "mu_min_per_h", "value_jcs": "0.2", "source_tier": "USER_LOCKED", "unit": "1/h", "rationale": "user value"},
+            {"key": "delta_g0_prime_kj_mol", "value_jcs": "per-reaction", "source_tier": "LLM_INFERRED", "rationale": "proposed during the run"},
+        ],
+    }
+    plan.update(over)
+    return plan
+
+
+def test_composer_has_no_autofill_and_validates_inline_without_any_request(pg: Page) -> None:
+    p = pg.page
+    assert "auto-fill" not in p.content().lower() and "autofill" not in p.content().lower()
+    assert p.locator("#autofill-run-btn").count() == 0
+    assert p.locator("#run-verification-btn").inner_text().strip() == "Run Verification"
+    assert p.locator("#plan-flash-btn").inner_text().strip() == "Plan with Flash"
+    posts: list[str] = []
+    p.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
+    p.fill("#directive-input", "")
+    p.click("#run-verification-btn")
+    assert "directive" in p.locator("#directive-error").inner_text().lower()
+    p.fill("#directive-input", "ok directive")
+    p.fill("#uptake-max", "-5")
+    p.click("#run-verification-btn")
+    assert p.locator('[data-error-for="uptake-max"]').is_visible()
+    p.fill("#uptake-max", "10")
+    p.fill("#directive-input", "y" * 8001)  # the textarea itself caps typing/pasting at the server limit, so 8001 can never be submitted
+    assert p.locator("#directive-counter").inner_text().replace(" ", "") == "8000/8000"
+    p.fill("#directive-input", "bad\x07control")
+    p.click("#plan-flash-btn")
+    assert "control" in p.locator("#directive-error").inner_text().lower()
+    assert [u for u in posts if "/api/v1/" in u] == []  # every refusal happened client-side: nothing sent, $0.00
+
+
+def test_chassis_switch_adapts_mu_min_and_never_leaks_a_growth_floor(pg: Page) -> None:
+    p = pg.page
+    sel = p.locator("#chassis-select")
+    assert p.locator("#mu-min").input_value() == "0.2"
+    sel.select_option("cell_free_ecoli")
+    until(lambda: p.locator("#mu-min").is_disabled(), what="growth-free chassis disables mu_min")
+    assert p.locator("#mu-min").input_value() == "0" and "growth" in p.locator("#chassis-hint").inner_text().lower()
+    sel.select_option("yeast_Yeast9")
+    assert p.locator("#mu-min").is_disabled()
+    sel.select_option("ecoli_iML1515")
+    until(lambda: not p.locator("#mu-min").is_disabled(), what="growth chassis re-enables mu_min")
+    assert p.locator("#mu-min").input_value() == "0.2"
+    assert p.locator("#chassis-select").count() == 1  # a single chassis selector drives the composer
+
+
+def test_hybrid_toggle_discloses_progressively_and_all_five_domains_are_selectable(pg: Page) -> None:
+    p = pg.page
+    assert p.locator("#hybrid-panel").is_hidden()
+    p.locator(".hybrid-switch").click()
+    assert p.locator("#hybrid-panel").is_visible()
+    opts = p.locator("#hybrid-domain-select option").evaluate_all("els => els.map(e => e.value).filter(Boolean)")
+    assert len(set(opts)) == 5
+    p.locator(".hybrid-switch").click()
+    assert p.locator("#hybrid-panel").is_hidden()
+
+
+def test_plan_review_never_starts_a_run_and_any_edit_clears_the_approval(pg: Page, server: dict[str, Any]) -> None:
+    p = pg.page
+    posts: list[str] = []
+    p.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
+    p.route("**/api/v1/plan", lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(_mock_plan())))
+    p.click("#plan-flash-btn")
+    p.locator("#plan-review-card").wait_for()
+    assert p.locator("#plan-approve-btn").inner_text().strip() == "Approve Assumptions & Run"
+    assert not p.locator("#plan-approve-btn").is_disabled()
+    assert not any(u.endswith("/runs") or u.endswith("/projects") for u in posts)  # planning is advice only
+    assert p.locator("#plan-ledger-list li.tier-llm").count() == 1
+    for field, value in (("#uptake-max", "11"), ("#mu-min", "0.25"), ("#prod-min", "2"), ("#target-product", "Acetate"), ("#budget-cap", "0.5"), ("#feedstock-input", "Fructose"), ("#directive-input", "different task")):
+        p.click("#plan-apply-btn")
+        assert not p.locator("#plan-approve-btn").is_disabled(), field  # restored plan values re-arm the exact reviewed digest
+        p.fill(field, value)
+        assert p.locator("#plan-stale-banner").is_visible() and p.locator("#plan-approve-btn").is_disabled(), field
+    p.locator("#chassis-select").select_option("cell_free_ecoli")
+    assert p.locator("#plan-approve-btn").is_disabled()
+    p.click("#plan-cancel-btn")
+    assert p.locator("#plan-review-card").is_hidden()
+    assert not any(u.endswith("/runs") or u.endswith("/projects") for u in posts)
+
+
+def test_run_verification_sends_no_digest_and_discards_an_open_plan(pg: Page) -> None:
+    p = pg.page
+    sent: list[dict[str, Any]] = []
+    p.route("**/api/v1/plan", lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(_mock_plan())))
+
+    def fake(route: Any) -> None:
+        sent.append({"url": route.request.url, "body": route.request.post_data_json})
+        route.fulfill(status=400, content_type="application/json", body=json.dumps({"error": "BAD_REQUEST", "detail": "stopped by the test"}))
+
+    p.route("**/api/v1/projects", lambda route: fake(route) if route.request.method == "POST" else route.continue_())
+    p.click("#plan-flash-btn")
+    p.locator("#plan-review-card").wait_for()
+    p.click("#run-verification-btn")
+    until(lambda: bool(sent), what="project POST")
+    assert "assumptions_digest" not in sent[0]["body"] and sent[0]["body"]["prod_min"] == 1
+    assert p.locator("#plan-review-card").is_hidden()
+    pg.errors[:] = [e for e in pg.errors if "400 (Bad Request)" not in e]  # the deliberately refused request is the only expected console line
+
+
+def test_parent_pill_surfaces_project_context_and_is_dismissible(pg: Page, server: dict[str, Any]) -> None:
+    p = pg.page
+    ids = server["ids"]
+    assert p.locator("#parent-pill").is_hidden()
+    p.fill("#directive-input", f"@project:{ids['ecoli']} why was this certified?")
+    assert p.locator("#parent-pill").is_visible() and ids["ecoli"] in p.locator("#parent-pill-id").inner_text()
+    assert p.locator("#parent-pill-mode").inner_text().strip() == "ITERATE"
+    p.click('.seg-btn[data-mode="Ask"]')
+    assert p.locator("#parent-pill-mode").inner_text().strip() == "ASK"
+    assert "$0.00" in p.locator("#run-verification-btn").inner_text() and p.locator("#plan-flash-btn").is_disabled()
+    p.click("#parent-pill-clear")
+    assert p.locator("#parent-pill").is_hidden() and "@project" not in p.locator("#directive-input").input_value()
+    assert p.locator("#run-verification-btn").inner_text().strip() == "Run Verification" and not p.locator("#plan-flash-btn").is_disabled()

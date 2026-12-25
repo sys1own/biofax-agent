@@ -15,6 +15,8 @@ const state = {
   lastStage: null,
   runStartMs: 0,
   planDigest: null,
+  plan: null,
+  applying: false,
   awaiting: null,
   probePoint: null,
   paretoPoints: [],
@@ -283,6 +285,7 @@ const GROUP_TITLES = {
 
 function assumptionLine(a) {
   const li = document.createElement("li");
+  if (a.source_tier === "LLM_INFERRED") li.classList.add("tier-llm");
   const code = document.createElement("code");
   code.textContent = a.key;
   const val = a.value_jcs ?? a.value;
@@ -293,13 +296,20 @@ function assumptionLine(a) {
     rng.textContent = ` range ${a.lo} to ${a.hi}`;
     li.appendChild(rng);
   }
+  if (a.rationale) {
+    const why = document.createElement("span");
+    why.className = "prior-range";
+    why.textContent = ` \u2014 ${a.rationale}`;
+    li.appendChild(why);
+  }
   return li;
 }
 
 // One flat list for a pure metabolic ledger (unchanged); grouped Amber sections only when the ledger carries hybrid groups.
-function renderAssumptionItems(items) {
-  const ul = byId("assumptions-list");
-  const groups = byId("assumptions-groups");
+// `ids` selects the target containers: the in-run pause card (default) or the Plan Review card.
+function renderAssumptionItems(items, ids = { list: "assumptions-list", groups: "assumptions-groups" }) {
+  const ul = byId(ids.list);
+  const groups = byId(ids.groups);
   ul.innerHTML = "";
   groups.innerHTML = "";
   const grouped = (items || []).some((a) => a.group);
@@ -637,24 +647,44 @@ async function loadCapabilities() {
     .map((p) => `<option value="${p}">${p}</option>`)
     .join("");
   sel.addEventListener("change", applyChassisCapability);
+  const dflt = ((caps.composer || {}).defaults) || {};
+  if (dflt.budget_cap_usd != null) byId("budget-cap").value = String(dflt.budget_cap_usd);
   applyChassisCapability();
 }
 
-// Per-chassis capability (from the sealed packs): no growth model => mu_min is fixed at 0 and the field is disabled.
+// Per-chassis capability (from the sealed packs): no growth model => mu_min is fixed at 0 and the field is disabled. The top-bar
+// selector is the ONLY chassis control; the composer shows a quiet hint that always mirrors it.
+function renderChassisHint(name, cap) {
+  const el = byId("chassis-hint");
+  if (!el) return;
+  const scope = cap.certification_scope === "HOST_GEM" ? "certified against the host genome-scale model" : "pathway-only certification (host model presence is not checked)";
+  el.textContent = cap.has_growth_model === false
+    ? `${name} \u00B7 ${scope} \u00B7 no sealed growth-associated ATP model, so \u03BCmin is fixed at 0.`
+    : `${name} \u00B7 ${scope} \u00B7 growth-coupled: \u03BCmin defaults to ${cap.default_mu_min ?? 0.2} h\u207B\u00B9.`;
+}
+
 function applyChassisCapability() {
-  const name = document.getElementById("chassis-select").value;
+  const name = byId("chassis-select").value;
   const cap = ((state.caps || {}).chassis_capabilities || {})[name] || {};
-  const mu = document.getElementById("mu-min");
+  const mu = byId("mu-min");
   if (!mu) return;
+  state.applying = true;
   if (cap.has_growth_model === false) {
+    if (!mu.disabled) mu.dataset.stash = mu.value;
     mu.value = "0";
     mu.disabled = true;
     mu.title = `${name} has no sealed growth-associated ATP model: mu_min is fixed at 0.`;
   } else {
+    const wasFixed = mu.disabled;
     mu.disabled = false;
     mu.title = "";
-    if (cap.default_mu_min != null && !mu.dataset.touched) mu.value = String(cap.default_mu_min);
+    if (wasFixed) mu.value = mu.dataset.stash || String(cap.default_mu_min ?? 0.2);
+    else if (cap.default_mu_min != null && !mu.dataset.touched) mu.value = String(cap.default_mu_min);
   }
+  state.applying = false;
+  setFieldError("mu-min", "");
+  renderChassisHint(name, cap);
+  onComposerEdit("The chassis profile changed");
 }
 
 async function refreshProjects() {
@@ -733,7 +763,7 @@ async function selectProject(projectId, opts = {}) {
     // when THIS project is the one awaiting approval)
     hideAssumptionsCard();
     state.awaiting = null;
-    state.planDigest = null;
+    discardPlan();
     if (window.SimWB) SimWB.beginSwitch(projectId); // blank the Workbench NOW; the previous project's plots must not linger while this one loads
   }
   const proj = await api(`/api/v1/projects/${projectId}`);
@@ -767,6 +797,7 @@ async function selectProject(projectId, opts = {}) {
   if (window.SimWB) await SimWB.load(projectId, proj);
   await runAudit();
   await refreshProjects();
+  updateParentPill();
 }
 
 async function runAudit() {
@@ -921,29 +952,112 @@ async function handleSlashCommand(raw) {
   }
 }
 
+// ---------------------------------------------------------------------------------------- task composer
+// One structured reading of the composer (units: uptake and product flux in mmol/gDW/h, mu_min in 1/h, budget in USD). Number inputs
+// that are empty or not numeric read as NaN and are rejected by validateComposer, never silently replaced by a default.
+const COMPOSER_FIELDS = ["directive-input", "feedstock-input", "uptake-max", "target-product", "aeration-regime", "mu-min", "prod-min", "budget-cap"];
+const FALLBACK_LIMITS = { directive_max_chars: 8000, name_max_chars: 120, uptake_max: [0, 1000], mu_min: [0, 10], prod_min: [0, 1000] };
+const CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const PROJECT_TAG_RE = /@project:([A-Za-z0-9_]+)/g;
+
+function composerLimits() {
+  return { ...FALLBACK_LIMITS, ...(((state.caps || {}).composer || {}).limits || {}) };
+}
+
+function readComposer() {
+  const num = (id) => byId(id).valueAsNumber;
+  return {
+    name: byId("proj-name").value,
+    chassis: byId("chassis-select").value,
+    directive: byId("directive-input").value,
+    aeration: byId("aeration-regime").value,
+    feedstockName: byId("feedstock-input").value.trim(),
+    uptake: num("uptake-max"),
+    target: byId("target-product").value.trim(),
+    mu: num("mu-min"),
+    prodMin: num("prod-min"),
+    budget: num("budget-cap"),
+  };
+}
+
+function feedstockText(c) {
+  return `${c.feedstockName} (${plainDecimal(c.uptake)} mmol/gDW/h)`;
+}
+
+function setFieldError(id, message) {
+  const el = byId(id);
+  const slot = id === "directive-input" ? byId("directive-error") : document.querySelector(`[data-error-for="${id}"]`);
+  if (el) el.classList.toggle("invalid", Boolean(message));
+  if (el) el.setAttribute("aria-invalid", message ? "true" : "false");
+  if (slot) {
+    slot.textContent = message || "";
+    slot.hidden = !message;
+  }
+}
+
+// Mirrors the server checks (validate_directive and the numeric ranges); a failure here sends nothing and spends nothing.
+function validateComposer() {
+  const c = readComposer();
+  const lim = composerLimits();
+  const errors = {};
+  const d = c.directive.trim();
+  const tagless = d.replace(PROJECT_TAG_RE, "").trim();
+  if (!d) errors["directive-input"] = `A task directive is required (1 to ${lim.directive_max_chars} characters).`;
+  else if (c.directive.length > lim.directive_max_chars) errors["directive-input"] = `The directive is too long (${c.directive.length} of ${lim.directive_max_chars} characters).`;
+  else if (CONTROL_RE.test(c.directive)) errors["directive-input"] = "The directive contains control characters; remove them and retry.";
+  else if (!tagless && !/@project:/.test(d)) errors["directive-input"] = "A task directive is required.";
+  if (c.name.length > lim.name_max_chars) errors["proj-name"] = `The project name is too long (maximum ${lim.name_max_chars}).`;
+  if (!c.feedstockName) errors["feedstock-input"] = "Name a feedstock (for example D-Glucose).";
+  if (!c.target) errors["target-product"] = "Name a target product (for example Ethanol (CHEBI:16236)).";
+  const range = (id, v, lo, hi, loOpen, label, unit) => {
+    if (!Number.isFinite(v)) errors[id] = `${label} must be a number.`;
+    else if (v < lo || v > hi || (loOpen && v === lo)) errors[id] = `${label} must be ${loOpen ? "greater than" : "at least"} ${lo} and at most ${hi}${unit}.`;
+  };
+  range("uptake-max", c.uptake, lim.uptake_max[0], lim.uptake_max[1], true, "The uptake ceiling", " mmol/gDW/h");
+  const noGrowth = (((state.caps || {}).chassis_capabilities || {})[c.chassis] || {}).has_growth_model === false;
+  if (!noGrowth) range("mu-min", c.mu, lim.mu_min[0], lim.mu_min[1], false, "Minimum growth", " 1/h");
+  range("prod-min", c.prodMin, lim.prod_min[0], lim.prod_min[1], false, "The minimum product flux", " mmol/gDW/h");
+  const ceiling = Number((state.caps || {}).max_run_usd) || Infinity;
+  if (!Number.isFinite(c.budget) || c.budget <= 0) errors["budget-cap"] = "The budget cap must be a positive number of USD.";
+  else if (c.budget > ceiling) errors["budget-cap"] = `The budget cap exceeds this server's ceiling of ${ceiling} USD.`;
+  if (state.hybrid.enabled) {
+    const info = hybridDomainInfo(byId("hybrid-domain-select").value);
+    const raw = byId("hybrid-limit-input").value.trim();
+    if (raw !== "") {
+      const lv = Number(raw);
+      if (!Number.isFinite(lv)) errors["hybrid-limit-input"] = "The hardware limit must be a number.";
+      else if (info && info.limit_comparator === "<=" && lv <= 0) errors["hybrid-limit-input"] = "An upper hardware limit must be greater than 0.";
+    }
+  }
+  for (const id of [...COMPOSER_FIELDS, "proj-name", "hybrid-limit-input"]) setFieldError(id, errors[id] || "");
+  const first = Object.keys(errors)[0];
+  if (first) byId(first).focus();
+  return { ok: !first, errors, values: c };
+}
+
+function clearFieldErrors(id) {
+  setFieldError(id, "");
+}
+
 function specFromForm() {
+  const c = readComposer();
   const spec = {
-    name: document.getElementById("proj-name").value,
-    chassis_profile: document.getElementById("chassis-select").value,
-    directive: document.getElementById("directive-input").value,
-    aeration_regime: document.getElementById("aeration-regime").value,
-    feedstock: document.getElementById("feedstock-input").value,
-    target_product: document.getElementById("target-product").value,
-    mu_min: readMuMin(),
+    name: c.name,
+    chassis_profile: c.chassis,
+    directive: c.directive,
+    aeration_regime: c.aeration,
+    feedstock: feedstockText(c),
+    target_product: c.target,
+    mu_min: c.mu,
+    prod_min: c.prodMin,
   };
   return withHybridFields(spec);
 }
 
 function readMuMin() {
-  const v = parseFloat(document.getElementById("mu-min").value);
+  const v = byId("mu-min").valueAsNumber;
   return Number.isFinite(v) ? v : 0.2;
 }
-
-// One structured operating-bounds object ({feedstock_name, glucose_uptake, mu_min}) is the single path between the Plan form and the
-// Simulator Workbench's "Start New Verification Run with These Bounds": the form is parsed into it and written from it, never
-// string-patched, so an explored value can never reach Plan with Flash as exponent notation or a half-edited feedstock label.
-const FEED_RE = /^\s*(.*?)\s*\(\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(?:mmol\s*\/\s*gDW\s*\/\s*h)?\s*\)\s*$/;
-const BOUNDS_LIMITS = { glucose_uptake: [0, 1000], mu_min: [0, 10] };
 
 function plainDecimal(x) {
   // shortest plain-decimal text of a finite number (no exponent), at most 6 significant digits
@@ -953,31 +1067,25 @@ function plainDecimal(x) {
   return t.toFixed(12).replace(/0+$/, "").replace(/\.$/, "");
 }
 
-function readPlanBounds() {
-  const raw = document.getElementById("feedstock-input").value;
-  const m = FEED_RE.exec(raw);
-  const name = (m ? m[1] : raw.replace(/\(.*$/, "")).trim() || "D-Glucose";
-  return { feedstock_name: name, glucose_uptake: m ? Number(m[2]) : null, mu_min: readMuMin() };
-}
-
-function planFeedstockText(b) {
-  return b.glucose_uptake == null ? b.feedstock_name : `${b.feedstock_name} (${plainDecimal(b.glucose_uptake)} mmol/gDW/h)`;
-}
+// The Simulator Workbench's "Start New Verification Run with These Bounds" and any other prefill go through ONE structured object
+// ({glucose_uptake, mu_min}); the values are written into the typed inputs (never string-patched), a plan reviewed for the old
+// values is discarded, and nothing is started.
+const BOUNDS_LIMITS = { glucose_uptake: [0, 1000], mu_min: [0, 10] };
 
 function applyPlanBounds(bounds, source) {
-  const cur = readPlanBounds();
-  const next = { feedstock_name: cur.feedstock_name, glucose_uptake: Number(bounds.glucose_uptake), mu_min: Number(bounds.mu_min) };
+  const cur = readComposer();
+  const next = { feedstock_name: cur.feedstockName, glucose_uptake: Number(bounds.glucose_uptake), mu_min: Number(bounds.mu_min) };
   for (const k of ["glucose_uptake", "mu_min"]) {
     const [lo, hi] = BOUNDS_LIMITS[k];
     if (!Number.isFinite(next[k]) || next[k] < lo || next[k] > hi) return { ok: false, message: `${k} must be a finite number between ${lo} and ${hi}` };
   }
-  document.getElementById("feedstock-input").value = planFeedstockText(next);
-  const muEl = document.getElementById("mu-min");
-  muEl.value = plainDecimal(next.mu_min);
+  if (next.glucose_uptake <= 0) return { ok: false, message: "glucose_uptake must be greater than 0" };
+  byId("uptake-max").value = plainDecimal(next.glucose_uptake);
+  const muEl = byId("mu-min");
+  if (!muEl.disabled) muEl.value = plainDecimal(next.mu_min);
   muEl.dataset.touched = "1";
-  // a ledger reviewed for the old bounds no longer matches the form: drop it (the server would refuse the digest anyway)
-  state.planDigest = null;
-  if (!state.awaiting) document.getElementById("assumptions-card").hidden = true;
+  for (const id of ["uptake-max", "mu-min"]) setFieldError(id, "");
+  discardPlan(false); // a ledger reviewed for the old bounds no longer matches the form; the server would refuse the digest anyway
   state.planBounds = { ...next, source: source || "form" };
   return { ok: true, bounds: next };
 }
@@ -1019,9 +1127,8 @@ function withHybridFields(body, forPlan = false) {
 function invalidateHybridPlan() {
   state.hybrid.plan = null;
   state.hybrid.overrides = {};
-  state.planDigest = null;
-  if (!state.awaiting) hideAssumptionsCard();
   renderHybridPortPreview(null);
+  onComposerEdit("The hybrid coupling settings changed", true);
 }
 
 function renderHybridPanel() {
@@ -1281,8 +1388,168 @@ async function reattachActiveRun() {
   }
 }
 
+// ---------------------------------------------------------------------------------------- plan review (Plan with Flash)
+// The plan is advice: it never starts a run. A run needs the user to approve the exact ledger shown, and ANY later edit of a
+// composer field clears that approval (the server also refuses a digest whose parameters diverge from the reviewed plan).
+function composerSnapshot() {
+  const c = readComposer();
+  const h = state.hybrid.enabled ? [byId("hybrid-domain-select").value, byId("hybrid-limit-input").value.trim()] : null;
+  return JSON.stringify([c.chassis, c.directive.trim(), c.aeration, c.feedstockName, c.uptake, c.target, c.mu, c.prodMin, c.budget, h]);
+}
+
+function setPlanActions() {
+  const pl = state.plan;
+  const stale = !pl || pl.stale || !state.planDigest;
+  const resp = pl && pl.resp;
+  const ready = Boolean(resp) && resp.status === "PLAN_READY";
+  byId("plan-approve-btn").disabled = stale || !ready;
+  byId("plan-apply-btn").disabled = !ready;
+  byId("plan-approve-btn").title = stale ? "Your inputs changed after planning: re-plan with Flash to approve a fresh ledger." : "";
+  const pill = byId("plan-review-pill");
+  if (!pl || !ready) {
+    pill.textContent = "NEEDS CLARIFICATION";
+    pill.className = "unsealed-pill";
+  } else if (stale) {
+    pill.textContent = "APPROVAL CLEARED";
+    pill.className = "unsealed-pill";
+  } else if ((resp.assumptions_ledger || []).length === 0) {
+    pill.textContent = "NO ASSUMPTIONS";
+    pill.className = "seal-pill";
+  } else {
+    pill.textContent = "ASSUMPTIONS PENDING";
+    pill.className = "unsealed-pill";
+  }
+}
+
+function markPlanStale(reason) {
+  if (!state.plan || state.plan.stale) return;
+  state.plan.stale = true;
+  state.planDigest = null;
+  state.hybrid.plan = null;
+  const banner = byId("plan-stale-banner");
+  banner.textContent = `${reason} after planning, so the earlier approval was cleared. Plan with Flash again to review a fresh ledger, or click Apply Plan to Inputs to restore the planned values.`;
+  banner.hidden = false;
+  byId("plan-review-card").classList.add("stale");
+  setPlanActions();
+}
+
+// Called on every real edit (input/change events only; programmatic writes never fire them). `force` skips the snapshot comparison.
+function onComposerEdit(reason = "A composer field changed", force = false) {
+  if (state.applying || !state.plan || state.plan.stale) return;
+  if (force || composerSnapshot() !== state.plan.baseline) markPlanStale(reason);
+}
+
+function discardPlan(hide = true) {
+  state.plan = null;
+  state.planDigest = null;
+  state.hybrid.plan = null;
+  if (hide) {
+    byId("plan-review-card").hidden = true;
+    byId("plan-review-card").classList.remove("stale");
+    byId("plan-stale-banner").hidden = true;
+    renderClarifications(null);
+  }
+}
+
+const PLAN_FIELD_ROWS = [
+  ["feedstock", "Feedstock"],
+  ["feedstock_uptake_max", "Uptake ceiling (mmol/gDW/h)"],
+  ["target_product", "Target product"],
+  ["aeration_regime", "Aeration regime"],
+  ["mu_min", "Minimum growth \u03BCmin (1/h)"],
+  ["prod_min", "Min product flux (mmol/gDW/h)"],
+];
+
+function fmtPlanValue(v) {
+  return v == null || v === "" ? "\u2014" : String(typeof v === "number" ? Number(v.toPrecision(6)) : v);
+}
+
+function renderPlanReview(plan) {
+  const card = byId("plan-review-card");
+  card.hidden = false;
+  card.classList.remove("stale");
+  byId("plan-stale-banner").hidden = true;
+  const tbody = byId("plan-fields").querySelector("tbody");
+  tbody.textContent = "";
+  const ready = plan.status === "PLAN_READY";
+  byId("plan-fields-wrap").hidden = !ready;
+  byId("plan-ledger-list").parentElement.hidden = !ready;
+  byId("plan-notes").hidden = true;
+  if (ready) {
+    for (const [key, label] of PLAN_FIELD_ROWS) {
+      const pv = (plan.field_provenance || {})[key];
+      if (!pv) continue;
+      const tr = document.createElement("tr");
+      const origin = document.createElement("span");
+      origin.className = `origin-tag ${pv.origin === "USER" ? "origin-user" : "origin-llm"}`;
+      origin.textContent = pv.origin === "USER" ? "YOUR INPUT" : "LLM-SUGGESTED";
+      const cells = [label, fmtPlanValue(pv.requested), fmtPlanValue(pv.proposed)].map((t) => {
+        const td = document.createElement("td");
+        td.textContent = t;
+        return td;
+      });
+      const tdo = document.createElement("td");
+      tdo.appendChild(origin);
+      tr.append(...cells, tdo);
+      tbody.appendChild(tr);
+    }
+    for (const [name, val] of Object.entries(plan.hybrid_overrides || {})) {
+      const tr = document.createElement("tr");
+      const llm = (plan.assumptions_ledger || []).some((a) => a.key === `hybrid_override[${name}]` && a.source_tier === "LLM_INFERRED");
+      const origin = document.createElement("span");
+      origin.className = `origin-tag ${llm ? "origin-llm" : "origin-user"}`;
+      origin.textContent = llm ? "LLM-SUGGESTED" : "YOUR INPUT";
+      const tds = [`Hardware limit ${name}`, llm ? "\u2014" : fmtPlanValue(val), fmtPlanValue(val)].map((t) => {
+        const td = document.createElement("td");
+        td.textContent = t;
+        return td;
+      });
+      const tdo = document.createElement("td");
+      tdo.appendChild(origin);
+      tr.append(...tds, tdo);
+      tbody.appendChild(tr);
+    }
+    const ledger = plan.assumptions_ledger || [];
+    renderAssumptionItems(ledger, { list: "plan-ledger-list", groups: "plan-ledger-groups" });
+    byId("plan-ledger-count").textContent = String(ledger.length);
+    const hybrid = Boolean(plan.hybrid);
+    byId("plan-review-title").textContent = hybrid ? "Plan Review: metabolic and engineering assumptions" : "Plan Review & Assumptions";
+    byId("plan-approve-btn").textContent = ledger.length ? "Approve Assumptions & Run" : "Run Planned Task";
+    const notes = [plan.planner_notes, ...(plan.kept_user_values || []).map((k) => `Kept your value \u2014 ${k}`)].filter(Boolean);
+    if (notes.length) {
+      byId("plan-notes").textContent = notes.join(" \u00B7 ");
+      byId("plan-notes").hidden = false;
+    }
+  }
+  setPlanActions();
+  card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+function applyPlanToInputs() {
+  const pl = state.plan;
+  if (!pl || !pl.resp || pl.resp.status !== "PLAN_READY") return false;
+  const f = pl.resp.fields;
+  state.applying = true;
+  byId("aeration-regime").value = f.aeration_regime;
+  byId("feedstock-input").value = f.feedstock_name;
+  byId("uptake-max").value = plainDecimal(f.feedstock_uptake_max);
+  byId("target-product").value = f.target_product;
+  if (!byId("mu-min").disabled) byId("mu-min").value = plainDecimal(f.physiological_constraints.mu_min);
+  byId("prod-min").value = plainDecimal(f.physiological_constraints.min_product_flux);
+  if (pl.resp.hybrid) applyHybridPlan(pl.resp);
+  for (const id of [...COMPOSER_FIELDS, "proj-name"]) setFieldError(id, "");
+  state.applying = false;
+  pl.stale = false;
+  pl.baseline = composerSnapshot();
+  state.planDigest = pl.digest;
+  byId("plan-review-card").classList.remove("stale");
+  byId("plan-stale-banner").hidden = true;
+  setPlanActions();
+  return true;
+}
+
 function renderClarifications(items, message = "") {
-  const box = document.getElementById("clarification-chips");
+  const box = byId("clarification-chips");
   box.textContent = "";
   if (!items || !items.length) {
     box.hidden = true;
@@ -1307,16 +1574,117 @@ function renderClarifications(items, message = "") {
       chip.dataset.field = it.field;
       chip.dataset.symbol = o.symbol;
       chip.textContent = o.label;
-      chip.title = o.symbol;
+      chip.title = `${o.symbol} \u2014 choosing a chip refines the plan with Flash (metered); it never starts a run`;
       chip.addEventListener("click", () => {
-        const target = it.field === "feedstock" ? "feedstock-input" : "target-product";
-        document.getElementById(target).value = o.label;
+        const feed = it.field === "feedstock";
+        byId(feed ? "feedstock-input" : "target-product").value = feed ? o.label.replace(/\s*\(.*$/, "").trim() : o.label;
         row.querySelectorAll(".chip").forEach((c) => c.classList.toggle("selected", c === chip));
+        planWithFlash();
       });
       row.appendChild(chip);
     }
     box.appendChild(row);
   }
+}
+
+async function planWithFlash() {
+  if (state.planning) return;
+  showRunError(null);
+  const v = validateComposer();
+  if (!v.ok) {
+    appendLogEntry({ stage: "SYSTEM", status: "warning", message: "Fix the highlighted fields before planning (nothing was sent, $0.00 spent)." });
+    return;
+  }
+  state.planning = true;
+  byId("plan-flash-btn").disabled = true;
+  discardPlan();
+  setProcessingState(true, "Understand", "PLANNING \u00B7 FLASH");
+  appendLogEntry({ stage: "PLANNER", status: "active", message: "Calling Flash planner (live LLM, metered)..." });
+  try {
+    const c = v.values;
+    const body = withHybridFields({
+      chassis_profile: c.chassis,
+      aeration_regime: c.aeration,
+      feedstock: feedstockText(c),
+      target_product: c.target,
+      mu_min: c.mu,
+      prod_min: c.prodMin,
+      directive: c.directive,
+      budget_cap_usd: c.budget,
+    }, true);
+    const baseline = composerSnapshot();
+    const plan = await api("/api/v1/plan", { method: "POST", body: JSON.stringify(body) });
+    state.plan = { resp: plan, digest: plan.assumptions_digest || null, baseline, stale: false };
+    if (plan.status === "NEEDS_CLARIFICATION") {
+      renderPlanReview(plan);
+      renderClarifications(plan.clarifications, plan.message);
+      appendLogEntry({ stage: "PLANNER", status: "warning", message: `Needs clarification (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}): pick a sealed species chip` });
+      return;
+    }
+    state.planDigest = plan.assumptions_digest;
+    if (plan.hybrid) applyHybridPlan(plan);
+    byId("assumptions-card").hidden = true; // the in-run pause card is separate and only belongs to a paused run
+    renderClarifications(null);
+    renderPlanReview(plan);
+    appendLogEntry({ stage: "PLANNER", status: "warning", message: `Plan ready (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}); ${plan.assumptions_ledger.length} assumptions awaiting your approval \u2014 no run was started` });
+  } catch (e) {
+    showRunError({ code: e.code || "PLAN_FAILED", message: e.message, hint: e.hint });
+    appendLogEntry({ stage: "PLANNER", status: "error", message: `${e.code || "ERROR"}: ${e.message}` });
+  } finally {
+    state.planning = false;
+    byId("plan-flash-btn").disabled = false;
+    setProcessingState(false);
+  }
+}
+
+async function approvePlanAndRun() {
+  const pl = state.plan;
+  if (!pl || pl.stale || !pl.digest || !pl.resp || pl.resp.status !== "PLAN_READY") {
+    showRunError({ code: "PLAN_STALE", message: "The reviewed plan no longer matches your inputs. Plan with Flash again to review a fresh ledger." });
+    return;
+  }
+  if (!applyPlanToInputs()) return;
+  await launchRun({ digest: pl.digest });
+}
+
+// ------------------------------------------------------------------------------------------- parent project context
+function parentContext() {
+  const mode = byId("project-action-mode").value;
+  const tags = [...byId("directive-input").value.matchAll(PROJECT_TAG_RE)].map((m) => m[1]);
+  const tag = tags[0] || null;
+  if (mode === "Auto" && !tag) return { active: false };
+  const id = tag || state.activeProjectId;
+  const eff = mode === "Auto" ? "Iterate" : mode;
+  return { active: true, id, mode: eff, tagged: Boolean(tag), multiple: new Set(tags).size > 1 };
+}
+
+const PRIMARY_LABELS = { Resume: "Resume Run", Iterate: "Create Revision", Ask: "Ask (read-only, $0.00)" };
+
+function updateParentPill() {
+  const ctx = parentContext();
+  const pill = byId("parent-pill");
+  pill.hidden = !ctx.active;
+  const run = byId("run-verification-btn");
+  const plan = byId("plan-flash-btn");
+  run.textContent = ctx.active ? PRIMARY_LABELS[ctx.mode] : "Run Verification";
+  plan.disabled = ctx.active || Boolean(state.planning);
+  plan.title = ctx.active ? "Plan with Flash structures a new task. Click Start fresh to leave the parent project." : "";
+  if (!ctx.active) return;
+  const proj = (state.projects || []).find((p) => p.project_id === ctx.id);
+  byId("parent-pill-mode").textContent = ctx.mode.toUpperCase();
+  byId("parent-pill-id").textContent = ctx.id ? `@project:${ctx.id}` : "no project selected";
+  byId("parent-pill-name").textContent = ctx.multiple ? "Only one @project tag is allowed." : proj ? proj.name : ctx.id ? "(not in your project list)" : "Select a project in the rail or type @project:<id>.";
+  pill.classList.toggle("warn", !ctx.id || ctx.multiple || (ctx.id && !proj));
+}
+
+function clearParentContext() {
+  const ta = byId("directive-input");
+  ta.value = ta.value.replace(PROJECT_TAG_RE, "").replace(/\s{2,}/g, " ").trim();
+  document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === "Auto"));
+  byId("project-action-mode").value = "Auto";
+  updateDirectiveCounter();
+  updateParentPill();
+  onComposerEdit("The task directive changed");
 }
 
 async function approveAwaitingRun() {
@@ -1357,10 +1725,13 @@ async function resumePausedRun() {
 
 // "@project:<id> ..." (or the Resume/Iterate/Ask switcher with an active project) is dispatched server-side.
 async function runIntent(mode) {
-  const text = document.getElementById("directive-input").value;
-  const tagged = /@project:[A-Za-z0-9_]+/.test(text) ? text : `@project:${state.activeProjectId} ${text}`;
+  const text = byId("directive-input").value;
+  const ctx = parentContext();
+  if (!ctx.id) throw Object.assign(new Error("Select a project in the rail or type @project:<id> in the directive."), { code: "NO_PARENT_PROJECT" });
+  if (ctx.multiple) throw Object.assign(new Error("Only one @project:<id> tag may be used per request."), { code: "BAD_REQUEST" });
+  const tagged = ctx.tagged ? text : `@project:${ctx.id} ${text}`;
   const res = await api("/api/v1/intents", { method: "POST", body: JSON.stringify({ mode: mode.toLowerCase(), directive: tagged }) });
-  const out = document.getElementById("slash-output");
+  const out = byId("slash-output");
   out.hidden = false;
   if (res.mode === "ask") {
     out.textContent = JSON.stringify(res.answer, null, 2);
@@ -1370,24 +1741,49 @@ async function runIntent(mode) {
     await refreshProjects();
     await selectProject(res.project.project_id);
   } else if (res.run_id) {
-    document.getElementById("resume-run-btn").hidden = true;
+    byId("resume-run-btn").hidden = true;
     subscribeRunEvents(res.run_id, state.activeProjectId);
   }
 }
 
-async function createAndRunProject() {
-  const mode = document.getElementById("project-action-mode").value;
-  if (mode !== "Auto") {
-    clearLiveLogs();
+// The directive is the only field an @project intent needs: validate just that (a resume or iterate may leave it empty).
+function validateIntentDirective() {
+  const text = byId("directive-input").value;
+  const lim = composerLimits();
+  let err = "";
+  if (text.length > lim.directive_max_chars) err = `The directive is too long (${text.length} of ${lim.directive_max_chars} characters).`;
+  else if (CONTROL_RE.test(text)) err = "The directive contains control characters; remove them and retry.";
+  setFieldError("directive-input", err);
+  if (err) byId("directive-input").focus();
+  return !err;
+}
+
+// Run Verification: uses ONLY the values currently in the form. No value is inferred for you, and no plan digest is ever attached here.
+async function runVerification() {
+  const ctx = parentContext();
+  if (ctx.active) {
     showRunError(null);
+    if (!validateIntentDirective()) return;
+    clearLiveLogs();
     try {
-      await runIntent(mode);
+      await runIntent(ctx.mode);
     } catch (e) {
       showRunError({ code: e.code || "REQUEST_FAILED", message: e.message, hint: e.hint });
     }
     return;
   }
-  const cap = parseFloat(document.getElementById("budget-cap").value || "0.75");
+  if (state.plan) appendLogEntry({ stage: "SYSTEM", status: "warning", message: "Plan discarded: running with exactly the values in the form." });
+  discardPlan();
+  await launchRun({});
+}
+
+async function launchRun({ digest = null } = {}) {
+  const v = validateComposer();
+  if (!v.ok) {
+    showRunError({ code: "INVALID_INPUT", message: Object.values(v.errors)[0], hint: "Nothing was sent and nothing was spent." });
+    return;
+  }
+  const cap = v.values.budget;
   clearLiveLogs();
   showRunError(null);
   setStageProgress("none", false);
@@ -1396,14 +1792,14 @@ async function createAndRunProject() {
   appendLogEntry({ stage: "Understand", status: "active", message: "Submitting project and run request\u2026" });
   try {
     const spec = specFromForm();
-    if (state.planDigest) spec.assumptions_digest = state.planDigest;
+    if (digest) spec.assumptions_digest = digest;
     const proj = await api("/api/v1/projects", { method: "POST", body: JSON.stringify(spec) });
     state.activeProjectId = proj.project_id;
-    // the server-held digest of the /plan ledger the user actually reviewed (the server enforces it; the UI never self-approves)
-    const runBody = { project_id: proj.project_id, budget_cap_usd: cap, assumptions_approved: Boolean(state.planDigest) };
-    if (state.planDigest) runBody.assumptions_digest = state.planDigest;
+    // the server-held digest of the /plan ledger the user explicitly approved (the server enforces it; the UI never self-approves)
+    const runBody = { project_id: proj.project_id, budget_cap_usd: cap, assumptions_approved: Boolean(digest) };
+    if (digest) runBody.assumptions_digest = digest;
     const run = await api("/api/v1/runs", { method: "POST", body: JSON.stringify(runBody) });
-    state.planDigest = null;
+    discardPlan();
     setTelemetry({ cycle: 0, spent_usd: 0, cap_usd: cap, mode: "EXPLORE" });
     await refreshProjects();
     subscribeRunEvents(run.run_id, proj.project_id);
@@ -1494,6 +1890,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
   await refreshProjects();
   updateDirectiveCounter();
+  updateParentPill();
   await reattachActiveRun();
 
   document.getElementById("sidebar-toggle").addEventListener("click", toggleRail);
@@ -1504,13 +1901,29 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  document.getElementById("directive-input").addEventListener("input", updateDirectiveCounter);
-  document.getElementById("mu-min").addEventListener("input", (e) => { e.target.dataset.touched = "1"; });
+  byId("directive-input").addEventListener("input", () => {
+    updateDirectiveCounter();
+    clearFieldErrors("directive-input");
+    updateParentPill();
+    onComposerEdit("The task directive changed");
+  });
+  byId("mu-min").addEventListener("input", (e) => { e.target.dataset.touched = "1"; });
+  for (const id of COMPOSER_FIELDS.filter((x) => x !== "directive-input")) {
+    const el = byId(id);
+    const evt = el.tagName === "SELECT" ? "change" : "input";
+    el.addEventListener(evt, () => {
+      clearFieldErrors(id);
+      onComposerEdit("A composer field changed");
+    });
+  }
+  byId("proj-name").addEventListener("input", () => clearFieldErrors("proj-name"));
+  byId("parent-pill-clear").addEventListener("click", clearParentContext);
 
   document.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
       document.getElementById("project-action-mode").value = btn.dataset.mode;
+      updateParentPill();
     });
   });
 
@@ -1535,59 +1948,21 @@ window.addEventListener("DOMContentLoaded", async () => {
     btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
   });
 
-  document.getElementById("plan-flash-btn").addEventListener("click", async () => {
-    setProcessingState(true, "Understand", "PLANNING \u00B7 FLASH");
-    showRunError(null);
-    renderClarifications(null);
-    appendLogEntry({ stage: "PLANNER", status: "active", message: "Calling Flash planner (live LLM, metered)..." });
-    const planBounds = readPlanBounds();
-    try {
-      const plan = await api("/api/v1/plan", {
-        method: "POST",
-        body: JSON.stringify(withHybridFields({
-          chassis_profile: document.getElementById("chassis-select").value,
-          aeration_regime: document.getElementById("aeration-regime").value,
-          feedstock: planFeedstockText(planBounds),
-          target_product: document.getElementById("target-product").value,
-          mu_min: planBounds.mu_min,
-          directive: document.getElementById("directive-input").value,
-          budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "0.75"),
-        }, true)),
-      });
-      if (plan.status === "NEEDS_CLARIFICATION") {
-        state.planDigest = null;
-        renderClarifications(plan.clarifications, plan.message);
-        appendLogEntry({ stage: "PLANNER", status: "warning", message: `Needs clarification (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}): pick a sealed species chip` });
-        return;
-      }
-      const f = plan.fields;
-      state.planDigest = plan.assumptions_digest;
-      document.getElementById("aeration-regime").value = f.aeration_regime;
-      document.getElementById("feedstock-input").value = f.feedstock;
-      document.getElementById("target-product").value = f.target_product;
-      document.getElementById("mu-min").value = f.physiological_constraints.mu_min;
-      if (plan.hybrid) applyHybridPlan(plan);
-      renderAssumptionItems(plan.assumptions_ledger);
-      state.awaiting = null;
-      document.getElementById("assumptions-title").textContent = plan.hybrid ? "Approve Metabolic and Engineering Priors" : "Approve Empirical Assumptions Ledger";
-      document.getElementById("assumptions-card").hidden = false;
-      appendLogEntry({ stage: "PLANNER", status: "warning", message: `Plan ready (planner cost $${Number(plan.planner_cost_usd).toFixed(5)}); ${plan.assumptions_ledger.length} assumptions awaiting approval` });
-    } catch (e) {
-      showRunError({ code: e.code || "PLAN_FAILED", message: e.message, hint: e.hint });
-      appendLogEntry({ stage: "PLANNER", status: "error", message: `${e.code || "ERROR"}: ${e.message}` });
-    } finally {
-      setProcessingState(false);
-    }
+  byId("plan-flash-btn").addEventListener("click", planWithFlash);
+  byId("run-verification-btn").addEventListener("click", runVerification);
+  byId("plan-apply-btn").addEventListener("click", () => {
+    if (applyPlanToInputs()) appendLogEntry({ stage: "PLANNER", status: "completed", message: "Plan applied to the composer inputs; review them, then approve or edit." });
   });
-
-  document.getElementById("autofill-run-btn").addEventListener("click", createAndRunProject);
-  document.getElementById("approve-run-btn").addEventListener("click", async () => {
-    document.getElementById("assumptions-card").hidden = true;
-    if (state.awaiting) {
-      await approveAwaitingRun();
-    } else {
-      await createAndRunProject();
-    }
+  byId("plan-approve-btn").addEventListener("click", approvePlanAndRun);
+  byId("plan-cancel-btn").addEventListener("click", () => {
+    discardPlan();
+    appendLogEntry({ stage: "PLANNER", status: "completed", message: "Plan cancelled; your inputs are unchanged." });
+  });
+  // the in-run pause card ONLY resumes a paused run with its own digest; it can never create or launch a project
+  byId("approve-run-btn").addEventListener("click", async () => {
+    if (!state.awaiting) return;
+    byId("assumptions-card").hidden = true;
+    await approveAwaitingRun();
   });
   document.getElementById("stop-run-btn").addEventListener("click", stopActiveRun);
   document.getElementById("resume-run-btn").addEventListener("click", resumePausedRun);

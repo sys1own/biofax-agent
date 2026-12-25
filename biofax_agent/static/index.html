@@ -119,45 +119,74 @@
         </div>
       </div>
 
-      <!-- 6-Field Plan with Flash Interview -->
-      <div class="card plan-card">
+      <!-- Task Composer: explicit fields, a direct run, and an optional metered plan whose assumptions the user must approve -->
+      <div class="card plan-card composer" id="task-composer">
         <div class="card-head">
-          <h2 class="section-title">Plan with Flash <span class="title-sub">6-Field Structured Interview</span></h2>
+          <h2 class="section-title">Task Composer <span class="title-sub">Describe a verification task</span></h2>
           <span class="micro-label">INIT_LOCK Pre-Flight</span>
         </div>
-        <div class="form-grid">
-          <label class="field">
-            <span class="micro-label">Project Name</span>
-            <input id="proj-name" type="text" value="Anaerobic Ethanol Route" placeholder="Project name" />
-          </label>
-          <label class="field">
-            <span class="micro-label">Aeration / Batch Regime</span>
-            <input id="aeration-regime" type="text" value="anaerobic_batch" placeholder="Aeration / batch regime" />
-          </label>
-          <label class="field">
-            <span class="micro-label">Feedstock + Uptake Ceiling</span>
-            <input id="feedstock-input" type="text" value="D-Glucose (10.0 mmol/gDW/h)" placeholder="Feedstock + uptake ceiling" />
-          </label>
-          <label class="field">
-            <span class="micro-label">Target Product (ChEBI / InChIKey)</span>
-            <input id="target-product" type="text" value="Ethanol (CHEBI:16236)" placeholder="Target product (ChEBI/InChIKey)" />
-          </label>
-          <label class="field">
-            <span class="micro-label">Minimum Growth <span class="no-upper">&mu;</span><sub>min</sub> (h<sup>&minus;1</sup>)</span>
-            <input id="mu-min" class="mono-input" type="number" step="0.05" value="0.2" placeholder="mu_min (h^-1)" />
-          </label>
-          <label class="field">
-            <span class="micro-label">Budget Cap (USD)</span>
-            <input id="budget-cap" class="mono-input" type="number" step="0.5" value="0.75" placeholder="Budget cap (USD)" />
-          </label>
+        <div id="parent-pill" class="parent-pill" hidden>
+          <span id="parent-pill-mode" class="parent-pill-mode mono">ITERATE</span>
+          <span class="parent-pill-text">on <code id="parent-pill-id" class="mono">@project:none</code> <span id="parent-pill-name" class="parent-pill-name"></span></span>
+          <button id="parent-pill-clear" type="button" class="btn-ghost btn-xs" aria-label="Dismiss the parent project and start a fresh task">Start fresh</button>
         </div>
         <div class="directive-wrap">
           <div class="directive-head">
-            <label class="micro-label" for="directive-input">Modeling Directive</label>
+            <label class="micro-label" for="directive-input">Task Directive</label>
             <span id="directive-counter" class="char-counter mono">0 / 8000</span>
           </div>
-          <textarea id="directive-input" rows="2" maxlength="8000" placeholder="Specify stoichiometric, thermodynamic (MDF), or growth-coupled pathway objective...">Verify anaerobic glucose to ethanol pathway with exact conservation</textarea>
+          <textarea id="directive-input" rows="3" maxlength="8000" aria-describedby="directive-error" placeholder="e.g. Verify anaerobic glucose fermentation to ethanol with exact carbon and redox balance, at least 1 mmol&middot;gDW&#8315;&sup1;&middot;h&#8315;&sup1; ethanol flux while growing at 0.2 h&#8315;&sup1;. Tag an existing project with @project:&lt;id&gt; to resume, iterate or ask.">Verify anaerobic glucose to ethanol pathway with exact conservation</textarea>
+          <p id="directive-error" class="field-error" role="alert" hidden></p>
         </div>
+        <div class="composer-label micro-label">Essentials</div>
+        <div class="form-grid composer-grid">
+          <label class="field">
+            <span class="micro-label">Feedstock</span>
+            <input id="feedstock-input" type="text" value="D-Glucose" placeholder="e.g. D-Glucose" />
+            <span class="field-error" data-error-for="feedstock-input" hidden></span>
+          </label>
+          <label class="field">
+            <span class="micro-label">Uptake Ceiling (mmol&middot;gDW<sup>&minus;1</sup>&middot;h<sup>&minus;1</sup>)</span>
+            <input id="uptake-max" class="mono-input" type="number" step="any" min="0" value="10" placeholder="10" />
+            <span class="field-error" data-error-for="uptake-max" hidden></span>
+          </label>
+          <label class="field">
+            <span class="micro-label">Target Product (ChEBI / InChIKey)</span>
+            <input id="target-product" type="text" value="Ethanol (CHEBI:16236)" placeholder="e.g. Ethanol (CHEBI:16236)" />
+            <span class="field-error" data-error-for="target-product" hidden></span>
+          </label>
+          <label class="field">
+            <span class="micro-label">Aeration / Batch Regime</span>
+            <select id="aeration-regime" class="mono-select" aria-label="Aeration or batch regime">
+              <option value="anaerobic_batch" selected>anaerobic_batch</option>
+              <option value="aerobic_batch">aerobic_batch</option>
+              <option value="microaerobic">microaerobic</option>
+            </select>
+          </label>
+        </div>
+        <div class="composer-label micro-label">Constraints &amp; Budget</div>
+        <div class="form-grid composer-grid">
+          <label class="field">
+            <span class="micro-label">Minimum Growth <span class="no-upper">&mu;</span><sub>min</sub> (h<sup>&minus;1</sup>)</span>
+            <input id="mu-min" class="mono-input" type="number" step="0.05" min="0" value="0.2" placeholder="0.2" />
+            <span class="field-error" data-error-for="mu-min" hidden></span>
+          </label>
+          <label class="field">
+            <span class="micro-label">Min Product Flux (mmol&middot;gDW<sup>&minus;1</sup>&middot;h<sup>&minus;1</sup>)</span>
+            <input id="prod-min" class="mono-input" type="number" step="any" min="0" value="1" placeholder="1" />
+            <span class="field-error" data-error-for="prod-min" hidden></span>
+          </label>
+          <label class="field">
+            <span class="micro-label">Budget Cap (USD)</span>
+            <input id="budget-cap" class="mono-input" type="number" step="0.05" min="0" value="0.75" placeholder="0.75" />
+            <span class="field-error" data-error-for="budget-cap" hidden></span>
+          </label>
+          <label class="field">
+            <span class="micro-label">Project Name (optional)</span>
+            <input id="proj-name" type="text" value="Anaerobic Ethanol Route" placeholder="Project name" maxlength="120" />
+          </label>
+        </div>
+        <p id="chassis-hint" class="chassis-hint mono"></p>
         <div class="hybrid-toggle-row">
           <label class="hybrid-toggle" for="hybrid-mode-toggle">
             <input id="hybrid-mode-toggle" type="checkbox" />
@@ -184,17 +213,43 @@
               <input id="hybrid-limit-input" class="mono-input" type="number" step="any" placeholder="template default" />
             </label>
             <span id="hybrid-limit-hint" class="hybrid-hint"></span>
+            <span class="field-error" data-error-for="hybrid-limit-input" hidden></span>
           </div>
           <div class="hybrid-col">
             <span class="micro-label">3 &middot; Q<sup>7</sup> Port Preview</span>
             <div id="hybrid-port-preview" class="hybrid-port-preview mono">Run <strong>Plan with Flash</strong> to verify the unit bridges in exact Q<sup>7</sup>.</div>
           </div>
         </div>
-        <div class="btn-row">
-          <button id="plan-flash-btn" type="button" class="btn-ghost">Plan with Flash</button>
-          <button id="autofill-run-btn" type="button" class="primary">Auto-fill &amp; Run</button>
+        <div class="btn-row composer-actions">
+          <button id="run-verification-btn" type="button" class="primary">Run Verification</button>
+          <button id="plan-flash-btn" type="button" class="btn-plan">Plan with Flash</button>
+          <span id="composer-hint" class="composer-hint">Run Verification uses exactly the values above. Plan with Flash (metered) proposes values and lists every assumption for your approval; it never starts a run.</span>
         </div>
-        <div id="clarification-chips" class="clarification-chips" hidden></div>
+        <div id="plan-review-card" class="plan-review" hidden aria-live="polite">
+          <div class="assumptions-head">
+            <h3 id="plan-review-title">Plan Review &amp; Assumptions</h3>
+            <span id="plan-review-pill" class="unsealed-pill">ASSUMPTIONS PENDING</span>
+          </div>
+          <p id="plan-stale-banner" class="plan-stale" role="status" hidden></p>
+          <div id="clarification-chips" class="clarification-chips" hidden></div>
+          <div id="plan-fields-wrap" class="plan-fields-wrap">
+            <table id="plan-fields" class="plan-fields">
+              <thead><tr><th>Field</th><th>Your input</th><th>Flash proposes</th><th>Origin</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p id="plan-notes" class="plan-notes" hidden></p>
+          <div class="plan-ledger">
+            <div class="micro-label">Assumptions you must approve <span id="plan-ledger-count" class="group-count mono">0</span></div>
+            <ul id="plan-ledger-list"></ul>
+            <div id="plan-ledger-groups" class="assumptions-groups" hidden></div>
+          </div>
+          <div class="btn-row plan-actions">
+            <button id="plan-apply-btn" type="button" class="btn-ghost">Apply Plan to Inputs</button>
+            <button id="plan-approve-btn" type="button" class="primary">Approve Assumptions &amp; Run</button>
+            <button id="plan-cancel-btn" type="button" class="btn-ghost">Cancel Plan</button>
+          </div>
+        </div>
         <div id="assumptions-card" class="assumptions-card" hidden>
           <div class="assumptions-head">
             <h3 id="assumptions-title">Approve Empirical Assumptions Ledger</h3>

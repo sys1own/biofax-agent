@@ -374,8 +374,7 @@ const SimWB = (() => {
     await runCurrent();
   }
 
-  // "Start New Verification Run with These Bounds" and "Plan with Flash" share ONE structured bounds object (app.js applyPlanBounds /
-  // readPlanBounds); nothing is started here, the user reviews the prefilled form and clicks Plan with Flash.
+  // "Start New Verification Run with These Bounds" and "Plan with Flash" share ONE structured bounds object (app.js applyPlanBounds); nothing is started here: the user reviews the prefilled composer, then clicks Run Verification or Plan with Flash.
   function startNewRunWithBounds() {
     const L = lock();
     const ex = sim.explored || { glucose_uptake: Number($("probe-glc").value), mu_min: Number($("probe-mu").value) };
@@ -383,15 +382,15 @@ const SimWB = (() => {
       glucose_uptake: Number.isFinite(ex.glucose_uptake) ? ex.glucose_uptake : Number(L.uptake_max),
       mu_min: Number.isFinite(ex.mu_min) ? ex.mu_min : Number(L.mu_min),
     };
-    const res = window.applyPlanBounds ? window.applyPlanBounds(bounds, "simulator") : { ok: false, message: "plan form unavailable" };
+    const res = window.applyPlanBounds ? window.applyPlanBounds(bounds, "simulator") : { ok: false, message: "task composer unavailable" };
     if (!res.ok) {
-      logSim("error", `Could not prefill the plan form: ${res.message}`);
+      logSim("error", `Could not prefill the composer: ${res.message}`);
       return;
     }
-    logSim("warning", `Plan form prefilled with explored bounds (uptake ${num(res.bounds.glucose_uptake)}, \u03BCmin ${num(res.bounds.mu_min)}); review it and click Plan with Flash \u2014 nothing was started.`);
+    logSim("warning", `Composer prefilled with explored bounds (uptake ${num(res.bounds.glucose_uptake)}, \u03BCmin ${num(res.bounds.mu_min)}); review the composer, then click Run Verification or Plan with Flash \u2014 nothing was started.`);
     const card = document.querySelector(".plan-card");
     if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
-    $("feedstock-input").focus();
+    $("uptake-max").focus();
   }
 
   // ------------------------------------------------------------------------------------ svg helpers

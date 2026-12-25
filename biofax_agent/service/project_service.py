@@ -7,8 +7,10 @@ as an explicit, structured error.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import math
 import os
 import re
 import threading
@@ -60,7 +62,7 @@ from biofax_agent.service.probe_service import run_model_probe
 from biofax_agent.service.run_manager import CERT_SCOPE_PATHWAY_ONLY, LiveConfig, RunManager
 from biofax_agent.service.sim_archive_service import SimArchiveService, toolchains
 from biofax_agent.service.sse_v2 import SSEEventBroker
-from biofax_agent.service.validation import validate_directive
+from biofax_agent.service.validation import MAX_DIRECTIVE_CHARS, MAX_NAME_CHARS, validate_directive
 from biofax_agent.sim.exporters.sbml_l3 import export_sbml_l3
 from biofax_agent.sim.exporters.standalone import export_standalone_python
 from biofax_agent.sim.native_runtime import native_status
@@ -71,7 +73,11 @@ _SECRET_PATTERN = re.compile(
     r"(sk-[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{10,}|DEEPSEEK_API_KEY|/home/[^/\s\"']+|/Users/[^/\s\"']+|/root/[^/\s\"']+"
     r"|/tmp/[^\s\"']+|/content/[^\s\"']+|/var/folders/[^\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+)"
 )
-_UPTAKE_RE = re.compile(r"\(\s*([0-9]*\.?[0-9]+)\s*mmol")
+_UPTAKE_RE = re.compile(r"\(\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*mmol", re.IGNORECASE)
+AERATION_REGIMES = ("anaerobic_batch", "aerobic_batch", "microaerobic")
+UPTAKE_RANGE = (0.0, 1000.0)  # exclusive lower bound, inclusive upper bound
+DEFAULT_PROD_MIN = 1.0
+DEFAULT_BUDGET_USD = 0.75
 SEALED_BUNDLE_FILES = ("PATHWAY_DOSSIER.md", "run_manifest.json", BIOIR_FILE, RESULTS_FILE)
 HYBRID_SEALED_BUNDLE_FILES = ("model/hybrid_contract.json", "model/hybrid_ir.json")  # shipped byte-exact only for hybrid runs
 TEXT_BUNDLE_FILES = ("METABOLIC_SPEC.md", "PROGRESS_LOG.md")
@@ -108,9 +114,18 @@ def _sanitize_text(text: str) -> str:
 
 
 def parse_uptake(feedstock_text: str, default: float = DEFAULT_UPTAKE) -> float:
-    """Feedstock uptake ceiling from text such as 'D-Glucose (10.0 mmol/gDW/h)'."""
+    """Feedstock uptake ceiling from text such as 'D-Glucose (10.0 mmol/gDW/h)'.
+
+    A stated ceiling outside (0, 1000] mmol/gDW/h is refused (never silently replaced by the default): a negative or zero number
+    that used to fail the pattern fell back to 10 without any notice.
+    """
     m = _UPTAKE_RE.search(feedstock_text or "")
-    return float(m.group(1)) if m else default
+    if not m:
+        return default
+    val = float(m.group(1))
+    if not (UPTAKE_RANGE[0] < val <= UPTAKE_RANGE[1]):
+        raise ValueError(f"feedstock uptake ceiling must be greater than 0 and at most {UPTAKE_RANGE[1]:g} mmol/gDW/h (got {val:g})")
+    return val
 
 
 def _num(payload: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
@@ -121,6 +136,33 @@ def _num(payload: dict[str, Any], key: str, default: float, lo: float, hi: float
     if not (lo <= val <= hi) or val != val:
         raise ValueError(f"'{key}' must be within [{lo}, {hi}]")
     return val
+
+
+def _same_number(a: float | None, b: float | None) -> bool:
+    return a is not None and b is not None and math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-12)
+
+
+def _number_in_text(value: float, text: str) -> bool:
+    """True when `value` is written literally in `text` (so a planner number can be traced to the user's own words)."""
+    for form in {f"{value:g}", repr(float(value)), str(value), f"{value:.6g}"}:
+        if re.search(rf"(?<![\d.]){re.escape(form)}(?![\d])", text):
+            return True
+    return False
+
+
+def _prefer_user_number(user: float | None, proposed: float, directive: str) -> float:
+    """Planner numbers never silently replace a number the user entered: a different value is kept only when the goal text states it."""
+    if user is None or _same_number(user, proposed):
+        return proposed
+    return proposed if _number_in_text(proposed, directive) else float(user)
+
+
+def _directive_sha(directive: str) -> str:
+    return hashlib.sha256(directive.strip().encode("utf-8")).hexdigest()
+
+
+def _name_part(text: str) -> str:
+    return re.sub(r"\(.*$", "", text or "").strip()
 
 
 class ProjectService:
@@ -195,6 +237,14 @@ class ProjectService:
             "chassis_capabilities": self.chassis_capabilities(),
             "proof_modes": {k.value: list(v) for k, v in CERTIFIED_PROOF_MODES.items()},
             "max_run_usd": self.max_run_usd,
+            "composer": {  # single source of truth for the task composer's defaults and validation ranges (mirrors the server checks)
+                "aeration_regimes": list(AERATION_REGIMES),
+                "defaults": {"uptake_max": DEFAULT_UPTAKE, "prod_min": DEFAULT_PROD_MIN, "budget_cap_usd": min(DEFAULT_BUDGET_USD, self.max_run_usd)},
+                "limits": {
+                    "directive_max_chars": MAX_DIRECTIVE_CHARS, "name_max_chars": MAX_NAME_CHARS,
+                    "uptake_max": [UPTAKE_RANGE[0], UPTAKE_RANGE[1]], "mu_min": [0.0, 10.0], "prod_min": [0.0, 1000.0],
+                },
+            },
             "live": self.live.readiness(),
             "exports": {"sbml": True, "bundle": True, **{lang: self.sim_target_exportable(lang) for lang in TARGET_LANGS}},
             "hybrid": {
@@ -338,14 +388,23 @@ class ProjectService:
         mu_min = _num(spec, "mu_min", self.chassis_capabilities().get(chassis_profile, {}).get("default_mu_min") or 0.0, 0.0, 10.0)
         self.require_growth_model(chassis_profile, mu_min)
         contract = contract_from_spec(spec)  # None unless hybrid_mode is explicitly true; refuses out-of-scope / unit-mismatched contracts
+        aeration = str(spec.get("aeration_regime", "anaerobic_batch"))
+        if aeration not in AERATION_REGIMES:
+            raise ValueError(f"aeration_regime must be one of: {', '.join(AERATION_REGIMES)}")
+        uptake = parse_uptake(feedstock)  # refuses a stated ceiling that is zero, negative or above the physical range
+        prod_min = _num(spec, "prod_min", DEFAULT_PROD_MIN, 0.0, 1000.0)
         plan_digest = spec.get("assumptions_digest")
         if plan_digest:
             plan_file = self.projects_dir / ".plans" / f"{plan_digest[:32]}.json" if isinstance(plan_digest, str) else None
             if plan_file is None or not plan_file.exists():
                 raise AssumptionsMismatchError("assumptions_digest does not match any ledger issued by /plan on this server")
-            planned_seal = json.loads(plan_file.read_text(encoding="utf-8")).get("hybrid_contract_seal")
+            plan_rec = json.loads(plan_file.read_text(encoding="utf-8"))
+            if plan_rec.get("digest") != plan_digest:
+                raise AssumptionsMismatchError("assumptions_digest does not match any ledger issued by /plan on this server")
+            planned_seal = plan_rec.get("hybrid_contract_seal")
             if planned_seal != (contract.contract_seal if contract is not None else None):
                 raise AssumptionsMismatchError("the hybrid coupling contract differs from the one reviewed in /plan; re-plan and approve it")
+            self._require_matches_plan(plan_rec, chassis_profile, directive, feedstock, product, uptake, mu_min, prod_min, aeration)
         pid = f"proj_{int(time.time() * 1000) % 10_000_000}_{uuid.uuid4().hex[:6]}"
         pdir = self._project_dir(pid)
         pdir.mkdir(parents=True, exist_ok=True)
@@ -355,11 +414,11 @@ class ProjectService:
             "name": name,
             "chassis_profile": chassis_profile,
             "directive": directive,
-            "aeration_regime": str(spec.get("aeration_regime", "anaerobic_batch")),
+            "aeration_regime": aeration,
             "feedstock": feedstock,
             "target_product": product,
             "mu_min": mu_min,
-            "prod_min": _num(spec, "prod_min", 1.0, 0.0, 1000.0),
+            "prod_min": prod_min,
             "max_cycles": int(_num(spec, "max_cycles", 4, 1, 12)),
             "status": "DRAFT",
             "trashed": False,
@@ -402,6 +461,36 @@ class ProjectService:
             db.close()
             raise LiveRunBlockedError(exc.code, exc.message, exc.hint) from exc
 
+    def _require_matches_plan(
+        self, plan_rec: dict[str, Any], chassis: str, directive: str, feedstock: str, product: str,
+        uptake: float, mu_min: float, prod_min: float, aeration: str,
+    ) -> None:
+        """The reviewed ledger approves exactly the plan that produced it: any submitted parameter that diverges is HTTP 409."""
+        planned = plan_rec.get("planned")
+        if not isinstance(planned, dict):
+            raise AssumptionsMismatchError("this assumptions_digest predates plan binding; re-plan and approve the new ledger")
+        loader = self.live.loader()
+        diverged: list[str] = []
+        if planned.get("chassis_profile") != chassis:
+            diverged.append("chassis_profile")
+        if planned.get("directive_sha256") != _directive_sha(directive):
+            diverged.append("directive")
+        if loader.resolve_species(_name_part(feedstock)) != planned.get("feedstock_symbol") and loader.resolve_species(feedstock) != planned.get("feedstock_symbol"):
+            diverged.append("feedstock")
+        if loader.resolve_species(product) != planned.get("target_symbol") and loader.resolve_species(_name_part(product)) != planned.get("target_symbol"):
+            diverged.append("target_product")
+        for label, got, want in (("feedstock_uptake_max", uptake, planned.get("uptake_max")), ("mu_min", mu_min, planned.get("mu_min")),
+                                 ("prod_min", prod_min, planned.get("prod_min"))):
+            if not _same_number(got, want):
+                diverged.append(label)
+        if aeration != planned.get("aeration_regime"):
+            diverged.append("aeration_regime")
+        if diverged:
+            raise AssumptionsMismatchError(
+                f"submitted parameters diverge from the plan whose assumptions were reviewed ({', '.join(diverged)}); "
+                "re-plan with Flash (or restore the planned values) and approve again"
+            )
+
     def plan_with_flash(self, req: dict[str, Any]) -> dict[str, Any]:
         """Real Flash planning call: fills the 6-field plan and a sourced assumptions ledger for sign-off."""
         chassis = str(req.get("chassis_profile", "ecoli_iML1515"))
@@ -416,7 +505,14 @@ class ProjectService:
             target_product_flux=req.get("target_product_flux"),
         )
         contract = contract_from_spec(req)  # hybrid preflight is free: out-of-scope domain / Q^7 mismatch refuses BEFORE the planner call
-        budget = min(_num(req, "budget_cap_usd", 0.75, 0.01, 1000.0), self.max_run_usd)
+        budget = min(_num(req, "budget_cap_usd", DEFAULT_BUDGET_USD, 0.01, 1000.0), self.max_run_usd)
+        # numbers the user typed are validated BEFORE the metered planner call (a bad value costs nothing and is never "repaired")
+        req_uptake = parse_uptake(str(req.get("feedstock", "")), default=None)  # type: ignore[arg-type]
+        req_mu = _num(req, "mu_min", DEFAULT_MU_MIN, 0.0, 10.0) if req.get("mu_min") is not None else None
+        req_prod = _num(req, "prod_min", DEFAULT_PROD_MIN, 0.0, 1000.0) if req.get("prod_min") is not None else None
+        req_aeration = str(req.get("aeration_regime") or "")
+        if req_aeration and req_aeration not in AERATION_REGIMES:
+            raise ValueError(f"aeration_regime must be one of: {', '.join(AERATION_REGIMES)}")
         loader = self.live.loader()
         gem = loader.load_chassis_gem(chassis)
         idx = loader.species_index()
@@ -426,7 +522,7 @@ class ProjectService:
             user = (
                 f"Chassis: {chassis}\nModelling goal: {directive}\n"
                 f"User-entered fields: feedstock={req.get('feedstock')!r}, target_product={req.get('target_product')!r}, "
-                f"aeration_regime={req.get('aeration_regime')!r}, mu_min={req.get('mu_min')!r}\n"
+                f"aeration_regime={req.get('aeration_regime')!r}, mu_min={req.get('mu_min')!r}, min_product_flux={req.get('prod_min')!r}\n"
                 f"Sealed species vocabulary (use ONLY these symbols): {vocab}\n"
                 'Return JSON: {"feedstock": symbol, "target_product": symbol, "aeration_regime": '
                 '"anaerobic_batch"|"aerobic_batch"|"microaerobic", "feedstock_uptake_max": number (mmol/gDW/h), '
@@ -465,57 +561,109 @@ class ProjectService:
                 "planner_cost_usd": spent,
                 "planner_tokens": {"prompt": usage.prompt_tokens, "completion": usage.completion_tokens},
             }
-        uptake = _num(data, "feedstock_uptake_max", parse_uptake(str(req.get("feedstock", ""))), 0.1, 1000.0)
-        mu_min = _num(data, "mu_min", float(req.get("mu_min", DEFAULT_MU_MIN)), 0.0, 10.0)
+        uptake = _prefer_user_number(req_uptake, _num(data, "feedstock_uptake_max", req_uptake or DEFAULT_UPTAKE, 0.1, 1000.0), directive)
+        mu_min = _prefer_user_number(req_mu, _num(data, "mu_min", req_mu if req_mu is not None else DEFAULT_MU_MIN, 0.0, 10.0), directive)
         cap = self.chassis_capabilities().get(chassis, {})
         growth_note = ""
         if mu_min > 0 and cap.get("has_growth_model") is False:
             growth_note = f" mu_min set to 0: {chassis} has no sealed growth-associated ATP model (planner proposed {mu_min:g})."
             mu_min = 0.0
-        prod_min = _num(data, "min_product_flux", 1.0, 0.0, 1000.0)
-        aeration = str(data.get("aeration_regime") or req.get("aeration_regime") or "anaerobic_batch")
+        prod_min = _prefer_user_number(req_prod, _num(data, "min_product_flux", req_prod if req_prod is not None else DEFAULT_PROD_MIN, 0.0, 1000.0), directive)
+        proposed_aeration = str(data.get("aeration_regime") or "")
+        aeration = proposed_aeration if proposed_aeration in AERATION_REGIMES else (req_aeration or "anaerobic_batch")
+        if req_aeration and aeration != req_aeration and not re.search(rf"\b{aeration.split('_')[0]}", directive.lower()):
+            aeration = req_aeration  # a regime the goal text never mentions does not override the user's explicit choice
         env = gem["compartment_env"]["c"]
         pack = gem.get("pinned_cofactor_ratios", {})
-        ledger: list[dict[str, str]] = [
-            {"key": "feedstock_uptake_max_mmol_gdw_h", "value": json.dumps(uptake), "source_tier": "LLM_INFERRED"},
-            {"key": "mu_min_per_h", "value": json.dumps(mu_min), "source_tier": "LLM_INFERRED"},
-            {"key": "ngam_atp_mmol_gdw_h", "value": json.dumps(env.get("ngam_atp")), "source_tier": "SEALED_PACK_EXP"},
-            {"key": "gam_atp_mmol_gdw", "value": json.dumps(gem.get("gam_atp_mmol_gdw")), "source_tier": "SEALED_PACK_EXP"},
-            {"key": "pinned_cofactor_ratios", "value": json.dumps(pack, sort_keys=True), "source_tier": "SEALED_PACK_EXP"},
-            {"key": "delta_g0_prime_kj_mol", "value": "per-reaction values proposed during the run", "source_tier": "LLM_INFERRED"},
-        ]
+        user_feed = loader.resolve_species(_name_part(str(req.get("feedstock", "")))) or loader.resolve_species(str(req.get("feedstock", "")))
+        user_prod = loader.resolve_species(_name_part(str(req.get("target_product", "")))) or loader.resolve_species(str(req.get("target_product", "")))
         names = lambda s: (idx[s].get("names") or [s])[0]  # noqa: E731
+
+        def tier(user_matches: bool) -> str:
+            return "USER_LOCKED" if user_matches else "LLM_INFERRED"
+
+        prov: dict[str, dict[str, Any]] = {
+            "feedstock": {"requested": _name_part(str(req.get("feedstock", ""))) or None, "proposed": names(feed_sym), "origin": "USER" if user_feed == feed_sym else "LLM_SUGGESTED"},
+            "feedstock_uptake_max": {"requested": req_uptake, "proposed": uptake, "origin": "USER" if _same_number(req_uptake, uptake) else "LLM_SUGGESTED"},
+            "target_product": {"requested": str(req.get("target_product", "")) or None, "proposed": names(prod_sym), "origin": "USER" if user_prod == prod_sym else "LLM_SUGGESTED"},
+            "aeration_regime": {"requested": req_aeration or None, "proposed": aeration, "origin": "USER" if req_aeration == aeration else "LLM_SUGGESTED"},
+            "mu_min": {"requested": req_mu, "proposed": mu_min, "origin": "USER" if _same_number(req_mu, mu_min) else "LLM_SUGGESTED"},
+            "prod_min": {"requested": req_prod, "proposed": prod_min, "origin": "USER" if _same_number(req_prod, prod_min) else "LLM_SUGGESTED"},
+        }
+        kept = [
+            f"{k}: planner proposed {data.get(src)!r} but your value {v!r} was kept (the goal text does not state the planner's number)"
+            for k, src, v in (("feedstock_uptake_max", "feedstock_uptake_max", req_uptake), ("mu_min", "mu_min", req_mu), ("prod_min", "min_product_flux", req_prod))
+            if v is not None and isinstance(data.get(src), (int, float)) and not isinstance(data.get(src), bool) and not _same_number(v, float(data[src]))
+            and _same_number(v, {"feedstock_uptake_max": uptake, "mu_min": mu_min, "prod_min": prod_min}[k])
+        ]
+        ledger: list[dict[str, str]] = [
+            {"key": "feedstock_species", "value": json.dumps(feed_sym), "source_tier": tier(prov["feedstock"]["origin"] == "USER"),
+             "rationale": "sealed species the feedstock text resolves to"},
+            {"key": "target_product_species", "value": json.dumps(prod_sym), "source_tier": tier(prov["target_product"]["origin"] == "USER"),
+             "rationale": "sealed species the product text resolves to"},
+            {"key": "aeration_regime", "value": json.dumps(aeration), "source_tier": tier(prov["aeration_regime"]["origin"] == "USER"),
+             "rationale": "oxygen availability regime locked into the run"},
+            {"key": "feedstock_uptake_max_mmol_gdw_h", "value": json.dumps(uptake), "source_tier": tier(prov["feedstock_uptake_max"]["origin"] == "USER"),
+             "rationale": "uptake ceiling in mmol/gDW/h"},
+            {"key": "mu_min_per_h", "value": json.dumps(mu_min), "source_tier": tier(prov["mu_min"]["origin"] == "USER"),
+             "rationale": "minimum growth rate in 1/h the pathway must sustain"},
+            {"key": "min_product_flux_mmol_gdw_h", "value": json.dumps(prod_min), "source_tier": tier(prov["prod_min"]["origin"] == "USER"),
+             "rationale": "required product flux in mmol/gDW/h"},
+            {"key": "ngam_atp_mmol_gdw_h", "value": json.dumps(env.get("ngam_atp")), "source_tier": "SEALED_PACK_EXP", "rationale": "sealed pack value"},
+            {"key": "gam_atp_mmol_gdw", "value": json.dumps(gem.get("gam_atp_mmol_gdw")), "source_tier": "SEALED_PACK_EXP", "rationale": "sealed pack value"},
+            {"key": "pinned_cofactor_ratios", "value": json.dumps(pack, sort_keys=True), "source_tier": "SEALED_PACK_EXP", "rationale": "sealed pack values"},
+            {"key": "delta_g0_prime_kj_mol", "value": "per-reaction values proposed during the run", "source_tier": "LLM_INFERRED",
+             "rationale": "thermodynamic estimates are proposed by the model during the run and pause for approval again"},
+        ]
         hybrid_block: dict[str, Any] = {}
         if contract is not None:
+            user_ov = dict(req.get("hybrid_overrides") or {})
             contract, applied, notes = self._merge_planner_overrides(req, contract, data.get("hybrid_overrides"))
             pv = contract_preview(contract)
-            ledger += [{"key": p["key"], "value": p["value_jcs"], "source_tier": p["source_tier"], "group": p["group"]} for p in pv["engineering_priors"]]
-            ledger.append({"key": "hybrid_contract_seal", "value": str(contract.contract_seal), "source_tier": "USER_LOCKED"})
+            ledger += [{"key": p["key"], "value": p["value_jcs"], "source_tier": p["source_tier"], "group": p["group"],
+                        "rationale": "empirical engineering prior; range-bounded"} for p in pv["engineering_priors"]]
+            ledger += [
+                {"key": f"hybrid_override[{name}]", "value": json.dumps(val), "source_tier": "USER_LOCKED" if name in user_ov else "LLM_INFERRED",
+                 "group": "ENGINEERING_PRIOR", "rationale": "hardware size or limit "
+                 + ("you entered" if name in user_ov else "proposed by the planner from your goal text")}
+                for name, val in sorted(applied.items())
+            ]
+            ledger.append({"key": "hybrid_contract_seal", "value": str(contract.contract_seal), "source_tier": "USER_LOCKED", "rationale": "sealed coupling contract"})
             hybrid_block = {"hybrid": pv, "hybrid_overrides": applied, "hybrid_override_notes": notes}
-        digest = seal_jcs(SealTag.RUN_MANIFEST, {"kind": "plan_assumptions", "chassis": chassis, "ledger": ledger})
+        directive_sha = _directive_sha(directive)
+        digest = seal_jcs(SealTag.RUN_MANIFEST, {"kind": "plan_assumptions", "chassis": chassis, "directive_sha256": directive_sha, "ledger": ledger})
         plans = self.projects_dir / ".plans"
         plans.mkdir(exist_ok=True)
-        plan_rec: dict[str, Any] = {"digest": digest, "chassis": chassis, "ledger": ledger}
+        planned = {
+            "chassis_profile": chassis, "directive_sha256": directive_sha, "feedstock_symbol": feed_sym, "target_symbol": prod_sym,
+            "uptake_max": uptake, "mu_min": mu_min, "prod_min": prod_min, "aeration_regime": aeration,
+        }
+        plan_rec: dict[str, Any] = {"digest": digest, "chassis": chassis, "ledger": ledger, "planned": planned}
         if contract is not None:
             plan_rec["hybrid_contract_seal"] = contract.contract_seal
         (plans / f"{digest[:32]}.json").write_text(json.dumps(plan_rec, indent=2) + "\n", encoding="utf-8")
         return {
             **hybrid_block,
             "status": "PLAN_READY",
+            "plan_started_run": False,  # /plan never launches anything: a run needs an explicit approval of this exact ledger
             "assumptions_digest": digest,
             "requires_assumption_approval": True,
             "fields": {
                 "chassis_profile": chassis,
                 "aeration_regime": aeration,
                 "feedstock": f"{names(feed_sym)} ({uptake:g} mmol/gDW/h)",
+                "feedstock_name": names(feed_sym),
+                "feedstock_uptake_max": uptake,
                 "target_product": f"{names(prod_sym)} ({idx[prod_sym].get('chebi_id', prod_sym)})",
                 "feedstock_symbol": feed_sym,
                 "target_symbol": prod_sym,
                 "physiological_constraints": {"mu_min": mu_min, "min_product_flux": prod_min},
                 "budget_cap_usd": budget,
             },
+            "field_provenance": prov,
             "assumptions_ledger": ledger,
             "planner_notes": (str(data.get("notes", ""))[:400] + growth_note).strip(),
+            "kept_user_values": kept,
             "chassis_capability": cap,
             "planner_cost_usd": spent,
             "planner_tokens": {"prompt": usage.prompt_tokens, "completion": usage.completion_tokens},

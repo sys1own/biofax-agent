@@ -163,7 +163,9 @@ STAGE_B_INSTRUCTION = (
 PLAN_SYSTEM = (
     "You are the planning assistant (Flash) of Biofax-Agent, a constraint-based metabolic verification "
     "workspace. You fill a structured 6-field plan from a user's modelling goal. Benign textbook metabolic "
-    "modelling only. Return ONLY a JSON object."
+    "modelling only. Numbers the user typed (uptake ceiling, mu_min, min_product_flux, hardware limits) are authoritative: "
+    "return them unchanged unless the modelling goal itself states a different number. Every value you choose yourself "
+    "is shown to the user as an assumption they must approve. Return ONLY a JSON object."
 )
 
 

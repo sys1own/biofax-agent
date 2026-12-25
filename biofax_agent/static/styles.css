@@ -1003,3 +1003,58 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
 .readout.hybrid strong { color: var(--hybrid-fg); }
 .hybrid-card .pill-group { margin-top: 10px; }
 .hybrid-probe-controls .btn-xs { align-self: flex-start; font-size: 11px; padding: 3px 10px; }
+
+/* ===================== Task composer: directive first, explicit units, a direct run and an approval-gated plan ===================== */
+.composer .directive-wrap textarea { min-height: 72px; font-size: 13.5px; line-height: 1.5; }
+.composer-label { margin: 2px 0 6px; color: var(--text-muted); }
+.composer-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: start; }
+@media (max-width: 1100px) { .composer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 720px) { .composer-grid { grid-template-columns: 1fr; } }
+.composer-grid .field .micro-label { display: block; line-height: 1.3; min-height: 2.6em; }
+@media (min-width: 1400px) { .composer-grid .field .micro-label { min-height: 1.3em; } }
+.composer-grid .field .micro-label sub, .composer-grid .field .micro-label sup { line-height: 0; }
+.composer-grid input, .composer-grid select { height: 34px; box-sizing: border-box; }
+.field-error { font-size: 11px; line-height: 1.35; color: var(--verdict-err-fg); }
+.field-error[hidden] { display: none; }
+input.invalid, select.invalid, textarea.invalid { border-color: var(--verdict-err-fg); box-shadow: 0 0 0 1px var(--verdict-err-bd); }
+input:disabled { opacity: 0.6; cursor: not-allowed; }
+.chassis-hint { margin: 0 0 10px; font-size: 11px; color: var(--text-muted); line-height: 1.45; }
+.parent-pill {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 7px 10px;
+  border: 1px solid var(--border-teal); border-radius: 8px; background: rgba(20, 184, 166, 0.08);
+}
+.parent-pill.warn { border-color: var(--verdict-warn-bd); background: var(--verdict-warn-bg); }
+.parent-pill-mode { font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; color: var(--teal-bright); border: 1px solid var(--border-teal); border-radius: 4px; padding: 1px 7px; }
+.parent-pill.warn .parent-pill-mode { color: var(--verdict-warn-fg); border-color: var(--verdict-warn-bd); }
+.parent-pill-text { flex: 1; min-width: 0; font-size: 12px; color: var(--text-secondary); }
+.parent-pill-name { color: var(--text-ice); }
+.btn-xs { padding: 2px 8px; font-size: 11px; }
+.composer-actions { margin: 4px 0 0; gap: 10px; }
+.composer-actions button { min-width: 150px; padding: 9px 16px; font-size: 13px; }
+.btn-plan { background: transparent; color: var(--teal-bright); border-color: var(--border-teal); }
+.btn-plan:hover { background: rgba(20, 184, 166, 0.1); border-color: var(--teal-bright); }
+.composer-hint { flex: 1 1 260px; min-width: 0; font-size: 11px; color: var(--text-muted); line-height: 1.45; }
+button:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+
+.plan-review {
+  margin-top: 14px; padding: 12px 14px; border: 1px solid var(--verdict-warn-bd); border-left: 3px solid var(--verdict-warn-fg);
+  border-radius: 6px; background: rgba(245, 158, 11, 0.06);
+}
+.plan-review.stale { border-color: var(--border-strong); border-left-color: var(--text-muted); background: rgba(100, 116, 139, 0.08); }
+.plan-review .assumptions-head h3 { margin: 0; font-size: 13px; color: var(--text-ice); }
+.plan-stale { margin: 0 0 10px; padding: 7px 10px; font-size: 12px; line-height: 1.45; color: var(--verdict-warn-fg); border: 1px solid var(--verdict-warn-bd); border-radius: 6px; background: var(--verdict-warn-bg); }
+.plan-fields-wrap { overflow-x: auto; margin: 0 0 10px; }
+.plan-fields { width: 100%; border-collapse: collapse; font-size: 12px; }
+.plan-fields th { text-align: left; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-muted); padding: 4px 8px; border-bottom: 1px solid var(--border-subtle); }
+.plan-fields td { padding: 5px 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.12); color: var(--text-secondary); font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 11.5px; word-break: break-word; }
+.plan-fields td:first-child { color: var(--text-ice); font-family: inherit; white-space: nowrap; }
+.origin-tag { font-size: 9.5px; font-weight: 700; letter-spacing: 0.06em; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
+.origin-user { color: var(--teal-bright); border: 1px solid var(--border-teal); }
+.origin-llm { color: var(--verdict-warn-fg); border: 1px solid var(--verdict-warn-bd); background: var(--verdict-warn-bg); }
+.plan-notes { margin: 0 0 10px; font-size: 11.5px; color: var(--text-secondary); line-height: 1.45; }
+.plan-ledger ul { margin: 6px 0 10px; padding-left: 18px; color: var(--text-secondary); font-size: 12px; }
+.plan-ledger li { margin-bottom: 4px; word-break: break-word; }
+.plan-ledger li.tier-llm, .assumptions-card li.tier-llm { color: var(--text-ice); }
+.plan-ledger li.tier-llm code, .assumptions-card li.tier-llm code { color: var(--verdict-warn-fg); }
+.plan-actions { margin-top: 6px; gap: 10px; }
+.plan-review .clarification-chips { margin: 0 0 10px; }

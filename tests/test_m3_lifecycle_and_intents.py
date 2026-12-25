@@ -137,7 +137,7 @@ def test_plan_digest_is_required_and_enforced_server_side(tmp_path: Path) -> Non
     plan_payload = {"feedstock": "glc__D_c", "target_product": "etoh_c", "aeration_regime": "anaerobic_batch",
                     "feedstock_uptake_max": 10, "mu_min": 0.2, "min_product_flux": 1.0, "notes": "x"}
     h = Harness(tmp_path, [MIXED_ACID_NETWORK], fast_payload=plan_payload)
-    plan = h.client.post("/api/v1/plan", json={"chassis_profile": "ecoli_iML1515", "directive": "anaerobic glucose to ethanol"}).json()
+    plan = h.client.post("/api/v1/plan", json={k: v for k, v in SPEC.items() if k != "name"}).json()
     digest = plan["assumptions_digest"]
     assert len(digest) == 64
     bad = h.client.post("/api/v1/projects", json={**SPEC, "assumptions_digest": "0" * 64})
