@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from biofax_agent.schemas.errors import (
+    AuditFailedError,
     ExportUnsupportedError,
     LiveRunBlockedError,
     PreflightRefusalError,
@@ -52,6 +53,9 @@ def create_app(
             response = JSONResponse(status_code=422, content={"error": exc.code, "detail": exc.reason})
         except LiveRunBlockedError as exc:
             response = JSONResponse(status_code=503, content={"error": exc.code, "detail": exc.message, "hint": exc.hint})
+        except AuditFailedError as exc:
+            response = JSONResponse(status_code=409, content={"error": "AUDIT_FAILED", "detail": exc.detail, "kind": exc.kind,
+                                                              "hint": "Restore the workspace; exports are refused until `biofax audit` passes."})
         except RunConflictError as exc:
             response = JSONResponse(status_code=409, content={"error": "RUN_IN_PROGRESS", "detail": str(exc)})
         except ExportUnsupportedError as exc:

@@ -377,6 +377,25 @@ async function loadCapabilities() {
   sel.innerHTML = caps.chassis_profiles
     .map((p) => `<option value="${p}">${p}</option>`)
     .join("");
+  sel.addEventListener("change", applyChassisCapability);
+  applyChassisCapability();
+}
+
+// Per-chassis capability (from the sealed packs): no growth model => mu_min is fixed at 0 and the field is disabled.
+function applyChassisCapability() {
+  const name = document.getElementById("chassis-select").value;
+  const cap = ((state.caps || {}).chassis_capabilities || {})[name] || {};
+  const mu = document.getElementById("mu-min");
+  if (!mu) return;
+  if (cap.has_growth_model === false) {
+    mu.value = "0";
+    mu.disabled = true;
+    mu.title = `${name} has no sealed growth-associated ATP model: mu_min is fixed at 0.`;
+  } else {
+    mu.disabled = false;
+    mu.title = "";
+    if (cap.default_mu_min != null && !mu.dataset.touched) mu.value = String(cap.default_mu_min);
+  }
 }
 
 async function refreshProjects() {
@@ -404,6 +423,13 @@ async function refreshProjects() {
     pill.textContent = p.status || "PENDING";
 
     meta.append(strong, idSpan, pill);
+    if (String(p.status || "").includes("CERTIFIED")) {
+      const scope = document.createElement("span");
+      scope.className = "scope-tag";
+      scope.textContent = "PATHWAY-ONLY";
+      scope.title = "The pathway block is certified; the host chassis is represented by its sealed energy/cofactor pack only (genome-scale presence unchecked).";
+      meta.appendChild(scope);
+    }
     li.appendChild(meta);
 
     const trashBtn = document.createElement("button");
@@ -532,8 +558,13 @@ function specFromForm() {
     aeration_regime: document.getElementById("aeration-regime").value,
     feedstock: document.getElementById("feedstock-input").value,
     target_product: document.getElementById("target-product").value,
-    mu_min: parseFloat(document.getElementById("mu-min").value || "0.2"),
+    mu_min: readMuMin(),
   };
+}
+
+function readMuMin() {
+  const v = parseFloat(document.getElementById("mu-min").value);
+  return Number.isFinite(v) ? v : 0.2;
 }
 
 async function createAndRunProject() {
@@ -635,6 +666,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("directive-input").addEventListener("input", updateDirectiveCounter);
+  document.getElementById("mu-min").addEventListener("input", (e) => { e.target.dataset.touched = "1"; });
 
   document.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -676,7 +708,7 @@ window.addEventListener("DOMContentLoaded", async () => {
           aeration_regime: document.getElementById("aeration-regime").value,
           feedstock: document.getElementById("feedstock-input").value,
           target_product: document.getElementById("target-product").value,
-          mu_min: parseFloat(document.getElementById("mu-min").value || "0.2"),
+          mu_min: readMuMin(),
           directive: document.getElementById("directive-input").value,
           budget_cap_usd: parseFloat(document.getElementById("budget-cap").value || "0.75"),
         }),

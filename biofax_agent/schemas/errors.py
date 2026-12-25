@@ -59,3 +59,12 @@ class RunConflictError(BiofaxError):
 
 class ExportUnsupportedError(BiofaxError):
     """Raised when an export target has no real implementation (fail-closed, never a stub)."""
+
+
+class AuditFailedError(RuntimeError):
+    """A workspace failed its offline audit (tamper or missing sealed artifact); exports are refused (HTTP 409)."""
+
+    def __init__(self, detail: str, kind: str = "tamper") -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.kind = kind

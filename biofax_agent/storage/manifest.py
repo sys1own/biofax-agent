@@ -20,6 +20,9 @@ class RunManifest(BaseModel):
     bioir_seal: str | None = None
     dossier_seal: str | None = None
     receipt_seals: dict[str, str] = Field(default_factory=dict)
+    results_seal: str | None = None  # BLAKE3 (0x04) over the exact bytes of run_results.json
+    billing_rows: int | None = None  # number of hash-chain rows covered by `billing_head_hash`
+    billing_head_hash: str | None = None  # entry_hash of the last billing row when the run was sealed
     verdict: str = "IN_PROGRESS"
 
     def compute_seal(self) -> str:

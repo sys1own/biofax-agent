@@ -37,6 +37,7 @@ from biofax_agent.docs_writer.pathway_dossier import inline_code, write_pathway_
 from biofax_agent.docs_writer.progress_log import append_progress_log
 from biofax_agent.governance.budget_governor import BudgetGovernor
 from biofax_agent.schemas.errors import PreflightRefusalError
+from biofax_agent.service.audit import RESULTS_FILE, seal_billing_state, seal_results_bytes
 from biofax_agent.service.sse_v2 import SSEEventBroker
 from biofax_agent.sim.native_runtime import native_status
 from biofax_agent.storage.manifest import RunManifest
@@ -124,6 +125,9 @@ class LiveConfig:
         }
 
 
+CERT_SCOPE_PATHWAY_ONLY = "PATHWAY_ONLY_CHASSIS_UNCHECKED"
+
+
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -191,6 +195,11 @@ def render_dossier(run_id: str, outcome: RunOutcome, pdir: Path, loader: DataPac
         f"Settled spend ${outcome.spent_usd:.6f} of hard cap ${outcome.cap_usd:.2f}; tokens prompt={outcome.tokens.get('prompt', 0)}, "
         f"cached={outcome.tokens.get('cached', 0)}, completion={outcome.tokens.get('completion', 0)}.",
     ]))
+    sections.append(("Certification Scope", [
+        f"Scope: `{CERT_SCOPE_PATHWAY_ONLY}` — the proposed pathway block was verified (exact conservation, flux feasibility, MDF, "
+        "32-point parity); the chassis is represented only by its sealed energy / cofactor / baseline pack, NOT by a genome-scale "
+        "reaction table, so presence of these reactions in the host genome is unchecked.",
+    ]))
     sections.append(("Scope Statement", [
         "Verification covers the LLM-proposed core network plus deterministic boundary reactions; the bundled prototype pack carries no "
         "genome-scale reaction table, so reaction presence in the host genome is not cross-checked. Growth is an ATP-demand proxy.",
@@ -234,13 +243,14 @@ def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPa
         )
         bioir_seal = outcome.bioir.bioir_seal
     results = {
-        "run_id": run_id, "verdict": outcome.verdict, "exit_code": outcome.exit_code, "cycles": outcome.cycles,
+        "run_id": run_id, "verdict": outcome.verdict, "certification_scope": CERT_SCOPE_PATHWAY_ONLY, "exit_code": outcome.exit_code, "cycles": outcome.cycles,
         "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "lock": outcome.lock, "tokens": outcome.tokens,
         "product_flux": outcome.product_flux, "flux": outcome.flux, "mdf": outcome.mdf, "parity": outcome.parity,
         "pareto": outcome.pareto, "gates": outcome.gates, "cycle_log": outcome.cycle_log,
         "refutations": outcome.refutations, "stop_reason": outcome.stop_reason, "exploratory_notes": outcome.exploratory_notes,
     }
-    _atomic_write_json(pdir / "run_results.json", results)
+    _atomic_write_json(pdir / RESULTS_FILE, results)
+    results_seal = seal_results_bytes((pdir / RESULTS_FILE).read_bytes())
     for c in outcome.cycle_log:
         append_progress_log(
             pdir, c["cycle"],
@@ -248,6 +258,7 @@ def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPa
         )
     append_progress_log(pdir, outcome.cycles, f"Run {run_id}: {outcome.verdict}; settled ${outcome.spent_usd:.6f} of ${outcome.cap_usd:.2f}")
     _, dossier_seal = render_dossier(run_id, outcome, pdir, loader)
+    billing_rows, billing_head = seal_billing_state(pdir / "state.db") if (pdir / "state.db").exists() else (None, None)
     RunManifest(
         run_id=run_id,
         chassis_profile=outcome.lock["chassis_profile"],
@@ -256,6 +267,9 @@ def write_artifacts(pdir: Path, run_id: str, outcome: RunOutcome, loader: DataPa
         bioir_seal=bioir_seal,
         dossier_seal=dossier_seal,
         receipt_seals=outcome.receipts,
+        results_seal=results_seal,
+        billing_rows=billing_rows,
+        billing_head_hash=billing_head,
         verdict=outcome.verdict,
     ).write_json(pdir / "run_manifest.json")
     write_metabolic_spec(
@@ -346,7 +360,7 @@ class RunManager:
             self._release(state)
             self.broker.publish(
                 run_id, "run_completed",
-                {"run_id": run_id, "verdict": outcome.verdict, "exit_code": outcome.exit_code, "dossier_seal": art["dossier_seal"],
+                {"run_id": run_id, "verdict": outcome.verdict, "certification_scope": CERT_SCOPE_PATHWAY_ONLY, "exit_code": outcome.exit_code, "dossier_seal": art["dossier_seal"],
                  "spent_usd": outcome.spent_usd, "cap_usd": outcome.cap_usd, "cycles": res["cycles"], "tokens": outcome.tokens},
                 terminal=True,
             )

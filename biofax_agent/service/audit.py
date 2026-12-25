@@ -10,42 +10,110 @@ from biofax_agent.data_packs.verifier import verify_data_packs_lock
 from biofax_agent.docs_writer.pathway_dossier import verify_pathway_dossier
 from biofax_agent.schemas.bioir import BioIR
 from biofax_agent.schemas.errors import SealingError
+from biofax_agent.storage.hash_chain import HashChain, HashChainEntry
 from biofax_agent.storage.manifest import RunManifest
-from biofax_agent.storage.sealing import SealTag, seal_jcs
+from biofax_agent.storage.sealing import SealTag, seal_bytes, seal_jcs
 from biofax_agent.storage.state_db import StateDB
 
 BIOIR_FILE = "model/bioir.json"
+RESULTS_FILE = "run_results.json"
+LEDGER_SNAPSHOT_FILE = "ledger_snapshot.json"
+LEDGER_SCHEMA = "biofax.ledger_snapshot.v1"
+
+
+def ledger_snapshot(db_path: str | Path) -> dict[str, Any]:
+    """Portable, verifiable copy of a workspace's billing hash chain + INIT_LOCK (shipped inside audit bundles)."""
+    with StateDB(db_path) as db:
+        rows = db._conn.execute("SELECT seq, prev_hash, tag, payload_jcs, entry_hash FROM billing_chain ORDER BY seq ASC").fetchall()  # noqa: SLF001
+        lock = db.get_metadata("init_lock")
+    return {
+        "schema": LEDGER_SCHEMA,
+        "billing_chain": [dict(r) for r in rows],
+        "init_lock": None if lock is None else {"value": lock[0], "seal": lock[1]},
+    }
+
+
+def seal_results_bytes(raw: bytes) -> str:
+    return seal_bytes(SealTag.SIMULATION_RESULT, raw)
+
+
+def _entries(rows: list[dict[str, Any]]) -> list[HashChainEntry]:
+    return [
+        HashChainEntry(seq=int(r["seq"]), prev_hash=r["prev_hash"], tag=int(r["tag"]), payload_jcs=r["payload_jcs"], entry_hash=r["entry_hash"])
+        for r in rows
+    ]
+
+
+def seal_billing_state(db_path: str | Path) -> tuple[int, str | None]:
+    """(row count, head hash) of the billing chain, recorded in the manifest when a run is sealed."""
+    snap = ledger_snapshot(db_path)
+    rows = snap["billing_chain"]
+    return len(rows), (rows[-1]["entry_hash"] if rows else None)
+
+
+def _load_ledger(pdir: Path) -> tuple[list[dict[str, Any]], tuple[Any, str] | None, str] | None:
+    """Billing rows + INIT_LOCK from state.db, or from a bundle's ledger_snapshot.json. None if neither exists."""
+    db_p, snap_p = pdir / "state.db", pdir / LEDGER_SNAPSHOT_FILE
+    if db_p.exists():
+        snap = ledger_snapshot(db_p)
+        src = "state.db"
+    elif snap_p.exists():
+        try:
+            snap = json.loads(snap_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            snap = {}
+        if snap.get("schema") != LEDGER_SCHEMA or not isinstance(snap.get("billing_chain"), list):
+            return [], None, LEDGER_SNAPSHOT_FILE
+        src = LEDGER_SNAPSHOT_FILE
+    else:
+        return None
+    lock = snap.get("init_lock")
+    return snap["billing_chain"], (None if not lock else (lock["value"], lock["seal"])), src
+
+
 
 
 def audit_workspace(workspace: str | Path, packs_dir: str | Path | None = None) -> dict[str, Any]:
-    """Verify billing hash chain, BLAKE3 0x16 dossier, manifest seal, BioIR seal, INIT_LOCK and data packs.
+    """Verify billing hash chain, BLAKE3 0x16 dossier, manifest seal, run_results seal, BioIR seal, INIT_LOCK and data packs.
 
-    Fully offline. `ok` is True only if every check passes; any missing sealed artifact is a failure.
+    Works on a live workspace (state.db) and on an unzipped audit bundle (ledger_snapshot.json). Fully offline. `ok` is True only
+    if every check passes. `kind` separates a *missing* sealed artifact ("missing") from a cryptographic *tamper* ("tamper").
     """
     pdir = Path(workspace)
-    db_p, dos_p, man_p = pdir / "state.db", pdir / "PATHWAY_DOSSIER.md", pdir / "run_manifest.json"
-    if not (db_p.exists() and dos_p.exists() and man_p.exists()):
-        return {"ok": False, "exit_code": 6, "detail": "Missing sealed artifacts (state.db, PATHWAY_DOSSIER.md, run_manifest.json)"}
+    dos_p, man_p = pdir / "PATHWAY_DOSSIER.md", pdir / "run_manifest.json"
+    ledger = _load_ledger(pdir)
+    missing = [n for n, ok in (("state.db|ledger_snapshot.json", ledger is not None), ("PATHWAY_DOSSIER.md", dos_p.exists()), ("run_manifest.json", man_p.exists())) if not ok]
+    if missing:
+        return {"ok": False, "exit_code": 6, "kind": "missing", "detail": f"MISSING sealed artifacts: {', '.join(missing)} (not a tamper finding; run the pipeline or restore the files)"}
 
     checks: dict[str, Any] = {}
     detail: list[str] = []
-    man_raw = json.loads(man_p.read_text(encoding="utf-8"))
+    try:
+        man_raw = json.loads(man_p.read_text(encoding="utf-8"))
+    except ValueError:
+        return {"ok": False, "exit_code": 6, "kind": "tamper", "detail": "run_manifest.json is not valid JSON"}
 
-    with StateDB(db_p) as db:
-        ok_chain, chain_msg = db.verify_billing_chain()
-        checks["billing_chain_ok"] = ok_chain
-        if not ok_chain:
-            detail.append(f"billing chain: {chain_msg}")
-        lock_rec = db.get_metadata("init_lock")
-        if lock_rec is None:
-            checks["init_lock_ok"] = False
-            detail.append("INIT_LOCK metadata missing from state.db")
-        else:
-            value, stored_seal = lock_rec
-            recomputed = seal_jcs(SealTag.INIT_LOCK, value)
-            checks["init_lock_ok"] = recomputed == man_raw.get("init_lock_seal") == stored_seal
-            if not checks["init_lock_ok"]:
-                detail.append("INIT_LOCK seal mismatch between state.db and run_manifest.json")
+    assert ledger is not None
+    rows, lock_rec, src = ledger
+    ok_chain, chain_msg = HashChain.verify_entries(_entries(rows))
+    checks["billing_chain_ok"] = ok_chain
+    if not ok_chain:
+        detail.append(f"billing chain ({src}): {chain_msg}")
+    n_cov, head = man_raw.get("billing_rows"), man_raw.get("billing_head_hash")
+    if n_cov is not None:
+        covered = rows[: int(n_cov)] if len(rows) >= int(n_cov) else None
+        checks["billing_head_ok"] = bool(covered is not None and (covered[-1]["entry_hash"] if covered else None) == head)
+        if not checks["billing_head_ok"]:
+            detail.append("billing ledger does not contain the chain prefix sealed in run_manifest.json (truncated or rewritten)")
+    if lock_rec is None:
+        checks["init_lock_ok"] = False
+        detail.append("INIT_LOCK metadata missing from the ledger")
+    else:
+        value, stored_seal = lock_rec
+        recomputed = seal_jcs(SealTag.INIT_LOCK, value)
+        checks["init_lock_ok"] = recomputed == man_raw.get("init_lock_seal") == stored_seal
+        if not checks["init_lock_ok"]:
+            detail.append("INIT_LOCK seal mismatch between the ledger and run_manifest.json")
 
     ok_dos, dos_res = verify_pathway_dossier(dos_p)
     checks["dossier_seal_ok"] = ok_dos
@@ -62,6 +130,15 @@ def audit_workspace(workspace: str | Path, packs_dir: str | Path | None = None) 
         checks["manifest_seal_ok"] = False
     if not checks["manifest_seal_ok"]:
         detail.append("run_manifest.json manifest_seal invalid")
+
+    if man_raw.get("results_seal"):
+        rp = pdir / RESULTS_FILE
+        try:
+            checks["results_seal_ok"] = seal_results_bytes(rp.read_bytes()) == man_raw["results_seal"]
+        except OSError:
+            checks["results_seal_ok"] = False
+        if not checks["results_seal_ok"]:
+            detail.append("run_results.json missing or does not match the seal in run_manifest.json")
 
     if man_raw.get("bioir_seal"):
         bioir_p = pdir / BIOIR_FILE
@@ -87,8 +164,10 @@ def audit_workspace(workspace: str | Path, packs_dir: str | Path | None = None) 
     return {
         "ok": ok,
         "exit_code": 0 if ok else 6,
+        "kind": "ok" if ok else "tamper",
         **checks,
+        "ledger_source": src,
         "dossier_seal": dos_res if ok_dos else None,
         "verdict": man_raw.get("verdict"),
-        "detail": "ok" if ok else "; ".join(detail),
+        "detail": "ok" if ok else "TAMPER DETECTED: " + "; ".join(detail),
     }

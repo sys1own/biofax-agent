@@ -25,14 +25,21 @@ from biofax_agent.governance.budget_governor import BudgetGovernor
 from biofax_agent.hypo_verify.ir.capabilities import CERTIFIED_PROOF_MODES, UniversalArchetype
 from biofax_agent.schemas.bioir import ALLOWLISTED_CHASSIS_PROFILES, BioIR
 from biofax_agent.schemas.errors import (
+    AuditFailedError,
     ExportUnsupportedError,
     LiveRunBlockedError,
     PreflightRefusalError,
     RunConflictError,
 )
-from biofax_agent.service.audit import BIOIR_FILE, audit_workspace
+from biofax_agent.service.audit import (
+    BIOIR_FILE,
+    LEDGER_SNAPSHOT_FILE,
+    RESULTS_FILE,
+    audit_workspace,
+    ledger_snapshot,
+)
 from biofax_agent.service.probe_service import run_model_probe
-from biofax_agent.service.run_manager import LiveConfig, RunManager
+from biofax_agent.service.run_manager import CERT_SCOPE_PATHWAY_ONLY, LiveConfig, RunManager
 from biofax_agent.service.sse_v2 import SSEEventBroker
 from biofax_agent.service.validation import validate_directive
 from biofax_agent.sim.exporters.sbml_l3 import export_sbml_l3
@@ -45,9 +52,10 @@ _SECRET_PATTERN = re.compile(
     r"|/tmp/[^\s\"']+|/content/[^\s\"']+|/var/folders/[^\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+)"
 )
 _UPTAKE_RE = re.compile(r"\(\s*([0-9]*\.?[0-9]+)\s*mmol")
-SEALED_BUNDLE_FILES = ("PATHWAY_DOSSIER.md", "run_manifest.json", BIOIR_FILE)
-TEXT_BUNDLE_FILES = ("METABOLIC_SPEC.md", "PROGRESS_LOG.md", "run_results.json")
+SEALED_BUNDLE_FILES = ("PATHWAY_DOSSIER.md", "run_manifest.json", BIOIR_FILE, RESULTS_FILE)
+TEXT_BUNDLE_FILES = ("METABOLIC_SPEC.md", "PROGRESS_LOG.md")
 DEFAULT_UPTAKE = 10.0
+DEFAULT_MU_MIN = 0.2
 PLAN_BUDGET_USD = 0.05
 
 
@@ -90,10 +98,47 @@ class ProjectService:
         self.runs = RunManager(self.projects_dir, self.live, self.sse, self._update_meta, self._project_dir)
 
     # ------------------------------------------------------------------------------ plumbing
+    def chassis_capabilities(self) -> dict[str, dict[str, Any]]:
+        """Per-chassis capabilities read from the sealed packs (never hard-coded per chassis)."""
+        out: dict[str, dict[str, Any]] = {}
+        try:
+            loader = self.live.loader()
+        except Exception:  # noqa: BLE001 - packs problems surface via live.readiness(); capabilities degrade to unknown
+            loader = None
+        for name in ALLOWLISTED_CHASSIS_PROFILES:
+            try:
+                gem = loader.load_chassis_gem(name) if loader is not None else None
+            except Exception:  # noqa: BLE001
+                gem = None
+            if gem is None:
+                out[name] = {"has_growth_model": None, "default_mu_min": None, "gem_coupled": None}
+                continue
+            has_growth = gem.get("gam_atp_mmol_gdw") is not None
+            out[name] = {
+                "has_growth_model": has_growth,
+                "default_mu_min": DEFAULT_MU_MIN if has_growth else 0.0,
+                "gem_coupled": bool(gem.get("reactions")),  # a genome-scale reaction table is required to check host-GEM presence
+                "certification_scope": "HOST_GEM" if gem.get("reactions") else CERT_SCOPE_PATHWAY_ONLY,
+            }
+        return out
+
+    def require_growth_model(self, chassis: str, mu_min: float) -> None:
+        """mu_min > 0 needs a sealed growth-associated ATP demand; refuse synchronously (HTTP 422) instead of 200-then-fail."""
+        if mu_min <= 0:
+            return
+        cap = self.chassis_capabilities().get(chassis, {})
+        if cap.get("has_growth_model") is False:
+            raise PreflightRefusalError(
+                "GROWTH_MODEL_UNAVAILABLE",
+                f"Sealed pack for {chassis} carries no growth-associated ATP demand, so mu_min={mu_min:g} cannot be enforced. "
+                f"Set mu_min to 0 (default for this chassis) or choose ecoli_iML1515.",
+            )
+
     def list_capabilities(self) -> dict[str, Any]:
         return {
             "archetypes": [a.value for a in UniversalArchetype],
             "chassis_profiles": list(ALLOWLISTED_CHASSIS_PROFILES),
+            "chassis_capabilities": self.chassis_capabilities(),
             "proof_modes": {k.value: list(v) for k, v in CERTIFIED_PROOF_MODES.items()},
             "max_run_usd": self.max_run_usd,
             "live": self.live.readiness(),
@@ -191,6 +236,8 @@ class ProjectService:
         feedstock = str(spec.get("feedstock", "D-Glucose (10.0 mmol/gDW/h)"))
         product = str(spec.get("target_product", "Ethanol (CHEBI:16236)"))
         run_preflight_scope(chassis_profile=chassis_profile, directive=directive, known_terms=self._known_terms())
+        mu_min = _num(spec, "mu_min", self.chassis_capabilities().get(chassis_profile, {}).get("default_mu_min") or 0.0, 0.0, 10.0)
+        self.require_growth_model(chassis_profile, mu_min)
         pid = f"proj_{int(time.time() * 1000) % 10_000_000}_{uuid.uuid4().hex[:6]}"
         pdir = self._project_dir(pid)
         pdir.mkdir(parents=True, exist_ok=True)
@@ -202,7 +249,7 @@ class ProjectService:
             "aeration_regime": str(spec.get("aeration_regime", "anaerobic_batch")),
             "feedstock": feedstock,
             "target_product": product,
-            "mu_min": _num(spec, "mu_min", 0.2, 0.0, 10.0),
+            "mu_min": mu_min,
             "prod_min": _num(spec, "prod_min", 1.0, 0.0, 1000.0),
             "max_cycles": int(_num(spec, "max_cycles", 4, 1, 12)),
             "status": "DRAFT",
@@ -287,7 +334,12 @@ class ProjectService:
                 f"target_product={data.get('target_product')!r}); refine the goal and retry."
             )
         uptake = _num(data, "feedstock_uptake_max", parse_uptake(str(req.get("feedstock", ""))), 0.1, 1000.0)
-        mu_min = _num(data, "mu_min", float(req.get("mu_min", 0.2)), 0.0, 10.0)
+        mu_min = _num(data, "mu_min", float(req.get("mu_min", DEFAULT_MU_MIN)), 0.0, 10.0)
+        cap = self.chassis_capabilities().get(chassis, {})
+        growth_note = ""
+        if mu_min > 0 and cap.get("has_growth_model") is False:
+            growth_note = f" mu_min set to 0: {chassis} has no sealed growth-associated ATP model (planner proposed {mu_min:g})."
+            mu_min = 0.0
         prod_min = _num(data, "min_product_flux", 1.0, 0.0, 1000.0)
         aeration = str(data.get("aeration_regime") or req.get("aeration_regime") or "anaerobic_batch")
         env = gem["compartment_env"]["c"]
@@ -315,7 +367,8 @@ class ProjectService:
                 "budget_cap_usd": budget,
             },
             "assumptions_ledger": ledger,
-            "planner_notes": str(data.get("notes", ""))[:400],
+            "planner_notes": (str(data.get("notes", ""))[:400] + growth_note).strip(),
+            "chassis_capability": cap,
             "planner_cost_usd": spent,
             "planner_tokens": {"prompt": usage.prompt_tokens, "completion": usage.completion_tokens},
         }
@@ -348,6 +401,7 @@ class ProjectService:
         for label, text, sym in (("feedstock", meta["feedstock"], feed), ("target product", meta["target_product"], prod)):
             if sym is None:
                 raise PreflightRefusalError("REFUSED_UNSUITABLE", f"Cannot resolve {label} '{text}' to a species in the sealed metabolite pack")
+        self.require_growth_model(meta["chassis_profile"], float(meta.get("mu_min", DEFAULT_MU_MIN)))
         idx = loader.species_index()
         run_preflight_scope(  # deterministic pack-only refusals run synchronously (HTTP 422), never as 200-then-run_failed
             chassis_profile=meta["chassis_profile"],
@@ -368,7 +422,7 @@ class ProjectService:
             feedstock=feed,  # type: ignore[arg-type]
             product=prod,  # type: ignore[arg-type]
             uptake_max=parse_uptake(meta["feedstock"]),
-            mu_min=float(meta.get("mu_min", 0.2)),
+            mu_min=float(meta.get("mu_min", DEFAULT_MU_MIN)),
             prod_min=float(meta.get("prod_min", 1.0)),
             aeration=str(meta.get("aeration_regime", "anaerobic_batch")),
             max_cycles=int(meta.get("max_cycles", 4)),
@@ -446,13 +500,24 @@ class ProjectService:
         bioir, lock = self._bioir(project_id)
         return run_model_probe(bioir.model_dump(mode="json"), lock, params)
 
-    def export_sbml_bytes(self, project_id: str) -> bytes:
+    def _require_clean_audit(self, project_id: str) -> None:
+        """Every export first re-audits the workspace; a tampered or incomplete workspace is never exported (HTTP 409)."""
+        res = self.audit_project(project_id)
+        if not res["ok"]:
+            raise AuditFailedError(str(res["detail"]), kind=str(res.get("kind", "tamper")))
+
+    def _sbml_bytes(self, project_id: str) -> bytes:
         bioir, _ = self._bioir(project_id)
         out = self._project_dir(project_id) / "model" / "pathway.sbml.xml"
         export_sbml_l3(bioir, out)
         return out.read_bytes()
 
-    def export_sim_bytes(self, project_id: str, lang: str = "python") -> tuple[str, bytes]:
+    def export_sbml_bytes(self, project_id: str) -> bytes:
+        self._bioir(project_id)
+        self._require_clean_audit(project_id)
+        return self._sbml_bytes(project_id)
+
+    def _sim_bytes(self, project_id: str, lang: str) -> tuple[str, bytes]:
         if lang in ("rust", "cpp20"):
             raise ExportUnsupportedError(
                 f"A standalone {lang} simulator is not implemented; use the Python simulator or the SBML export."
@@ -464,25 +529,41 @@ class ProjectService:
         export_standalone_python(bioir, out)
         return "simulator.py", out.read_bytes()
 
+    def export_sim_bytes(self, project_id: str, lang: str = "python") -> tuple[str, bytes]:
+        if lang in ("rust", "cpp20") or lang != "python":
+            return self._sim_bytes(project_id, lang)  # unsupported/unknown languages fail before any audit work
+        self._bioir(project_id)
+        self._require_clean_audit(project_id)
+        return self._sim_bytes(project_id, lang)
+
     def export_bundle_zip_bytes(self, project_id: str) -> bytes:
-        """Leak-scanned audit bundle. Sealed files ship byte-exact (and are refused if they contain a leak)."""
+        """Self-verifying, leak-scanned audit bundle: unzip it and run `biofax audit --project <dir>` offline.
+
+        Sealed files ship byte-exact (refused if they contain a leak). The billing hash chain and INIT_LOCK travel as
+        ledger_snapshot.json so the bundle can be audited without state.db.
+        """
         if self._meta_path(project_id).exists() is False:
             raise FileNotFoundError(f"Project not found: {project_id}")
         pdir = self._project_dir(project_id)
         self._bioir(project_id)  # requires a real certified model
+        self._require_clean_audit(project_id)
+        snapshot = json.dumps(ledger_snapshot(pdir / "state.db"), indent=2, sort_keys=True) + "\n"
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for fname in SEALED_BUNDLE_FILES:
-                text = (pdir / fname).read_text(encoding="utf-8")
-                if _SECRET_PATTERN.search(text):
+                data = (pdir / fname).read_bytes()
+                if _SECRET_PATTERN.search(data.decode("utf-8", "replace")):
                     raise ValueError(f"LEAK_DETECTED: sealed file {fname} contains a host path or credential pattern; bundle refused")
-                zf.writestr(fname, text)
+                zf.writestr(fname, data)
+            if _SECRET_PATTERN.search(snapshot):
+                raise ValueError(f"LEAK_DETECTED: {LEDGER_SNAPSHOT_FILE} contains a host path or credential pattern; bundle refused")
+            zf.writestr(LEDGER_SNAPSHOT_FILE, snapshot)
             for fname in TEXT_BUNDLE_FILES:
                 fp = pdir / fname
                 if fp.exists():
                     zf.writestr(fname, _sanitize_text(fp.read_text(encoding="utf-8")))
-            zf.writestr("pathway.sbml.xml", self.export_sbml_bytes(project_id))
-            zf.writestr("simulator.py", self.export_sim_bytes(project_id)[1])
+            zf.writestr("pathway.sbml.xml", self._sbml_bytes(project_id))
+            zf.writestr("simulator.py", self._sim_bytes(project_id, "python")[1])
         return buf.getvalue()
 
     def native_status(self) -> dict[str, Any]:

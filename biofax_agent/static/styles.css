@@ -760,3 +760,8 @@ button.primary:hover { background: var(--teal-hover); border-color: var(--teal-h
 .run-error.is-refused .run-error-hint { color: var(--verdict-refused-fg); }
 .run-error-hint { margin-top: 4px; color: #fda4af; opacity: 0.9; }
 .export-card:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.scope-tag {
+  margin-left: 6px; padding: 1px 6px; border: 1px dashed var(--verdict-refused-bd); border-radius: 4px;
+  color: var(--verdict-refused-fg); font-size: 10px; letter-spacing: 0.04em; vertical-align: middle;
+}

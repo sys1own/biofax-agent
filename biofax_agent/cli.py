@@ -129,10 +129,18 @@ def run(
     sys.exit(outcome.exit_code)
 
 
+def _require_workspace_db(workspace: Path) -> None:
+    """Never create a workspace (state.db) as a side effect of read-only commands."""
+    if not (workspace / "state.db").is_file():
+        click.echo(f"NO WORKSPACE: '{workspace}' has no state.db (nothing to read; run `biofax run` first)", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+
+
 @main.command()
 @click.option("--workspace", type=click.Path(path_type=Path), required=True)
 def resume(workspace: Path) -> None:
     """Resume from the latest SQLite WAL checkpoint."""
+    _require_workspace_db(workspace)
     with StateDB(workspace / "state.db") as db:
         cp = db.latest_checkpoint()
         if cp is None:
@@ -145,6 +153,7 @@ def resume(workspace: Path) -> None:
 @click.option("--workspace", type=click.Path(path_type=Path), required=True)
 def status(workspace: Path) -> None:
     """Print current workspace checkpoint and billing status."""
+    _require_workspace_db(workspace)
     with StateDB(workspace / "state.db") as db:
         cp = db.latest_checkpoint()
         ok_chain, msg = db.verify_billing_chain()
@@ -155,8 +164,16 @@ def status(workspace: Path) -> None:
 @click.option("--chassis-profile", default="ecoli_iML1515", show_default=True)
 def simulate(chassis_profile: str) -> None:
     """Run an offline baseline simulation check for a chassis profile."""
-    loader = get_default_loader()
-    gem = loader.load_chassis_gem(chassis_profile)
+    from biofax_agent.schemas.bioir import ALLOWLISTED_CHASSIS_PROFILES
+
+    if chassis_profile not in ALLOWLISTED_CHASSIS_PROFILES:
+        click.echo(f"UNKNOWN CHASSIS PROFILE '{chassis_profile}'. Allowed: {', '.join(ALLOWLISTED_CHASSIS_PROFILES)}", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
+    try:
+        gem = get_default_loader().load_chassis_gem(chassis_profile)
+    except (KeyError, FileNotFoundError, ValueError) as exc:
+        click.echo(f"CHASSIS PACK UNAVAILABLE for '{chassis_profile}': {exc}", err=True)
+        sys.exit(int(BiofaxExitCode.RUNTIME_OR_BUDGET_ERROR))
     click.echo(json.dumps({"chassis_profile": chassis_profile, "baseline": gem["native_baseline_flux"]}))
 
 
@@ -201,16 +218,21 @@ def export_sim(workspace: Path) -> None:
 
 
 @main.command()
-@click.option("--workspace", type=click.Path(path_type=Path), required=True)
+@click.option("--workspace", "--project", "workspace", type=click.Path(path_type=Path), required=True,
+              help="Workspace directory, or an unzipped bundle.zip directory (--project is an alias).")
 @click.option("--packs", type=click.Path(path_type=Path), default=None, help="Data-pack directory to cross-check (default: bundled).")
 def audit(workspace: Path, packs: Path | None) -> None:
-    """Independently verify billing chain, INIT_LOCK, PATHWAY_DOSSIER.md (0x16), manifest, BioIR seal and data packs.
+    """Independently verify billing chain, INIT_LOCK, PATHWAY_DOSSIER.md (0x16), manifest, run_results, BioIR seal and data packs.
 
-    Fully offline. Exits 0 if clean, 6 if any tamper or missing sealed artifact is detected.
+    Fully offline; also verifies an unzipped bundle. Exits 0 if clean, 6 if any tamper or missing sealed artifact is detected.
     """
+    if not workspace.is_dir():
+        click.echo(f"AUDIT MISSING ARTIFACTS: workspace directory '{workspace}' does not exist", err=True)
+        sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED))
     res = audit_workspace(workspace, packs_dir=LiveConfig.resolve_packs_dir(packs))
     if not res["ok"]:
-        click.echo(f"AUDIT TAMPER/FAILED: {res['detail']}", err=True)
+        label = "AUDIT MISSING ARTIFACTS" if res.get("kind") == "missing" else "AUDIT TAMPER DETECTED"
+        click.echo(f"{label}: {res['detail']}", err=True)
         sys.exit(int(BiofaxExitCode.AUDIT_TAMPER_DETECTED))
     click.echo(f"AUDIT OK: verdict={res.get('verdict')} dossier_seal={res['dossier_seal']} checks=" + ",".join(k for k, v in res.items() if k.endswith("_ok") and v))
     sys.exit(int(BiofaxExitCode.CERTIFIED_OK))
